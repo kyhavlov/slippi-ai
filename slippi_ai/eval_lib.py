@@ -359,6 +359,10 @@ class DelayedAgent:
     self.step_profiler = utils.Profiler(burnin=1)
 
   @property
+  def policy(self):
+    return self._policy
+
+  @property
   def batch_steps(self) -> int:
     return self._batch_steps or 1
 
@@ -529,6 +533,7 @@ class JaxDelayedAgent:
       name_code: tp.Union[int, tp.Sequence[int]] = 0,
       sample_kwargs: dict | None = None,
       compile: bool = True,
+      pack_args: bool = True,
       jit_compile: bool = False,
       jax_param_dtype: str = 'float32',
       seed: int = 0,
@@ -550,13 +555,16 @@ class JaxDelayedAgent:
           f'Unsupported JAX agent kwargs: {sorted(unsupported)}')
 
     from slippi_ai.jax import agents as jax_agents
+    from slippi_ai.jax import jax_utils
     from slippi_ai.jax import tf_checkpoint
 
     policy = tf_checkpoint.load_policy_from_tf_state(
-        state, param_dtype=jax_param_dtype)
+        state, param_dtype='float32')
 
     self._batch_steps = batch_steps
-    self._input_queue = []
+    self._map_fn = jax_utils.fast_map
+    self._input_buffers = None
+    self._input_index = 0
     self._agent = jax_agents.BasicAgent(
         policy=policy,
         batch_size=batch_size,
@@ -564,7 +572,8 @@ class JaxDelayedAgent:
         seed=seed,
         sample_kwargs=sample_kwargs,
         compile=compile,
-        pack_args=True,
+        pack_args=pack_args,
+        dtype=jax_param_dtype,
     )
     self.warmup = self._agent.warmup
     self._policy = policy
@@ -584,9 +593,17 @@ class JaxDelayedAgent:
         self.embed_controller,
         [batch_size],
         legacy_controller_compat=legacy_controller_compat)
+    self.dummy_sample_outputs = self.dummy_sample_outputs._replace(
+        logits=utils.map_nt(
+            lambda x: x.astype(jax_agents.DType(jax_param_dtype).dtype),
+            self.dummy_sample_outputs.logits))
     self._reset_delay_queue()
 
     self.step_profiler = utils.Profiler(burnin=1)
+
+  @property
+  def policy(self):
+    return self._policy
 
   @property
   def batch_steps(self) -> int:
@@ -631,18 +648,23 @@ class JaxDelayedAgent:
     if self._batch_steps == 0:
       with self.step_profiler:
         sampled_controller = self._agent.step(game, needs_reset)
-      sampled_controller = _sample_outputs_to_numpy(sampled_controller)
       self._output_queue.put(sampled_controller)
       return
 
-    self._input_queue.append((game, needs_reset))
-    if len(self._input_queue) == self._batch_steps:
+    inputs = (self._policy.network.encode_game(game), needs_reset)
+    if self._input_buffers is None:
+      self._input_buffers = self._map_fn(
+          lambda x: np.empty((self._batch_steps, *x.shape), x.dtype), inputs)
+    self._map_fn(
+        lambda dst, src: np.copyto(dst[self._input_index], src),
+        self._input_buffers, inputs)
+    self._input_index += 1
+    if self._input_index == self._batch_steps:
       with self.step_profiler:
-        sample_outputs = self._agent.multi_step(self._input_queue)
+        sample_outputs = self._agent.multi_step_encoded(self._input_buffers)
       for output in sample_outputs:
-        output = _sample_outputs_to_numpy(output)
         self._output_queue.put(output)
-      self._input_queue = []
+      self._input_index = 0
 
   @contextlib.contextmanager
   def run(self):
@@ -1104,8 +1126,8 @@ BATCH_AGENT_FLAGS = dict(
     platform=ff.Enum('tf', ('tf', 'jax'), 'Inference backend.'),
     jax_param_dtype=ff.Enum(
         'float32',
-        ('float32', 'bfloat16'),
-        'JAX-only floating parameter dtype for inference.'),
+        ('float32', 'float16', 'bfloat16'),
+        'JAX compute dtype; master parameters stay fp32.'),
     # arg to build_delayed_agent
     async_inference=ff.Boolean(False, 'run agent asynchronously'),
     fake=ff.Boolean(False, 'Use fake agents.'),

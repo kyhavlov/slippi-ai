@@ -1,4 +1,4 @@
-import functools
+import enum
 import typing as tp
 
 import jax
@@ -7,27 +7,30 @@ import numpy as np
 from flax import nnx
 
 from slippi_ai import utils, data, agents
-from slippi_ai.controller_lib import neutral_controller
 from slippi_ai.types import Game, S
 from slippi_ai.data import StateAction
+from slippi_ai.policies import Platform
 from slippi_ai.controller_heads import SampleOutputs, ControllerType
 from slippi_ai.jax import policies, jax_utils
 
+class DType(enum.Enum):
+  FP32 = 'float32'
+  FP16 = 'float16'
+  BF16 = 'bfloat16'
 
-def _reset_tree_lanes(tree, defaults, needs_reset):
-  needs_reset = jnp.asarray(needs_reset, dtype=jnp.bool_)
+  @property
+  def dtype(self) -> jnp.dtype:
+    return getattr(jnp, self.value)
 
-  def reset_leaf(value, default):
-    reset = needs_reset
-    while reset.ndim < value.ndim:
-      reset = reset[..., None]
-    return jnp.where(reset, default, value)
-
-  return jax.tree.map(reset_leaf, tree, defaults)
-
+  def is_default(self):
+    return self is DType.FP32
 
 class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
   """Wraps a Policy to track hidden state."""
+
+  @property
+  def platform(self) -> Platform:
+    return Platform.JAX
 
   def __init__(
       self,
@@ -36,13 +39,13 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       name_code: tp.Union[int, tp.Sequence[int]],
       rngs: tp.Optional[nnx.Rngs] = None,
       seed: int = 0,
-      sample_kwargs: dict | None = None,
+      sample_kwargs: dict = {},
       compile: bool = True,
       run_on_cpu: bool = False,
       pack_args: bool = False,
       functionalize: bool = False,
+      dtype: str | DType = DType.FP32,
   ):
-    sample_kwargs = {} if sample_kwargs is None else sample_kwargs
     self._policy = policy
     self._batch_size = batch_size
     self.set_name_code(name_code)
@@ -54,8 +57,7 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     # The controller_head may discretize certain components of the action.
     # Agents only work with the discretized action space; you will need
     # to call `decode` on the action before sending it to Dolphin.
-    default_controller = self._policy.controller_head.controller_embedding.from_state(
-        neutral_controller([batch_size]))
+    default_controller = self._policy.controller_head.dummy_controller([batch_size])
     self._prev_controller = default_controller
 
     if rngs is None:
@@ -63,6 +65,7 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
 
     def sample(
         policy: policies.Policy[ControllerType],
+        /,
         rngs: nnx.Rngs,
         state_and_reset: tuple[Game, jax.Array],
         name_code: jax.Array,
@@ -71,11 +74,6 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     ) -> tuple[SampleOutputs[ControllerType], policies.RecurrentState]:
       # Note: sample outputs are discretized by the controller_head.
       game, needs_reset = state_and_reset
-      prev_action = _reset_tree_lanes(
-          prev_action,
-          policy.controller_head.dummy_controller(needs_reset.shape),
-          needs_reset,
-      )
       state_action = StateAction(
           state=game,
           action=prev_action,
@@ -84,55 +82,37 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       return policy.sample(
           rngs, state_action, prev_state, needs_reset, **sample_kwargs)
 
-    self._sample = functools.partial(sample, policy, rngs)
+    if isinstance(dtype, str):
+      dtype = DType(dtype)
+    self._dtype = dtype
 
-    def sample_controller_state(
-        policy: policies.Policy[ControllerType],
-        rngs: nnx.Rngs,
-        state_and_reset: tuple[Game, jax.Array],
-        name_code: jax.Array,
-        prev_action: ControllerType,
-        prev_state: policies.RecurrentState,
-    ) -> tuple[ControllerType, policies.RecurrentState]:
-      sample_outputs, next_state = sample(
-          policy, rngs, state_and_reset, name_code, prev_action, prev_state)
-      return sample_outputs.controller_state, next_state
+    if dtype is not DType.FP32:
+      sample = jax_utils.with_compute_dtype(sample, dtype.dtype)
 
-    self._sample_controller_state = functools.partial(
-        sample_controller_state, policy, rngs)
+    self._sample = jax_utils.cached_partial(sample, policy, rngs)
 
     if functionalize:
       self._jitted_sample = jax_utils.cached_functional_jit(
           sample, policy, rngs, donate_argnums=(5,))
-      self._jitted_sample_controller_state = jax_utils.cached_functional_jit(
-          sample_controller_state, policy, rngs, donate_argnums=(5,))
     else:
       if pack_args:
         jitted_sample = jax_utils.packed_nnx_jit(
             sample, donate_argnums=(1, 5), pack_argnums=(2,))
-        jitted_sample_controller_state = jax_utils.packed_nnx_jit(
-            sample_controller_state, donate_argnums=(1, 5), pack_argnums=(2,))
       else:
         jitted_sample = jax_utils.nnx_jit(sample, donate_argnums=(1, 5))
-        jitted_sample_controller_state = jax_utils.nnx_jit(
-            sample_controller_state, donate_argnums=(1, 5))
 
       self._jitted_sample = jax_utils.cached_partial(
           jitted_sample, policy, rngs)
-      self._jitted_sample_controller_state = jax_utils.cached_partial(
-          jitted_sample_controller_state, policy, rngs)
 
     def multi_sample(
         policy: policies.Policy[ControllerType],
+        /,
         rngs: nnx.Rngs,
-        states_and_resets: list[tuple[Game[S], jax.Array]],  # time-indexed
+        states_and_resets: tuple[Game[S], jax.Array],  # time-major
         name_code: jax.Array,
         prev_action: ControllerType,  # only for first step
         initial_state: policies.RecurrentState,
-    ) -> tuple[SampleOutputs[ControllerType], policies.RecurrentState]:
-
-      stacked_states_and_resets = jax.tree.map(
-          lambda *xs: jnp.stack(xs, axis=0), *states_and_resets)
+    ) -> tuple[list[SampleOutputs[ControllerType]], policies.RecurrentState]:
 
       @nnx.scan(in_axes=(0, 0, nnx.Carry), out_axes=(0, nnx.Carry))
       def scan_fn(
@@ -146,14 +126,22 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
             policy, rngs, (gamestate, needs_reset), name_code, prev_action, prev_state)
         return sample_outputs, (sample_outputs.controller_state, new_state)
 
-      length = len(states_and_resets)
+      length = states_and_resets[1].shape[0]
 
       stacked_sample_outputs, (_, final_state) = scan_fn(
-          rngs.fork(split=length), stacked_states_and_resets, (prev_action, initial_state))
+          rngs.fork(split=length), states_and_resets, (prev_action, initial_state))
 
-      return stacked_sample_outputs, final_state
+      sample_outputs = [
+          utils.map_nt(lambda t: t[i], stacked_sample_outputs)
+          for i in range(length)
+      ]
 
-    self._multi_sample = functools.partial(multi_sample, policy, rngs)
+      return sample_outputs, final_state
+
+    if dtype is not DType.FP32:
+      multi_sample = jax_utils.with_compute_dtype(multi_sample, dtype.dtype)
+
+    self._multi_sample = jax_utils.cached_partial(multi_sample, policy, rngs)
 
     if functionalize:
       self._jitted_multi_sample = jax_utils.cached_functional_jit(
@@ -169,6 +157,9 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
           jitted_multi_sample, policy, rngs)
 
     self._hidden_state = self._policy.initial_state(batch_size, rngs)
+    if dtype is not DType.FP32:
+      self._hidden_state = jax_utils.cast_floats_to_dtype(
+          self._hidden_state, dtype.dtype)
 
   def hidden_state(self) -> policies.RecurrentState:
     """Returns the current hidden state."""
@@ -192,6 +183,10 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     needs_reset = np.full([self._batch_size], False)
     self.step(game, needs_reset)
 
+  def dummy_sample_outputs(self, shape: tp.Sequence[int]) -> SampleOutputs[ControllerType]:
+    outputs = self._policy.controller_head.dummy_sample_outputs(shape)
+    return jax_utils.cast_floats_to_dtype(outputs, self._dtype.dtype)
+
   def step(
       self,
       game: Game,
@@ -199,16 +194,15 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
   ) -> SampleOutputs[ControllerType]:
     """Doesn't take into account delay."""
     sample_outputs = self.step_device(game, needs_reset)
-
-    # Convert to numpy?
-    return jax.copy_to_host_async(sample_outputs)
+    jax.copy_to_host_async(sample_outputs.controller_state)
+    return sample_outputs
 
   def step_device(
       self,
       game: Game,
       needs_reset: agents.BoolArray,
   ) -> SampleOutputs[ControllerType]:
-    """Sample an action and leave the full output tree on device."""
+    """Sample an action and leave the output tree on device."""
     game = self._policy.network.encode_game(game)
     # Keep hidden state and prev_controller on device.
     sample_fn = self._jitted_sample if self._compile else self._sample
@@ -217,57 +211,32 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
 
     # Use donate_argnums?
     self._prev_controller = sample_outputs.controller_state
-    return sample_outputs
 
-  def step_controller_state(
-      self,
-      game: Game,
-      needs_reset: agents.BoolArray,
-  ) -> ControllerType:
-    """Sample an action without returning logits."""
-    game = self._policy.network.encode_game(game)
-    sample_fn = (
-        self._jitted_sample_controller_state
-        if self._compile
-        else self._sample_controller_state)
-    controller_state, self._hidden_state = sample_fn(
-        (game, needs_reset), self._name_code, self._prev_controller, self._hidden_state)
-    self._prev_controller = controller_state
-    return jax.copy_to_host_async(controller_state)
+    return sample_outputs
 
   def multi_step(
       self,
       states: list[tuple[Game, agents.BoolArray]],
   ) -> list[SampleOutputs[ControllerType]]:
-    sample_outputs = self.multi_step_device(states)
-    return jax.copy_to_host_async(sample_outputs)
-
-  def multi_step_device(
-      self,
-      states: list[tuple[Game, agents.BoolArray]],
-  ) -> list[SampleOutputs[ControllerType]]:
-    """Sample a time chunk and leave the full output tree on device."""
-    sample_outputs = self.multi_step_stacked_device(states)
-    return [
-        jax.tree.map(lambda t, i=i: t[i], sample_outputs)
-        for i in range(len(states))]
-
-  def multi_step_stacked_device(
-      self,
-      states: list[tuple[Game, agents.BoolArray]],
-  ) -> SampleOutputs[ControllerType]:
-    """Sample a time chunk and return a time-major output tree on device."""
     states_and_resets = [
         (self._policy.network.encode_game(game), needs_reset)
         for game, needs_reset in states
     ]
+    return self.multi_step_encoded(jax_utils.fast_map(
+        lambda *xs: np.stack(xs), *states_and_resets))
 
+  def multi_step_encoded(
+      self,
+      states_and_resets: tuple[Game, agents.BoolArray],
+  ) -> list[SampleOutputs[ControllerType]]:
     # Keep hidden state and _prev_controller on device.
     multi_sample_fn = self._jitted_multi_sample if self._compile else self._multi_sample
     sample_outputs, self._hidden_state = multi_sample_fn(
         states_and_resets, self._name_code, self._prev_controller, self._hidden_state)
 
-    self._prev_controller = jax.tree.map(
-        lambda t: t[-1], sample_outputs.controller_state)
+    for output in sample_outputs:
+      jax.copy_to_host_async(output.controller_state)
+
+    self._prev_controller = sample_outputs[-1].controller_state
 
     return sample_outputs

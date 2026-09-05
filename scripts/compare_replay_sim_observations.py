@@ -182,15 +182,14 @@ def _load_libmelee_replay(path: str, frames: int) -> ReplayData:
 
 def _roll_sim_from_replay_inputs(replay: ReplayData) -> ReplayData:
   length = _game_length(replay.games[0])
-  env = sim_env.SimBatchedEnvironment(
+  env = sim_env.CompatSimBatchedEnvironment(
       num_envs=1,
       players={
           1: dolphin.AI(replay.characters[0]),
           2: dolphin.AI(replay.characters[1]),
       },
-      length=max(128, length + 8),
+      frame_buffer_length=max(128, length + 8),
       stage=replay.stage,
-      character_pool=replay.characters,
   )
   games = [[], []]
   try:

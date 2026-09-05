@@ -60,6 +60,9 @@ class Profiler:
   def mean_time(self):
     return self.cumtime / self.num_calls
 
+  def reset(self):
+    self.needs_reset = True
+
 T = tp.TypeVar('T')
 
 class Periodically:

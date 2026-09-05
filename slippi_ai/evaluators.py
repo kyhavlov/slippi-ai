@@ -38,7 +38,13 @@ class Trajectory(tp.NamedTuple):
   @classmethod
   def batch(cls, trajectories: list['Trajectory']) -> 'Trajectory':
     # TODO: test?
-    batch_dims = Trajectory(
+    return utils.map_nt(
+        lambda axis, *ts: utils.concat_nest_nt(ts, axis),
+        cls.batch_dims(), *trajectories)
+
+  @classmethod
+  def batch_dims(cls) -> 'Trajectory':
+    return cls(
         states=1,
         name=1,
         actions=1,
@@ -47,9 +53,6 @@ class Trajectory(tp.NamedTuple):
         initial_state=0,
         delayed_actions=0,
     )
-    return utils.map_nt(
-        lambda axis, *ts: utils.concat_nest_nt(ts, axis),
-        batch_dims, *trajectories)
 
 
 @dataclasses.dataclass(frozen=True)

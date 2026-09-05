@@ -1,7 +1,10 @@
 """JAX RL training loop — single-agent version."""
 
 import dataclasses
+import enum
 import itertools
+import json
+import time
 import logging
 import os
 import pickle
@@ -9,6 +12,8 @@ import typing as tp
 
 import melee
 import numpy as np
+import jax
+import jax.numpy as jnp
 from flax import nnx
 
 from slippi_ai import (
@@ -21,12 +26,12 @@ from slippi_ai import (
     saving as generic_saving,
     utils,
 )
+from slippi_ai.jax.agents import DType
+from slippi_ai.jax import jax_utils
+from slippi_ai.jax import train_vf
 from slippi_ai.jax import saving as jax_saving
-from slippi_ai.jax import agents as jax_agents
-from slippi_ai.jax import train_lib as train_lib
+from slippi_ai.jax import train_lib
 from slippi_ai.jax.rl import learner as learner_lib
-from slippi_ai.sim_env import jax_rollout
-from slippi_ai.sim_env import multiprocess_env
 from slippi_ai.types import Game
 
 field = lambda f: dataclasses.field(default_factory=f)
@@ -56,13 +61,16 @@ class ActorConfig:
   inner_batch_size: int = 1
   gpu_inference: bool = True
   use_fake_envs: bool = False
-  env_backend: str = 'dolphin'
+  use_sim_envs: bool = False
+  num_players: int = 2
   sim_character_pool: str = 'fox,falco'
   sim_max_game_frames: int = 28800
-  sim_initial_stagger_total_steps: int = 0
-  sim_barrier_timeout: float = 900.0
-  legacy_observation_compat: bool = True
+  seed: int = 0
 
+@dataclasses.dataclass
+class JaxAgentConfig:
+  pack_args: bool = True
+  dtype: DType = DType.FP32
 
 @dataclasses.dataclass
 class AgentConfig:
@@ -72,6 +80,7 @@ class AgentConfig:
   char: tp.Optional[list[melee.Character]] = None
   batch_steps: int = 0
   async_inference: bool = False
+  jax: JaxAgentConfig = field(JaxAgentConfig)
 
   def __post_init__(self):
     if self.char is not None and len(self.char) != len(self.name):
@@ -84,6 +93,9 @@ class AgentConfig:
         compile=self.compile,
         batch_steps=self.batch_steps,
         async_inference=self.async_inference,
+        platform='jax',
+        jax_param_dtype=self.jax.dtype.value,
+        pack_args=self.jax.pack_args,
     )
     if self.path:
       state = generic_saving.load_state_from_disk(self.path)
@@ -106,7 +118,7 @@ class AgentConfig:
           raise ValueError(f'Character {char} not in {allowed_chars}')
 
 
-class OpponentType:
+class OpponentType(enum.Enum):
   CPU = 'cpu'
   SELF = 'self'
   OTHER = 'other'
@@ -114,14 +126,14 @@ class OpponentType:
 
 @dataclasses.dataclass
 class OpponentConfig:
-  type: str = OpponentType.CPU
+  type: OpponentType = OpponentType.CPU
   other: AgentConfig = field(AgentConfig)
 
   update_interval: tp.Optional[int] = None
   train: bool = False
 
   def should_update(self, step: int):
-    if self.type != OpponentType.SELF:
+    if self.type is not OpponentType.SELF:
       return False
     if self.train:
       return True
@@ -130,7 +142,7 @@ class OpponentConfig:
     return step % self.update_interval == 0
 
   def should_train(self):
-    return self.type == OpponentType.SELF and self.train
+    return self.type is OpponentType.SELF and self.train
 
 
 @dataclasses.dataclass
@@ -147,12 +159,19 @@ class Config:
   teacher: tp.Optional[str] = None
   restore: tp.Optional[str] = None
 
+  # Will override a value function in the teacher checkpoint. Necessary if the
+  # teacher has no value function i.e. was produced by policy-only training.
+  value_function: tp.Optional[str] = None
+
   override_delay: tp.Optional[int] = None
 
 
 DEFAULT_CONFIG = Config()
 DEFAULT_CONFIG.dolphin.console_timeout = 30
 
+cast_floats = jax_utils.jit(
+  jax_utils.cast_floats_to_dtype,
+  static_argnames='dtype')
 
 class LearnerManager:
 
@@ -173,7 +192,11 @@ class LearnerManager:
     self._num_ppo_batches = config.learner.ppo.num_batches
     self._burnin_steps_after_reset = config.runtime.burnin_steps_after_reset
 
-    batch_size = config.actor.num_envs
+    self._agent_dtype = config.agent.jax.dtype.dtype
+    self._learner_dtype = jnp.float32
+
+    players_per_env = config.actor.num_players if config.actor.use_sim_envs else 2
+    batch_size = config.actor.num_envs * (players_per_env // 2)
     if config.opponent.should_train():
       batch_size *= 2
     self._hidden_state = learner.initial_state(batch_size)
@@ -199,15 +222,18 @@ class LearnerManager:
   def _rollout(self) -> tuple[evaluators.Trajectory, dict]:
     trajectories, timings = self.actor.rollout(self._unroll_length)
 
-    if isinstance(trajectories, evaluators.Trajectory):
-      return trajectories, timings
-
-    if self._config.opponent.should_train():
+    # The sim-env rollout worker directly returns batched trajectories.
+    if self._config.opponent.should_train() and len(trajectories) == 2:
       ports = [self._port, self._enemy_port]
       trajectory = evaluators.Trajectory.batch(
           [trajectories[p] for p in ports])
     else:
       trajectory = trajectories[self._port]
+
+    if self._learner_dtype != self._agent_dtype:
+      trajectory = trajectory._replace(
+        initial_state=cast_floats(
+          trajectory.initial_state, dtype=self._learner_dtype))
 
     return trajectory, timings
 
@@ -222,9 +248,14 @@ class LearnerManager:
       step: int,
   ) -> tuple[list[evaluators.Trajectory], dict]:
     with self.update_profiler:
-      variables = {self._port: self._learner.policy_variables()}
+      # Note: the parameters returned with to_numpy=False will be invalidated
+      # by jax buffer donation on the next learner update, but we don't need to
+      # make a copy because we use them only for the next rollout.
+      # TODO: we could also avoid the update entirely by sharing the Policy
+      # object and its parameters between the learner and actor.
+      variables = {self._port: self._learner.policy_variables(to_numpy=False)}
       if self._config.opponent.should_update(step):
-        variables[self._enemy_port] = self._learner.policy_variables()
+        variables[self._enemy_port] = self._learner.policy_variables(to_numpy=False)
       self.actor.update_variables(variables)
 
     with self.rollout_profiler:
@@ -235,6 +266,8 @@ class LearnerManager:
         trajectories.append(trajectory)
         actor_metrics.append(timings)
 
+      for metrics in actor_metrics:
+        metrics.pop('completed_games', None)
       actor_metrics = utils.map_nt(
           lambda *xs: np.mean(xs), *actor_metrics)
 
@@ -254,6 +287,7 @@ class Logger:
   def record(self, to_log):
     to_log = utils.map_single_structure(np.mean, to_log)
     self.buffer.append(to_log)
+    return to_log
 
   def flush(self, step: int, extras: dict = {}) -> tp.Optional[dict]:
     if not self.buffer:
@@ -274,19 +308,12 @@ def concise_name(name: str) -> str:
 
 def reset_optimizer_steps(imitation_state: dict):
   for key in ['policy_optimizer', 'value_optimizer']:
-    imitation_state['state'][key]['step'] = 0
-
-
-def _name_codes(state: dict, names: list[str]) -> np.ndarray:
-  return np.asarray(
-      [eval_lib.get_name_code(state, name) for name in names],
-      dtype=np.int32,
-  )
-
-
-def _sim_buffer_length(rollout_length: int, policy_delay: int) -> int:
-  needed = int(rollout_length) + int(policy_delay) + 2
-  return 1 << (needed - 1).bit_length()
+    if key in imitation_state['state']:
+      imitation_state['state'][key]['step'] = np.array(0, np.int32)
+    else:
+      logging.warning(
+          'Imitation checkpoint is missing %s state; using a fresh optimizer.',
+          key)
 
 
 def run(config: Config):
@@ -351,24 +378,47 @@ def run(config: Config):
   elif config.teacher:
     logging.info(f'Initializing from teacher: {config.teacher}')
     teacher_state = jax_saving.load_state_from_disk(config.teacher)
-    reset_optimizer_steps(teacher_state)
     rl_state = teacher_state
     step = 0
   else:
     raise ValueError('Must pass exactly one of "teacher" and "restore".')
 
+  if not restore_path and config.value_function:
+    vf_state = jax_saving.load_state_from_disk(config.value_function)
+    errors = train_vf.check_compatibility(vf_state, rl_state)
+    if errors:
+      raise ValueError('Incompatible Policy and VF:\n' + '\n'.join(errors))
+
+    # TODO: share code with the merge_checkpoints script
+    for key in vf_state['state']:
+      if key in rl_state['state']:
+        logging.warning(f'State "{key}" is being overridden from {config.value_function}')
+
+    rl_state['state'].update(vf_state['state'])  # key names are compatible
+    rl_state['config']['value_function'] = dict(
+        separate_network_config=True,
+        network=vf_state['config']['network'],
+    )
+
+  if not restore_path:
+    reset_optimizer_steps(rl_state)
+
+  if 'value_function' not in teacher_state['config']:
+    raise ValueError('teacher was not trained with a value function')
+
+  # This is a bit hacky, pretraining could be policy-only i.e. from
+  # train_policy instead of train_lib but it works in practice.
+  pretraining_config = flag_utils.dataclass_from_dict(
+      train_lib.Config, rl_state['config'])
+  value_function = train_lib.value_function_from_config(
+      pretraining_config, rngs=nnx.Rngs(0))
+
   if config.override_delay is not None:
-    teacher_state['config']['policy']['delay'] = config.override_delay
+    for state in [rl_state, teacher_state]:
+      state['config']['policy']['delay'] = config.override_delay
 
   teacher = jax_saving.load_policy_from_state(teacher_state)
   policy = jax_saving.load_policy_from_state(rl_state)
-
-  pretraining_config = flag_utils.dataclass_from_dict(
-      train_lib.Config,
-      jax_saving.upgrade_config(teacher_state['config']))
-
-  value_function = train_lib.value_function_from_config(
-      pretraining_config, rngs=nnx.Rngs(0))
 
   learner = learner_lib.Learner(
       config=config.learner,
@@ -377,7 +427,8 @@ def run(config: Config):
       value_function=value_function,
   )
 
-  learner.restore_from_imitation(rl_state['state'])
+  params = jax.tree.map(jnp.asarray, rl_state['state'])
+  learner.restore_from_imitation(params)
 
   PORT = 1
   ENEMY_PORT = 2
@@ -391,7 +442,7 @@ def run(config: Config):
     opponent_players = [dolphin_lib.AI() for _ in range(batch_size)]
 
   main_agent_kwargs = config.agent.get_kwargs()
-  if config.actor.env_backend == 'dolphin':
+  if not config.actor.use_sim_envs:
     config.agent.check_allowed_chars(rl_state)
   main_agent_kwargs['state'] = rl_state
   agent_kwargs = {PORT: main_agent_kwargs}
@@ -428,69 +479,18 @@ def run(config: Config):
 
     main_chars = [None] if config.agent.char is None else config.agent.char
     opp_chars_list = [None] if opponent_chars is None else opponent_chars
+
     char_combinations = list(itertools.product(main_chars, opp_chars_list))
     char_combination_batch = list(itertools.islice(
         itertools.cycle(char_combinations), batch_size))
 
-    for main_player, opponent_player, (main_char, opp_char) in zip(
-        main_players, opponent_players, char_combination_batch):
-      if main_char is not None:
-        main_player.character = main_char
-      if opp_char is not None:
-        opponent_player.character = opp_char
-
-  if config.actor.env_backend == 'sim':
-    if not config.opponent.should_train():
-      raise ValueError('JAX sim RL currently requires self-play training.')
-    if config.actor.inner_batch_size <= 0:
-      raise ValueError('actor.inner_batch_size must be positive for sim RL.')
-    if config.actor.num_envs % config.actor.inner_batch_size:
-      raise ValueError(
-          'actor.num_envs must be divisible by actor.inner_batch_size '
-          'for sim RL.')
-    if config.agent.batch_steps > 0 and (
-        config.agent.batch_steps > policy.delay):
-      raise ValueError(
-          f'agent.batch_steps={config.agent.batch_steps} must be <= '
-          f'policy delay {policy.delay} for sim RL.')
-
-    sim_name_code = _name_codes(
-        rl_state,
-        list(main_agent_kwargs['name']) + list(opponent_kwargs['name']),
-    )
-
-    def build_actor():
-      sim_actor = jax_agents.BasicAgent(
-          policy=learner.policy,
-          batch_size=config.actor.num_envs * 2,
-          name_code=sim_name_code,
-          compile=config.agent.compile,
-          pack_args=True,
-      )
-      return jax_rollout.JaxSimRolloutWorker(
-          actor=sim_actor,
-          total_batch=config.actor.num_envs,
-          worker_batch_size=config.actor.inner_batch_size,
-          length=_sim_buffer_length(config.actor.rollout_length, policy.delay),
-          max_game_frames=config.actor.sim_max_game_frames,
-          character_pool=config.actor.sim_character_pool,
-          controller_spacing=multiprocess_env.default_controller_spacing(
-              rl_state),
-          name_code=sim_name_code,
-          reward_config=config.learner.reward,
-          actor_step_chunk_size=max(1, config.agent.batch_steps),
-          async_rollout_inference=config.agent.async_inference,
-          initial_stagger_total_steps=(
-              config.actor.sim_initial_stagger_total_steps),
-          barrier_timeout=config.actor.sim_barrier_timeout,
-          print_every=jax_rollout.stagger_steps_per_worker(
-              config.actor.num_envs // config.actor.inner_batch_size,
-              config.actor.sim_initial_stagger_total_steps,
-          ),
-      )
-
-  elif config.actor.env_backend != 'dolphin':
-    raise ValueError(f'Unknown actor env_backend: {config.actor.env_backend}')
+    main_agent_chars, opp_agent_chars = zip(*char_combination_batch)
+    for player, char in zip(main_players, main_agent_chars):
+      if char is not None:
+        player.character = char
+    for player, char in zip(opponent_players, opp_agent_chars):
+      if char is not None:
+        player.character = char
 
   dolphin_kwargs = [
       dict(
@@ -502,26 +502,90 @@ def run(config: Config):
       ) for i in range(batch_size)
   ]
 
-  env_kwargs: dict[str, tp.Any] = dict(
-      swap_ports=False,
-      legacy_observation_compat=config.actor.legacy_observation_compat,
-  )
+  env_kwargs: dict[str, tp.Any] = dict(swap_ports=False)
   if config.actor.async_envs:
     env_kwargs.update(
         num_steps=config.actor.num_env_steps,
         inner_batch_size=config.actor.inner_batch_size,
     )
 
-  if config.actor.env_backend == 'dolphin':
-    build_actor = lambda: evaluators.RolloutWorker(
-        agent_kwargs=agent_kwargs,
-        dolphin_kwargs=dolphin_kwargs,
-        env_kwargs=env_kwargs,
-        num_envs=config.actor.num_envs,
-        async_envs=config.actor.async_envs,
-        use_gpu=config.actor.gpu_inference,
-        use_fake_envs=config.actor.use_fake_envs,
-    )
+  build_actor = lambda: evaluators.RolloutWorker(
+      agent_kwargs=agent_kwargs,
+      dolphin_kwargs=dolphin_kwargs,
+      env_kwargs=env_kwargs,
+      num_envs=config.actor.num_envs,
+      async_envs=config.actor.async_envs,
+      use_gpu=config.actor.gpu_inference,
+      use_fake_envs=config.actor.use_fake_envs,
+  )
+
+  if config.actor.use_sim_envs:
+    if config.opponent.type == OpponentType.CPU:
+      raise ValueError('Sim env only supports AI-vs-AI opponents.')
+    if config.actor.async_envs:
+      if config.actor.num_envs % config.actor.inner_batch_size:
+        raise ValueError(
+            f'num_envs={config.actor.num_envs} must be divisible by '
+            f'inner_batch_size={config.actor.inner_batch_size} for sim RL.')
+    if config.agent.batch_steps > policy.delay:
+      raise ValueError(
+          f'agent.batch_steps={config.agent.batch_steps} exceeds policy delay '
+          f'{policy.delay} for sim RL.')
+    if config.actor.rollout_length % max(1, config.agent.batch_steps):
+      raise ValueError('agent.batch_steps must divide rollout_length for sim RL.')
+
+    from slippi_ai.sim_env import env as sim_env
+    from slippi_ai.sim_env import jax_rollout
+    from slippi_ai.sim_env.observations import TEAM_IDS
+
+    num_players = config.actor.num_players
+    if num_players not in TEAM_IDS:
+      raise ValueError('actor.num_players must be 2 or 4')
+    ports = tuple(range(1, num_players + 1))
+    teams = TEAM_IDS[num_players]
+    pool = tuple(melee.Character[name.strip().upper()]
+                 for name in config.actor.sim_character_pool.split(','))
+    if not pool or any(character not in sim_env.SUPPORTED_CHARACTERS for character in pool):
+      raise ValueError('sim_character_pool contains unsupported characters')
+    allowed = eval_lib.allowed_characters(rl_state['config'])
+    if allowed is not None and any(character not in allowed for character in pool):
+      raise ValueError('sim_character_pool is outside the policy character domain')
+    rng = np.random.default_rng(config.actor.seed)
+    assignments = rng.integers(len(pool), size=(batch_size, num_players))
+    for kwargs, assignment in zip(dolphin_kwargs, assignments):
+      kwargs['players'] = {
+          port: dolphin_lib.AI(pool[index]) for port, index in zip(ports, assignment)
+      }
+    names_by_port = {
+        port: list(main_agent_names if team == 0 else opp_names)
+        for port, team in zip(ports, teams)
+    }
+    if config.opponent.should_train():
+      merged_kwargs = agent_kwargs[PORT].copy()
+      merged_kwargs['name'] = sum((names_by_port[port] for port in ports), [])
+      rollout_agent_kwargs = {ports: merged_kwargs}
+    else:
+      rollout_agent_kwargs = {}
+      for team, key in ((0, PORT), (1, ENEMY_PORT)):
+        team_ports = tuple(port for port, t in zip(ports, teams) if t == team)
+        kwargs = agent_kwargs[key].copy()
+        kwargs['name'] = sum((names_by_port[port] for port in team_ports), [])
+        rollout_agent_kwargs[team_ports] = kwargs
+
+    def build_actor():
+      return jax_rollout.JaxSimRolloutWorker(
+          agent_kwargs=rollout_agent_kwargs,
+          dolphin_kwargs=dolphin_kwargs,
+          num_envs=config.actor.num_envs,
+          rollout_length=config.actor.rollout_length,
+          use_fake_envs=config.actor.use_fake_envs,
+          async_envs=config.actor.async_envs,
+          inner_batch_size=config.actor.inner_batch_size,
+          copy_data=config.learner.ppo.num_batches > 1,
+          keep_agent_outputs_on_device=True,
+          seed=config.actor.seed,
+          max_game_frames=config.actor.sim_max_game_frames,
+      )
 
   learner_manager = LearnerManager(
       config=config,
@@ -557,7 +621,7 @@ def run(config: Config):
         reversed_name_combination_indices[rev(nc)].append(i)
 
     def get_name_matchup_stats(states: Game) -> dict:
-      tm_kos = reward.compute_rewards(states, damage_ratio=0)  # [T, P, B]
+      tm_kos = reward.ko_diff(states)  # [T, P, B]
       bm_kos = tm_kos.mean(axis=(0, 1))  # [B]
       stats = {}
       for nc, indices in ordered_name_combination_indices.items():
@@ -574,50 +638,41 @@ def run(config: Config):
       metrics: dict,
   ) -> dict:
     step_time = step_profiler.mean_time()
-    latest_step_time = step_profiler.last_time
-    players_per_env = 2 if config.opponent.should_train() else 1
-    frames_per_rollout = (
-        config.actor.num_envs * players_per_env * config.actor.rollout_length)
-    fps = len(trajectories) * frames_per_rollout / step_time
-    latest_fps = (
-        len(trajectories) * frames_per_rollout
-        / max(latest_step_time, 1e-9))
+    sps = 1 / step_time
+    frames_per_rollout = config.actor.num_envs * config.actor.rollout_length
+    fps = len(trajectories) * frames_per_rollout * sps
+    trained_players = (config.actor.num_players if config.actor.use_sim_envs else 2)
+    if not config.opponent.should_train():
+      trained_players //= 2
     mps = fps / (60 * 60)
 
     timings = dict(
         rollout=learner_manager.rollout_profiler.mean_time(),
-        rollout_latest=learner_manager.rollout_profiler.last_time,
-        learner=learner_manager.learner_profiler.mean_time(),
-        learner_latest=learner_manager.learner_profiler.last_time,
+        learner_total=learner_manager.learner_profiler.mean_time(),
         reset=learner_manager.reset_profiler.mean_time(),
         total=step_time,
-        total_latest=latest_step_time,
+        sps=sps,
         fps=fps,
-        fps_latest=latest_fps,
+        policy_fps=fps * trained_players,
         mps=mps,
-        mps_latest=latest_fps / (60 * 60),
+        latest_total=step_profiler.last_time,
+        latest_rollout=learner_manager.rollout_profiler.last_time,
+        latest_learner=learner_manager.learner_profiler.last_time,
     )
-    actor_timing = metrics['actor'].pop('timing')
-    if config.actor.env_backend == 'sim':
-      timings.update(actor_timing['sim'])
-      metrics['actor_counters'] = metrics['actor'].get('counters', {})
-    else:
-      for key in ['env_pop', 'env_push']:
-        timings[key] = actor_timing[key]
+    timings['actor'] = utils.map_nt(
+        lambda x: x * 1000, metrics['actor'].pop('timing'))
 
-      agent_keys = ['agent_step']
-      if config.agent.async_inference:
-        agent_keys.append('agent_pop')
-      for key in agent_keys:
-        timings[key] = actor_timing[key][PORT]
-        timings[key + '_total'] = sum(actor_timing[key].values())
+    # non-fused learner
+    if 'timing' in metrics['learner']:
+      timings['learner'] = metrics['learner'].pop('timing')
 
     states: Game = utils.map_nt(
-        lambda *xs: np.stack(xs, axis=1),
+        lambda *xs: (np.expand_dims(xs[0], axis=1) if len(xs) == 1
+                     else np.stack(xs, axis=1)),
         *[t.states for t in trajectories])
 
     p0_stats = reward.player_stats(
-        states.p0, states.p1, states.stage,
+        states.p0, states.p2, states.stage,
         stalling_threshold=config.learner.reward.stalling_threshold)
 
     if config.opponent.type == OpponentType.SELF:
@@ -625,8 +680,7 @@ def run(config: Config):
           lambda x: x[:, :, :batch_size], states)
       metrics['by_name'] = get_name_matchup_stats(deduplicated_states)
     else:
-      metrics['ko_diff'] = (
-          reward.compute_rewards(states, damage_ratio=0) * MINUTES_PER_FRAME)
+      metrics['ko_diff'] = reward.ko_diff(states) * MINUTES_PER_FRAME
 
     metrics.update(
         timings=timings,
@@ -636,9 +690,7 @@ def run(config: Config):
 
   logger = Logger()
   steps_per_epoch = config.learner.ppo.num_batches
-  players_per_env = 2 if config.opponent.should_train() else 1
-  frames_per_step = (
-      config.actor.num_envs * players_per_env * config.actor.rollout_length)
+  frames_per_step = config.actor.num_envs * config.actor.rollout_length
 
   def flush(epoch: int):
     total_steps = epoch * steps_per_epoch
@@ -651,45 +703,28 @@ def run(config: Config):
     if metrics is None:
       return
 
-    print(
-        f'\nStep: {epoch} total_frames: {metrics["total_frames"]:.0f}',
-        flush=True,
-    )
+    for profiler in [
+        step_profiler, learner_manager.rollout_profiler,
+        learner_manager.learner_profiler, learner_manager.reset_profiler,
+    ]:
+      profiler.reset()
+
+    print('\nStep:', epoch)
 
     timings: dict = metrics['timings']
-    timing_keys = [
-        'total_latest', 'rollout_latest', 'learner_latest',
-        'fps_latest', 'mps_latest',
-        'total', 'rollout', 'learner', 'fps', 'mps',
-        'agent_step_s', 'policy_wait_s', 'policy_dependency_wait_s',
-        'policy_blocking_s', 'env_step_s', 'env_fill_s', 'obs_wait_s',
-        'action_copy_s', 'action_release_s',
-    ]
-    timing_str = ', '.join(
-        f'{key}: {timings[key]:.3f}'
-        for key in timing_keys
-        if key in timings)
-    print(timing_str, flush=True)
-    actor_counters = metrics.get('actor_counters')
-    if actor_counters:
-      counter_str = ', '.join(
-          f'{key}: {value:.0f}'
-          for key, value in sorted(actor_counters.items()))
-      print(f'actor_counters: {counter_str}', flush=True)
+    timings = utils.map_nt(lambda v: f'{v:.3f}', timings)
+    print(timings)
 
     learner_metrics = metrics['learner']
     post_update = learner_metrics['post_update']
     mean_actor_kl = post_update['actor_kl']['mean']
     max_actor_kl = post_update['actor_kl']['max']
-    print(f'actor_kl: mean={mean_actor_kl:.3g} max={max_actor_kl:.3g}',
-          flush=True)
+    print(f'actor_kl: mean={mean_actor_kl:.3g} max={max_actor_kl:.3g}')
     teacher_kl = post_update['teacher_kl']
-    if isinstance(teacher_kl, dict):
-      teacher_kl = teacher_kl['mean']
-    print(f'teacher_kl: {teacher_kl:.3g}', flush=True)
-    print(f'uev: {learner_metrics["value"]["uev"]:.3f}', flush=True)
-    if config.opponent.type != OpponentType.SELF:
-      print(f'ko_diff: {metrics["ko_diff"]:.3f}', flush=True)
+    print(f'teacher_kl: {teacher_kl:.3g}')
+    print(f'uev: {learner_metrics["value"]["uev"]:.3f}')
+    if config.opponent.type is not OpponentType.SELF:
+      print(f'ko_diff: {metrics["ko_diff"]:.3f}')
 
   maybe_flush = utils.Periodically(flush, config.runtime.log_interval)
 
@@ -705,8 +740,10 @@ def run(config: Config):
     )
     pickled_state = pickle.dumps(combined_state)
     logging.info('saving state to %s', pickle_path)
-    with open(pickle_path, 'wb') as f:
+    temporary_path = pickle_path + '.tmp'
+    with open(temporary_path, 'wb') as f:
       f.write(pickled_state)
+    os.replace(temporary_path, pickle_path)
 
   maybe_save = utils.Periodically(save, config.runtime.save_interval)
 
@@ -716,6 +753,9 @@ def run(config: Config):
 
   if not config.dolphin.infinite_time:
     logging.info('Finite time mode, disabling env resets')
+    reset_interval = None
+  elif config.actor.use_sim_envs:
+    logging.info('Sim envs, disabling env resets')
     reset_interval = None
 
   try:
@@ -738,16 +778,20 @@ def run(config: Config):
 
         trajectories, metrics = learner_manager.step(step)
 
-      logger.record(get_log_data(trajectories, metrics))
-      if config.actor.env_backend == 'sim':
-        flush(step)
-      else:
-        maybe_flush(step)
+      logged = logger.record(get_log_data(trajectories, metrics))
+      record = utils.map_single_structure(lambda x: float(np.asarray(x)), logged)
+      record.update(step=step, time=time.time(),
+                    env_frames=config.actor.num_envs * config.actor.rollout_length * steps_per_epoch,
+                    policy_optimizer_step=int(np.asarray(learner.policy_optimizer.step)))
+      with open(os.path.join(expt_dir, 'metrics.jsonl'), 'a') as f:
+        f.write(json.dumps(record, allow_nan=False) + '\n')
+      maybe_flush(step)
 
       maybe_save(step)
       step += 1
 
     save(step)
+    flush(step)
 
   finally:
     learner_manager.actor.stop()

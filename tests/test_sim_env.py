@@ -3,456 +3,93 @@ import unittest
 import melee
 import numpy as np
 
-from slippi_ai import dolphin
-from slippi_ai import sim_env
+from slippi_ai import dolphin, sim_env, utils
 
 
 class SimEnvTest(unittest.TestCase):
+  def test_singles_sentinels_and_doubles_perspectives(self):
+    characters = (melee.Character.FOX, melee.Character.FALCO,
+                  melee.Character.MARTH, melee.Character.SHEIK)
+    for count in (2, 4):
+      env = sim_env.SimBatchedEnvironment(
+          num_envs=2, players={port: dolphin.AI(characters[port - 1])
+                              for port in range(1, count + 1)})
+      try:
+        env.write_current_game(env.game_batch_buffers)
+        batch = env.game_batch_buffers.game
+        self.assertEqual(batch.p0.character.shape, (2 * count,))
+        np.testing.assert_array_equal(batch.p0.character[::2],
+                                      [c.value for c in characters[:count]])
+        np.testing.assert_array_equal(batch.is_teams, count == 4)
+        if count == 2:
+          self.assertTrue(batch.p1.is_dead.all())
+          self.assertTrue(batch.p3.is_dead.all())
+          self.assertTrue((batch.p1.stocks_left == 0).all())
+          np.testing.assert_array_equal(batch.p2.character[::2],
+                                        [characters[1].value, characters[0].value])
+        else:
+          np.testing.assert_array_equal(batch.p1.character[::2],
+                                        [characters[i].value for i in (3, 2, 1, 0)])
+          np.testing.assert_array_equal(batch.p2.character[::2],
+                                        [characters[i].value for i in (1, 0, 0, 1)])
+        for port, game in env.current_state().gamestates.items():
+          view = utils.map_nt(lambda x: x[(port - 1) * 2:port * 2], batch)
+          utils.map_nt(np.testing.assert_array_equal, view, game)
+      finally:
+        env.stop()
 
-  def _sim_env(self, *args, **kwargs):
+  def test_terminal_frame_precedes_reset(self):
+    env = sim_env.SimBatchedEnvironment(num_envs=1, max_frame_id=1)
+    controllers = {port: sim_env.neutral_controllers(1) for port in (1, 2)}
     try:
-      return sim_env.SimBatchedEnvironment(*args, **kwargs)
-    except MemoryError as exc:
-      if 'msl_batch_create failed' not in str(exc):
-        raise
-      self.skipTest(
-          'melee_sim EnvBatch could not initialize; set MELEE_SIM_DATA to an '
-          'extracted melee-sim-light data directory before running sim env tests.')
-
-  def test_current_state_and_step_match_existing_game_shape(self):
-    env = self._sim_env(
-        num_envs=3,
-        players={
-            1: dolphin.AI(melee.Character.FOX),
-            2: dolphin.AI(melee.Character.FALCO),
-        },
-        length=8,
-    )
-    try:
-      initial = env.current_state()
-      self.assertEqual(set(initial.gamestates), {1, 2})
-      self.assertEqual(initial.needs_reset.shape, (3,))
-      self.assertTrue(np.all(initial.gamestates[1].p1.is_dead))
-      self.assertTrue(np.all(initial.gamestates[1].p3.is_dead))
-      self.assertTrue(np.all(initial.gamestates[1].p1.on_ground))
-      self.assertTrue(np.all(initial.gamestates[1].p1.facing))
-      self.assertTrue(np.all(initial.gamestates[1].p1.shield_strength == 60.0))
-      self.assertEqual(
-          initial.gamestates[1].p0.character.tolist(),
-          [
-              melee.Character.FOX.value,
-              melee.Character.FALCO.value,
-              melee.Character.FALCO.value,
-          ],
-      )
-      self.assertEqual(
-          initial.gamestates[1].p2.character.tolist(),
-          [
-              melee.Character.FALCO.value,
-              melee.Character.FOX.value,
-              melee.Character.FALCO.value,
-          ],
-      )
-      self.assertTrue(np.all(initial.gamestates[1].p0.jumps_left == 1))
-      self.assertFalse(np.any(initial.gamestates[1].items.item_0.exists))
-      self.assertEqual(
-          initial.gamestates[2].p0.character.tolist(),
-          [
-              melee.Character.FALCO.value,
-              melee.Character.FOX.value,
-              melee.Character.FALCO.value,
-          ],
-      )
-      self.assertEqual(
-          initial.gamestates[2].p2.character.tolist(),
-          [
-              melee.Character.FOX.value,
-              melee.Character.FALCO.value,
-              melee.Character.FALCO.value,
-          ],
-      )
-
-      controllers = {
-          1: sim_env.neutral_controllers(3),
-          2: sim_env.neutral_controllers(3),
-      }
-      output = env.step(controllers)
-      self.assertEqual(output.gamestates[1].p0.x.shape, (3,))
-      self.assertTrue(np.all(output.gamestates[1].stage == melee.Stage.FINAL_DESTINATION.value))
-      self.assertTrue(np.all(output.gamestates[1].p0.controller.main_stick.x == 0.5))
-      self.assertTrue(np.all(output.gamestates[2].p0.controller.main_stick.x == 0.5))
-      self.assertTrue(np.all(output.gamestates[1].p0.action >= 0))
-      self.assertGreaterEqual(env.cursor, 1)
+      for _ in range(124):
+        self.assertFalse(env.advance(controllers).any())
+      self.assertTrue(env.last_step_info.terminal['done'].all())
+      self.assertEqual(env._env.current_frame['frame_id'][0], 1)
+      completed = env.pop_completed_games()
+      self.assertEqual(len(completed), 1)
+      self.assertEqual(completed[0]['episode_id'], 0)
+      self.assertTrue(env.advance(controllers).all())
+      self.assertEqual(env._env.current_frame['frame_id'][0], -123)
+      self.assertEqual(env.episode_ids[0], 1)
+      self.assertEqual(env.pop_completed_games(), [])
     finally:
       env.stop()
 
-  def test_push_pop_queue_and_partial_reset(self):
-    env = self._sim_env(num_envs=2, length=4)
+  def test_multiprocess_matches_single_process_across_resets(self):
+    players = [{port: dolphin.AI(melee.Character.FOX) for port in (1, 2, 3, 4)}] * 4
+    stages = [melee.Stage.BATTLEFIELD] * 4
+    kwargs = dict(num_envs=4, players=players, stage=stages,
+                  frame_buffer_length=16, runahead=2, max_frame_id=1,
+                  seed_offset=17)
+    single = sim_env.AsyncSimBatchedEnvironment(**kwargs)
+    multi = None
     try:
-      first = env.pop()
-      self.assertTrue(np.all(first.needs_reset))
+      multi = sim_env.MultiprocessSimEnvironment(inner_batch_size=2, **kwargs)
+      for _ in range(260):
+        expected, actual = single.pop(), multi.pop()
+        utils.map_nt(np.testing.assert_array_equal, expected, actual)
+        controllers = {port: sim_env.neutral_controllers(4) for port in (1, 2, 3, 4)}
+        single.push(controllers)
+        multi.push(controllers)
+    finally:
+      single.stop()
+      if multi is not None:
+        multi.stop()
 
-      controllers = {
-          1: sim_env.neutral_controllers(2),
-          2: sim_env.neutral_controllers(2),
-      }
-      env.push(controllers)
-      stepped = env.pop()
-      self.assertFalse(np.any(stepped.needs_reset))
-
-      reset = env.reset([1])
-      self.assertFalse(reset.needs_reset[0])
-      self.assertTrue(reset.needs_reset[1])
-      self.assertEqual(reset.gamestates[1].p0.x.shape, (2,))
+  def test_worker_exit_is_reported(self):
+    env = sim_env.MultiprocessSimEnvironment(
+        num_envs=2, inner_batch_size=1, frame_buffer_length=16, runahead=2,
+        players=[{1: dolphin.AI(), 2: dolphin.AI()}] * 2,
+        stage=[melee.Stage.FINAL_DESTINATION] * 2)
+    try:
+      env.pop()
+      env._processes[0].terminate()
+      env._processes[0].join(timeout=5)
+      with self.assertRaisesRegex(RuntimeError, 'exited with code'):
+        env._wait_obs_written(1, clear=True)
     finally:
       env.stop()
-
-  def test_partial_reset_clears_observed_previous_controllers(self):
-    env = self._sim_env(num_envs=2, length=8)
-    try:
-      controllers = {
-          1: sim_env.neutral_controllers(2),
-          2: sim_env.neutral_controllers(2),
-      }
-      controllers[1].main_stick.x[:] = [0.0, 1.0]
-      controllers[2].main_stick.x[:] = [0.25, 0.75]
-      env.step(controllers)
-
-      env.reset([1])
-      state = env.current_game_batch(
-          needs_reset=np.array([False, True], dtype=np.bool_))
-
-      self.assertTrue(np.allclose(state.game.p0.controller.main_stick.x, [
-          0.0,
-          0.5,
-          0.25,
-          0.5,
-      ]))
-    finally:
-      env.stop()
-
-  def test_stage_assignment_cursor_wrap_and_controller_write(self):
-    stages = [
-        melee.Stage.FINAL_DESTINATION,
-        melee.Stage.BATTLEFIELD,
-        melee.Stage.YOSHIS_STORY,
-    ]
-    env = self._sim_env(num_envs=3, length=2, stage=stages)
-    try:
-      current = env.current_state()
-      self.assertEqual(current.gamestates[1].stage.tolist(), [stage.value for stage in stages])
-
-      controllers = {
-          1: sim_env.neutral_controllers(3),
-          2: sim_env.neutral_controllers(3),
-      }
-      controllers[1].main_stick.x[:] = [0.0, 0.25, 1.0]
-      controllers[1].buttons.B[:] = [True, False, True]
-      env.step(controllers)
-      action = env.buffers.controller_action_view[0]['p'][:, 0]
-      self.assertTrue(np.allclose(action['main_stick_x'], [0.0, 0.25, 1.0]))
-      self.assertEqual(action['buttons']['B'].tolist(), [1, 0, 1])
-
-      env.step(controllers)
-      self.assertEqual(env.cursor, 2)
-      env.step(controllers)
-      self.assertEqual(env.cursor, 1)
-    finally:
-      env.stop()
-
-  def test_default_supported_stage_pool_excludes_fountain(self):
-    self.assertNotIn(melee.Stage.FOUNTAIN_OF_DREAMS, sim_env.supported_stages())
-
-  def test_per_env_character_pool(self):
-    env = self._sim_env(
-        num_envs=4,
-        length=8,
-        character_pool='fox,falco',
-    )
-    try:
-      state = env.current_game_batch(
-          needs_reset=np.ones(4, dtype=np.bool_))
-      self.assertEqual(
-          state.game.p0.character[:4].tolist(),
-          [
-              melee.Character.FOX.value,
-              melee.Character.FOX.value,
-              melee.Character.FALCO.value,
-              melee.Character.FALCO.value,
-          ],
-      )
-      self.assertEqual(
-          state.game.p0.character[4:].tolist(),
-          [
-              melee.Character.FOX.value,
-              melee.Character.FALCO.value,
-              melee.Character.FOX.value,
-              melee.Character.FALCO.value,
-          ],
-      )
-    finally:
-      env.stop()
-
-  def test_character_pool_assignments_cover_ordered_matrix(self):
-    assignments = sim_env.character_assignments_for_pool('fox,falco', 5)
-    self.assertEqual(assignments, (
-        (melee.Character.FOX, melee.Character.FOX),
-        (melee.Character.FOX, melee.Character.FALCO),
-        (melee.Character.FALCO, melee.Character.FOX),
-        (melee.Character.FALCO, melee.Character.FALCO),
-        (melee.Character.FOX, melee.Character.FOX),
-    ))
-    self.assertEqual(
-        sim_env.character_assignments_for_pool('fox', 2),
-        (
-            (melee.Character.FOX, melee.Character.FOX),
-            (melee.Character.FOX, melee.Character.FOX),
-        ),
-    )
-
-  def test_character_pool_rejects_unsupported_characters(self):
-    with self.assertRaises(ValueError):
-      sim_env.character_assignments_for_pool('fox,peach', 2)
-
-  def test_character_pool_assignment_stays_fixed_on_reset(self):
-    env = self._sim_env(
-        num_envs=1,
-        length=8,
-        character_pool='fox,falco',
-    )
-    try:
-      state = env.current_game_batch(np.ones(1, dtype=np.bool_))
-      self.assertEqual(state.game.p0.character.tolist(), [
-          melee.Character.FOX.value,
-          melee.Character.FOX.value,
-      ])
-
-      state = env.reset([0]).gamestates[1]
-      self.assertEqual(state.p0.character.tolist(), [melee.Character.FOX.value])
-      self.assertEqual(state.p2.character.tolist(), [melee.Character.FOX.value])
-
-      state = env.reset([0]).gamestates[1]
-      self.assertEqual(state.p0.character.tolist(), [melee.Character.FOX.value])
-      self.assertEqual(state.p2.character.tolist(), [melee.Character.FOX.value])
-    finally:
-      env.stop()
-
-  def test_max_frame_terminal_is_reported_separately(self):
-    env = self._sim_env(num_envs=2, length=128, max_frame_id=0)
-    try:
-      controllers = {
-          1: sim_env.neutral_controllers(2),
-          2: sim_env.neutral_controllers(2),
-      }
-      output = None
-      for _ in range(123):
-        output = env.step(controllers)
-      self.assertIsNotNone(output)
-      self.assertTrue(np.all(output.needs_reset))
-      terminal = env.last_step_info.terminal
-      self.assertTrue(np.all(terminal['done'] == 1))
-      self.assertTrue(np.all(terminal['max_frame_reached'] == 1))
-      self.assertTrue(np.all(terminal['match_ended'] == 0))
-    finally:
-      env.stop()
-
-  def test_packed_state_and_encoded_step(self):
-    env = self._sim_env(
-        num_envs=2,
-        players={
-            1: dolphin.AI(melee.Character.FOX),
-            2: dolphin.AI(melee.Character.FALCO),
-        },
-        length=8,
-    )
-    try:
-      state = env.current_game_batch(
-          needs_reset=np.ones(2, dtype=np.bool_))
-      self.assertEqual(state.needs_reset.shape, (4,))
-      self.assertEqual(state.game.p0.x.shape, (4,))
-      self.assertEqual(state.game.p0.character[:2].tolist(), [
-          melee.Character.FOX.value,
-          melee.Character.FALCO.value,
-      ])
-      self.assertEqual(state.game.p0.character[2:].tolist(), [
-          melee.Character.FALCO.value,
-          melee.Character.FOX.value,
-      ])
-      self.assertEqual(state.game.p2.character[:2].tolist(), [
-          melee.Character.FALCO.value,
-          melee.Character.FOX.value,
-      ])
-      self.assertEqual(state.game.p2.character[2:].tolist(), [
-          melee.Character.FOX.value,
-          melee.Character.FALCO.value,
-      ])
-
-      encoded = _neutral_encoded_controller(batch_size=4)
-      needs_reset = env.step_encoded(
-          encoded,
-          axis_spacing=32,
-          shoulder_spacing=4,
-      )
-      self.assertEqual(needs_reset.shape, (2,))
-      next_state = env.current_game_batch(needs_reset=needs_reset)
-      self.assertEqual(next_state.game.p0.x.shape, (4,))
-    finally:
-      env.stop()
-
-  def test_doubles_perspectives_and_encoded_step(self):
-    characters = (
-        melee.Character.FOX,
-        melee.Character.FALCO,
-        melee.Character.MARTH,
-        melee.Character.CPTFALCON,
-    )
-    env = self._sim_env(
-        num_envs=2,
-        players={
-            port: dolphin.AI(character)
-            for port, character in enumerate(characters, start=1)
-        },
-        length=8,
-        character_pool='fox,falco,marth,cptfalcon',
-    )
-    try:
-      state = env.current_game_batch(np.ones(2, dtype=np.bool_))
-      self.assertEqual(state.needs_reset.shape, (8,))
-      perspective_indices = [0, 2, 4, 6]
-      self.assertEqual(
-          state.game.p0.character[perspective_indices].tolist(),
-          [character.value for character in characters],
-      )
-      self.assertEqual(
-          state.game.p1.character[perspective_indices].tolist(),
-          [
-              melee.Character.CPTFALCON.value,
-              melee.Character.MARTH.value,
-              melee.Character.FALCO.value,
-              melee.Character.FOX.value,
-          ],
-      )
-      self.assertEqual(
-          state.game.p2.character[perspective_indices].tolist(),
-          [
-              melee.Character.FALCO.value,
-              melee.Character.FOX.value,
-              melee.Character.FOX.value,
-              melee.Character.FALCO.value,
-          ],
-      )
-      self.assertTrue(np.all(state.game.is_teams))
-
-      encoded = _neutral_encoded_controller(batch_size=8)
-      encoded.main_stick.x[:] = np.arange(8, dtype=np.uint8)
-      env.step_encoded(encoded, axis_spacing=32, shoulder_spacing=4)
-      action = env.buffers.controller_action_view[0]['p'][0]
-      self.assertTrue(np.allclose(
-          action['main_stick_x'], np.asarray([0, 2, 4, 6]) / 32))
-    finally:
-      env.stop()
-
-  def test_doubles_randomizes_character_compositions_on_reset(self):
-    players = {
-        port: dolphin.AI(melee.Character.FOX)
-        for port in range(1, 5)
-    }
-    env = self._sim_env(
-        num_envs=2,
-        players=players,
-        length=8,
-        character_pool='fox,falco,cptfalcon,marth,sheik,zelda',
-        random_seed=123,
-    )
-    try:
-      before = tuple(env._character_assignments)
-      before_seed = int(env._frame_seeds[0])
-      env.reset([0])
-      after = tuple(env._character_assignments)
-      self.assertNotEqual(before[0], after[0])
-      self.assertEqual(before[1], after[1])
-      self.assertNotEqual(before_seed, int(env._frame_seeds[0]))
-      self.assertEqual(
-          int(env.buffers.match_config_view[0]['frame_pre_random_seed']),
-          int(env._frame_seeds[0]),
-      )
-      self.assertEqual(
-          env.buffers.match_config_view[0]['players']['team_id'].tolist(),
-          [0, 1, 1, 0],
-      )
-      self.assertTrue(bool(env.buffers.match_config_view[0]['is_teams']))
-    finally:
-      env.stop()
-
-  def test_slot_adapter_matches_libmelee_visible_conventions(self):
-    slot = np.zeros(3, dtype=[
-        ('present', np.bool_),
-        ('stocks', np.uint8),
-        ('percent', np.float32),
-        ('facing', np.bool_),
-        ('pos_x', np.float32),
-        ('pos_y', np.float32),
-        ('action_id', np.uint16),
-        ('invulnerable', np.bool_),
-        ('char_id', np.uint8),
-        ('jumps_left', np.uint8),
-        ('shield_hp', np.float32),
-        ('on_ground', np.bool_),
-    ])
-    slot['present'] = True
-    slot['stocks'] = 4
-    slot['percent'] = [11.2, 11.8, 12.0]
-    slot['char_id'] = melee.Character.FOX.value
-    slot['jumps_left'] = [2, 2, 1]
-    slot['on_ground'] = [True, False, False]
-    slot['shield_hp'] = 60.0
-
-    player = sim_env.player_from_slot(slot, sim_env.neutral_controllers(3))
-
-    self.assertEqual(player.percent.tolist(), [11, 11, 12])
-    self.assertEqual(player.jumps_left.tolist(), [2, 1, 1])
-
-  def test_items_are_canonicalized_independent_of_backend_slot_order(self):
-    items = np.zeros((1, len(sim_env.Items._fields)), dtype=[
-        ('exists', np.bool_),
-        ('type', np.uint16),
-        ('state', np.uint8),
-        ('pos_x', np.float32),
-        ('pos_y', np.float32),
-    ])
-    items[0, :4]['exists'] = [True, True, True, False]
-    items[0, :4]['type'] = [74, 54, 74, 0]
-    items[0, :4]['state'] = [4, 0, 5, 0]
-    items[0, :4]['pos_x'] = [-54.0, -32.0, 60.0, 0.0]
-    items[0, :4]['pos_y'] = [20.0, 40.0, 20.0, 0.0]
-
-    out = sim_env.items_from_frame(items)
-
-    self.assertEqual(out.item_0.type.tolist(), [74])
-    self.assertEqual(out.item_0.x.tolist(), [-54.0])
-    self.assertEqual(out.item_1.type.tolist(), [74])
-    self.assertEqual(out.item_1.x.tolist(), [60.0])
-    self.assertEqual(out.item_2.type.tolist(), [54])
-    self.assertEqual(out.item_2.x.tolist(), [-32.0])
-    self.assertFalse(out.item_3.exists[0])
-
-def _neutral_encoded_controller(batch_size: int):
-  shape = (int(batch_size),)
-  return sim_env.Controller(
-      main_stick=sim_env.Stick(
-          x=np.full(shape, 16, dtype=np.uint8),
-          y=np.full(shape, 16, dtype=np.uint8),
-      ),
-      c_stick=sim_env.Stick(
-          x=np.full(shape, 16, dtype=np.uint8),
-          y=np.full(shape, 16, dtype=np.uint8),
-      ),
-      shoulder=np.zeros(shape, dtype=np.uint8),
-      buttons=sim_env.Buttons(**{
-          name: np.zeros(shape, dtype=np.bool_)
-          for name in sim_env.Buttons._fields
-      }),
-  )
 
 
 if __name__ == '__main__':

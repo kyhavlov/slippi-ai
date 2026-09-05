@@ -9,7 +9,7 @@ def main():
   parser.add_argument('output')
   parser.add_argument(
       '--learner-param-dtype',
-      choices=('float32', 'bfloat16'),
+      choices=('float32',),
       default='float32',
   )
   args = parser.parse_args()

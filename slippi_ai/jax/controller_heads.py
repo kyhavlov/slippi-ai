@@ -12,7 +12,6 @@ from slippi_ai.controller_heads import (
     DistanceOutputs,
     ControllerType,
 )
-from slippi_ai.controller_lib import neutral_controller
 from slippi_ai import controller_heads
 
 from slippi_ai.jax import embed, jax_utils
@@ -67,7 +66,7 @@ class ControllerHead(nnx.Module, controller_heads.ControllerHead[ControllerType]
     """Determines how controllers are embedded (e.g. discretized)."""
 
   def dummy_controller(self, shape: tp.Sequence[int]) -> ControllerType:
-    return self.controller_embedding.from_state(neutral_controller(shape))
+    return self.controller_embedding.dummy(shape)
 
   def dummy_sample_outputs(self, shape: tp.Sequence[int]) -> SampleOutputs[ControllerType]:
     return SampleOutputs(
@@ -166,7 +165,7 @@ class AutoRegressiveComponent(nnx.Module):
       **kwargs,
   ) -> tp.Tuple[Array, SampleOutputs]:
     # Directly connect from the same component at time t-1
-    prev_embedding = self.embedder(prev_raw)
+    prev_embedding = self.embedder(prev_raw).astype(residual.dtype)
     input_ = jnp.concatenate([residual, prev_embedding], axis=-1)
     # Project down to the size desired by the component
     logits = self._encoder(input_)
@@ -177,19 +176,9 @@ class AutoRegressiveComponent(nnx.Module):
     return residual, SampleOutputs(controller_state=sample, logits=logits)
 
   def _decoder_update(self, sample: Array) -> Array:
-    # For one-hot controller components, Linear(one_hot(sample)) is exactly a
-    # decoder-kernel row gather plus bias. This avoids materializing [B, K]
-    # one-hot arrays in the autoregressive hot path.
-    if isinstance(self.embedder, embed.OneHotEmbedding):
-      kernel = self.decoder.kernel[...]
-      bias = self.decoder.bias[...]
-      return jnp.take(kernel, sample.astype(jnp.int32), axis=0) + bias
-    if isinstance(self.embedder, embed.BoolEmbedding):
-      kernel = self.decoder.kernel[...]
-      bias = self.decoder.bias[...]
-      sample_f32 = jnp.expand_dims(sample.astype(kernel.dtype), -1)
-      return sample_f32 * kernel[0] + bias
-    sample_embedding = self.embedder(sample)
+    # A row gather's fp16 scatter gradient serializes and loses precision
+    # when thousands of frames choose the same controller value.
+    sample_embedding = self.embedder(sample).astype(jax_utils.module_dtype(self.decoder))
     return self.decoder(sample_embedding)
 
   def distance(
@@ -199,7 +188,7 @@ class AutoRegressiveComponent(nnx.Module):
       target_raw: Array,
   ) -> tp.Tuple[Array, DistanceOutputs]:
     # Directly connect from the same component at time t-1
-    prev_embedding = self.embedder(prev_raw)
+    prev_embedding = self.embedder(prev_raw).astype(residual.dtype)
     input_ = jnp.concatenate([residual, prev_embedding], axis=-1)
     # Project down to the size desired by the component
     logits = self._encoder(input_)
@@ -215,7 +204,7 @@ class AutoRegressiveComponent(nnx.Module):
       prev_raw: Array,
       target_raw: Array,
   ) -> tp.Tuple[Array, Array]:
-    prev_embedding = self.embedder(prev_raw)
+    prev_embedding = self.embedder(prev_raw).astype(residual.dtype)
     input_ = jnp.concatenate([residual, prev_embedding], axis=-1)
     logits = self._encoder(input_)
     residual = residual + self._decoder_update(target_raw)

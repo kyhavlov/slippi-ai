@@ -93,9 +93,12 @@ class Embedding(Generic[In, Out], abc.ABC):
         f'{type(self).__name__} does not support distribution')
 
   def kl_divergence(self, logits_p: Array, logits_q: Array) -> Array:
+    logits_p = logits_p.astype(jnp.float32)
+    logits_q = logits_q.astype(jnp.float32)
     return self.distribution(logits_p).kl_divergence(self.distribution(logits_q))
 
   def entropy(self, logits: Array) -> Array:
+    logits = logits.astype(jnp.float32)
     return self.distribution(logits).entropy()
 
 class BoolEmbedding(Embedding[np.bool, np.bool]):
@@ -117,19 +120,19 @@ class BoolEmbedding(Embedding[np.bool, np.bool]):
     return jnp.expand_dims(jnp.where(t, self.on, self.off), -1)
 
   def distance(self, distribution: Array, target: Array):
-    logits = jnp.squeeze(distribution, axis=-1)
+    logits = jnp.squeeze(distribution, axis=-1).astype(jnp.float32)
     return optax.sigmoid_binary_cross_entropy(
         logits, target)
 
   def sample(self, rng: jax.Array, distribution: Array, temperature=None, **_):
-    logits = jnp.squeeze(distribution, axis=-1)
+    logits = jnp.squeeze(distribution, axis=-1).astype(jnp.float32)
     if temperature is not None:
       logits = logits / temperature
     probs = jax.nn.sigmoid(logits)
     return jax.random.bernoulli(rng, probs)
 
   def distribution(self, distribution: Array) -> tfp.distributions.Bernoulli:
-    logits = jnp.squeeze(distribution, axis=-1)
+    logits = jnp.squeeze(distribution, axis=-1).astype(jnp.float32)
     return tfp.distributions.Bernoulli(logits=logits)
 
 embed_bool = BoolEmbedding()
@@ -246,16 +249,17 @@ class OneHotEmbedding(Embedding[int, T]):
     return jnp.argmax(embedded, axis=-1).astype(self.dtype)
 
   def distance(self, distribution: Array, target: Array):
-    return optax.softmax_cross_entropy_with_integer_labels(distribution, target)
+    return optax.softmax_cross_entropy_with_integer_labels(
+        distribution.astype(jnp.float32), target)
 
   def sample(self, rng: jax.Array, distribution: Array, temperature=None, **_):
-    logits = distribution
+    logits = distribution.astype(jnp.float32)
     if temperature is not None:
       logits = logits / temperature
     return jax.random.categorical(rng, logits, axis=-1).astype(self.dtype)
 
   def distribution(self, distribution: Array) -> tfp.distributions.Categorical:
-    return tfp.distributions.Categorical(logits=distribution, dtype=self.dtype)
+    return tfp.distributions.Categorical(logits=distribution.astype(jnp.float32), dtype=self.dtype)
 
 NT = TypeVar("NT")
 
@@ -554,7 +558,7 @@ class MLPWrapper(nnx.Module, Embedding[In, Out]):
     return self._embed.from_state(state)
 
   def __call__(self, inputs: Out) -> Array:
-    return self._mlp(self._embed(inputs))
+    return self._mlp(self._embed(inputs).astype(jax_utils.module_dtype(self._mlp)))
 
   def map(self, f, *args: Out) -> Out:
     return self._embed.map(f, *args)
@@ -701,9 +705,12 @@ class CompoundEmbedding(Embedding[In, Out]):
     return self._embed_mid.distribution(distribution)
 
   def kl_divergence(self, logits_p: Array, logits_q: Array) -> Array:
+    logits_p = logits_p.astype(jnp.float32)
+    logits_q = logits_q.astype(jnp.float32)
     return self._embed_mid.kl_divergence(logits_p, logits_q)
 
   def entropy(self, logits: Array) -> Array:
+    logits = logits.astype(jnp.float32)
     return self._embed_mid.entropy(logits)
 
 def make_custom_v1_embedding(

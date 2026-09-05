@@ -1,4 +1,4 @@
-"""One-way conversion from legacy TF checkpoints to native JAX RL checkpoints."""
+"""Convert TF policy and value weights for native JAX PPO initialization."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from slippi_ai.jax import networks
 from slippi_ai.jax import saving
 from slippi_ai.jax import tf_checkpoint
 from slippi_ai.jax import train_lib
-from slippi_ai.jax.rl import learner as learner_lib
 
 
 def convert_state(
@@ -22,16 +21,17 @@ def convert_state(
     *,
     learner_param_dtype: str = 'float32',
 ) -> dict:
+  if learner_param_dtype != 'float32':
+    raise ValueError('Keep converted master weights in float32; select fp16 compute in the learner or agent.')
   config = tf_checkpoint.jax_config_from_tf_config(source_state['config'])
   config['version'] = saving.VERSION
+  items_type = config['embed']['items']['type']
+  if hasattr(items_type, 'value'):
+    config['embed']['items']['type'] = items_type.value
   _add_missing_network_embed(config['value_function']['network'])
 
   train_config = dataclass_from_dict(train_lib.Config, copy.deepcopy(config))
   policy = tf_checkpoint.load_policy_from_tf_state(
-      source_state,
-      param_dtype=learner_param_dtype,
-  )
-  teacher = tf_checkpoint.load_policy_from_tf_state(
       source_state,
       param_dtype=learner_param_dtype,
   )
@@ -40,31 +40,14 @@ def convert_state(
       rngs=nnx.Rngs(1),
   )
 
-  value_state = jax_utils.get_module_state(value_function)
-  value_state = tf_checkpoint.cast_floating_state(
-      value_state,
-      learner_param_dtype,
-  )
+  value_state = source_state['state']['value_function']
+  if not isinstance(value_state, dict):
+    value_state = tf_checkpoint.convert_value_function_params(value_function, value_state)
   jax_utils.set_module_state(value_function, value_state)
-  tf_checkpoint.set_compute_dtype(value_function, learner_param_dtype)
-
-  learner_config = dataclass_from_dict(
-      learner_lib.LearnerConfig,
-      copy.deepcopy(source_state.get('rl_config', {}).get('learner', {})),
-  )
-  learner = learner_lib.Learner(
-      config=learner_config,
-      teacher=teacher,
-      policy=policy,
-      value_function=value_function,
-  )
-  learner.restore_from_imitation(
-      source_state['state'],
-      param_dtype=learner_param_dtype,
-  )
 
   converted = dict(
-      state=learner.get_state(),
+      state=dict(policy=jax_utils.get_module_state(policy),
+                 value_function=jax_utils.get_module_state(value_function)),
       config=config,
       name_map=copy.deepcopy(source_state.get('name_map', {})),
       step=int(source_state.get('step', source_state['state'].get('step', 0))),

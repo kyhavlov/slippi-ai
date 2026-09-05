@@ -15,35 +15,184 @@ from slippi_ai.flag_utils import dataclass_from_dict
 from slippi_ai.jax import controller_heads, embed, jax_utils, networks, policies
 
 
-def _set_path(params: dict, path: str, value: np.ndarray):
+ArrayTree = dict[str | int, tp.Any]
+
+
+def _path_parts(path: str) -> list[str | int]:
+  result: list[str | int] = []
+  for part in path.split('/'):
+    result.append(int(part) if part.isdecimal() else part)
+  return result
+
+
+def _get_path(tree_: ArrayTree, path: str):
+  cursor = tree_
+  for part in _path_parts(path):
+    cursor = cursor[part]
+  return cursor
+
+
+def _set_path(params: ArrayTree, path: str, value: np.ndarray) -> None:
   cursor = params
-  parts = path.split('/')
+  parts = _path_parts(path)
   for part in parts[:-1]:
-    key = int(part) if part.isdecimal() and int(part) in cursor else part
-    cursor = cursor[key]
-  last = parts[-1]
-  key = int(last) if last.isdecimal() and int(last) in cursor else last
-  cursor[key] = np.asarray(value)
+    cursor = cursor[part]
+  expected = np.asarray(cursor[parts[-1]])
+  value = np.asarray(value)
+  if value.shape != expected.shape:
+    raise ValueError(
+        f'shape mismatch for {path}: source {value.shape} != target {expected.shape}')
+  cursor[parts[-1]] = value
 
 
-def _split_gates(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-  i, f, g, o = np.split(np.asarray(x), 4, axis=-1)
-  return i, f, g, o
+def _numeric_keys(mapping: dict) -> list[int]:
+  return sorted(key for key in mapping if isinstance(key, int))
 
 
-def _set_opponent_context_params(
-    input_preprocessor: dict,
-    bias: np.ndarray,
-    kernel: np.ndarray,
-):
-  if '_process_set_context' in input_preprocessor:
-    context = input_preprocessor['_process_set_context']
-  elif '_query' in input_preprocessor:
-    context = input_preprocessor['_query']
-  else:
-    raise KeyError('opponent pooling context module not found')
-  context['layers'][0]['bias'] = np.asarray(bias)
-  context['layers'][0]['kernel'] = np.asarray(kernel)
+def _split_lstm_gates(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+  return tuple(np.split(np.asarray(x), 4, axis=-1))
+
+
+def _combined_kernel_shape(core: dict, gates: tuple[str, ...]) -> tuple[int, int]:
+  kernels = [np.asarray(core[gate]['kernel']) for gate in gates]
+  rows = {kernel.shape[0] for kernel in kernels}
+  if len(rows) != 1:
+    raise ValueError(f'inconsistent LSTM gate kernel input sizes: {rows}')
+  return (rows.pop(), sum(kernel.shape[1] for kernel in kernels))
+
+
+class LeafReader:
+  """Sequential TF leaf reader with target-shape validation."""
+
+  def __init__(self, source_state):
+    self._leaves = [np.asarray(x) for x in tree.flatten(source_state)]
+    self._index = 0
+
+  @property
+  def remaining(self) -> int:
+    return len(self._leaves) - self._index
+
+  def read(self, expected_shape: tuple[int, ...], label: str) -> np.ndarray:
+    if self._index >= len(self._leaves):
+      raise ValueError(f'ran out of TensorFlow leaves while reading {label}')
+    value = self._leaves[self._index]
+    if value.shape != expected_shape:
+      raise ValueError(
+          f'shape mismatch for TF leaf {self._index} ({label}): '
+          f'{value.shape} != {expected_shape}')
+    self._index += 1
+    return value
+
+  def finish(self):
+    if self._index != len(self._leaves):
+      raise ValueError(
+          f'converted {self._index} TensorFlow leaves but checkpoint has '
+          f'{len(self._leaves)} leaves')
+
+
+def _set_from_leaf(params: ArrayTree, reader: LeafReader, path: str) -> None:
+  expected_shape = np.asarray(_get_path(params, path)).shape
+  value = reader.read(expected_shape, path)
+  _set_path(params, path, value)
+
+
+def _convert_autoregressive_head(params: ArrayTree, reader: LeafReader) -> None:
+  head = params['_controller_head']
+  if 'res_blocks' not in head or 'to_residual' not in head:
+    raise ValueError('only legacy autoregressive TensorFlow controller heads are supported')
+
+  # The legacy TF pickle stores leaves in module traversal order. The JAX head
+  # has the same logical layers but different tree names, so conversion is a
+  # shape-checked replay of that known order into the target parameter tree.
+  for block_index in _numeric_keys(head['res_blocks']):
+    block = head['res_blocks'][block_index]
+    base = f'_controller_head/res_blocks/{block_index}'
+    _set_from_leaf(params, reader, f'{base}/decoder/bias')
+    _set_from_leaf(params, reader, f'{base}/decoder/kernel')
+    for layer_index in _numeric_keys(block['_encoder']['layers']):
+      layer_base = f'{base}/_encoder/layers/{layer_index}'
+      _set_from_leaf(params, reader, f'{layer_base}/bias')
+      _set_from_leaf(params, reader, f'{layer_base}/kernel')
+
+  _set_from_leaf(params, reader, '_controller_head/to_residual/bias')
+  _set_from_leaf(params, reader, '_controller_head/to_residual/kernel')
+
+
+def _convert_lstm_layer(params: ArrayTree, reader: LeafReader, layer_index: int) -> None:
+  core_base = f'network/_network/_layers/{layer_index}/_net/_core'
+  core = _get_path(params, core_base)
+  if not all(gate in core for gate in ('hi', 'hf', 'hg', 'ho', 'ii', 'if_', 'ig', 'io')):
+    raise ValueError(f'only LSTM tx_like recurrent layers are supported: {core_base}')
+
+  hidden_shape = _combined_kernel_shape(core, ('hi', 'hf', 'hg', 'ho'))
+  input_shape = _combined_kernel_shape(core, ('ii', 'if_', 'ig', 'io'))
+  bias_shape = (sum(np.asarray(core[gate]['bias']).shape[0]
+                    for gate in ('hi', 'hf', 'hg', 'ho')),)
+
+  hidden_kernel = reader.read(hidden_shape, f'{core_base}/hidden_kernel')
+  input_kernel = reader.read(input_shape, f'{core_base}/input_kernel')
+  bias = reader.read(bias_shape, f'{core_base}/bias')
+
+  # TF keeps each LSTM core as combined i/f/g/o matrices; the JAX module stores
+  # one small linear per gate. Split the combined tensors without changing gate
+  # order so converted checkpoints remain numerically equivalent.
+  for gate_name, gate_value in zip(('hi', 'hf', 'hg', 'ho'), _split_lstm_gates(hidden_kernel)):
+    _set_path(params, f'{core_base}/{gate_name}/kernel', gate_value)
+  for gate_name, gate_value in zip(('ii', 'if_', 'ig', 'io'), _split_lstm_gates(input_kernel)):
+    _set_path(params, f'{core_base}/{gate_name}/kernel', gate_value)
+  for gate_name, gate_value in zip(('hi', 'hf', 'hg', 'ho'), _split_lstm_gates(bias)):
+    _set_path(params, f'{core_base}/{gate_name}/bias', gate_value)
+
+
+def _convert_network(params: ArrayTree, reader: LeafReader, network_config: dict) -> None:
+  if network_config['name'] != 'tx_like':
+    raise ValueError(
+        f"only legacy tx_like TensorFlow policy networks are supported; "
+        f"got {network_config['name']!r}")
+
+  layers = params['network']['_network']['_layers']
+  layer_indices = _numeric_keys(layers)
+  if not layer_indices or layer_indices[0] != 0:
+    raise ValueError('expected tx_like network layer 0 to be the input encoder')
+
+  _set_from_leaf(params, reader, 'network/_network/_layers/0/_module/bias')
+  _set_from_leaf(params, reader, 'network/_network/_layers/0/_module/kernel')
+
+  remaining = layer_indices[1:]
+  if len(remaining) % 2:
+    raise ValueError(f'expected recurrent/FFW layer pairs after encoder, got {remaining}')
+
+  for recurrent_layer, ffw_layer in zip(remaining[::2], remaining[1::2]):
+    _convert_lstm_layer(params, reader, recurrent_layer)
+    ffw_base = f'network/_network/_layers/{ffw_layer}/_module'
+    _set_from_leaf(params, reader, f'{ffw_base}/layernorm/bias')
+    _set_from_leaf(params, reader, f'{ffw_base}/layernorm/scale')
+    _set_from_leaf(params, reader, f'{ffw_base}/linear1/bias')
+    _set_from_leaf(params, reader, f'{ffw_base}/linear1/kernel')
+    _set_from_leaf(params, reader, f'{ffw_base}/linear2/bias')
+    _set_from_leaf(params, reader, f'{ffw_base}/linear2/kernel')
+
+
+def _skip_legacy_policy_value_readout(reader: LeafReader, network_config: dict) -> None:
+  """Skip the TF policy tuple's trailing value readout, if present.
+
+  Legacy TF policy checkpoints can carry a scalar value readout at the end of
+  the policy parameter tuple even though the saved checkpoint also has a
+  separate `state["value_function"]`. JAX `Policy` has no corresponding module,
+  and the previous converter did not use these leaves. Keep that behavior
+  explicit and shape-checked instead of silently accepting arbitrary leftovers.
+  """
+  if reader.remaining == 0:
+    return
+
+  tx_like = network_config.get('tx_like', {})
+  hidden_size = int(tx_like.get('hidden_size', 0))
+  if reader.remaining != 2 or hidden_size <= 0:
+    raise ValueError(
+        f'unsupported extra TensorFlow policy leaves: {reader.remaining} remain')
+
+  reader.read((1,), 'legacy policy value readout bias')
+  reader.read((hidden_size, 1), 'legacy policy value readout kernel')
 
 
 def jax_config_from_tf_config(config: dict) -> dict:
@@ -103,145 +252,51 @@ def policy_from_tf_config(
   )
 
 
-def convert_policy_params(
-    policy: policies.Policy,
-    tf_policy_state: tp.Any,
-) -> dict:
-  """Convert TF policy tuple leaves into a named JAX policy state dict."""
-  tf_leaves = [np.asarray(x) for x in tree.flatten(tf_policy_state)]
+def _convert_mlp(params: ArrayTree, reader: LeafReader, path: str) -> None:
+  layers = _get_path(params, path)['layers']
+  for index in _numeric_keys(layers):
+    for name in ('bias', 'kernel'):
+      _set_from_leaf(params, reader, f'{path}/layers/{index}/{name}')
+
+
+def _convert_item_embeddings(params: ArrayTree, reader: LeafReader) -> None:
+  modules = params['network']['_embed_module'].get('_embedding_modules', {})
+  for index in _numeric_keys(modules):
+    _convert_mlp(params, reader, f'network/_embed_module/_embedding_modules/{index}/_mlp')
+
+
+def _convert_opponent_pooling(params: ArrayTree, reader: LeafReader) -> None:
+  preprocessor = params['network'].get('_input_preprocessor', {})
+  if not preprocessor:
+    return
+  _convert_mlp(params, reader, 'network/_input_preprocessor/_opp_enc')
+  context = '_process_set_context' if '_process_set_context' in preprocessor else '_query'
+  _convert_mlp(params, reader, f'network/_input_preprocessor/{context}')
+
+
+def convert_policy_params(policy: policies.Policy, tf_policy_state: tp.Any) -> dict:
+  """Convert every TF policy leaf with shape and traversal checks."""
   params = jax_utils.get_module_state(policy)
-
-  if len(tf_leaves) != 145:
-    raise ValueError(f'Expected 145 TF policy leaves, got {len(tf_leaves)}')
-
-  # Controller head. TF stores decoder before encoder for each component; the
-  # JAX module owns the same arrays under explicit encoder/decoder names.
-  for i in range(13):
-    tf_base = 4 + i * 8
-    jax_base = f'_controller_head/res_blocks/{i}'
-    _set_path(params, f'{jax_base}/decoder/bias', tf_leaves[tf_base])
-    _set_path(params, f'{jax_base}/decoder/kernel', tf_leaves[tf_base + 1])
-    _set_path(params, f'{jax_base}/_encoder/layers/0/bias', tf_leaves[tf_base + 2])
-    _set_path(params, f'{jax_base}/_encoder/layers/0/kernel', tf_leaves[tf_base + 3])
-    _set_path(params, f'{jax_base}/_encoder/layers/2/bias', tf_leaves[tf_base + 4])
-    _set_path(params, f'{jax_base}/_encoder/layers/2/kernel', tf_leaves[tf_base + 5])
-    _set_path(params, f'{jax_base}/_encoder/layers/4/bias', tf_leaves[tf_base + 6])
-    _set_path(params, f'{jax_base}/_encoder/layers/4/kernel', tf_leaves[tf_base + 7])
-
-  _set_path(params, '_controller_head/to_residual/bias', tf_leaves[108])
-  _set_path(params, '_controller_head/to_residual/kernel', tf_leaves[109])
-
-  # Item MLP.
-  item_base = 'network/_embed_module/_embedding_modules/0/_mlp'
-  _set_path(params, f'{item_base}/layers/0/bias', tf_leaves[110])
-  _set_path(params, f'{item_base}/layers/0/kernel', tf_leaves[111])
-  _set_path(params, f'{item_base}/layers/2/bias', tf_leaves[112])
-  _set_path(params, f'{item_base}/layers/2/kernel', tf_leaves[113])
-
-  # Opponent pooling.
-  _set_path(params, 'network/_input_preprocessor/_opp_enc/layers/0/bias', tf_leaves[0])
-  _set_path(params, 'network/_input_preprocessor/_opp_enc/layers/0/kernel', tf_leaves[1])
-  _set_opponent_context_params(
-      params['network']['_input_preprocessor'],
-      tf_leaves[2],
-      tf_leaves[3],
-  )
-
-  # Main recurrent stack encoder.
-  _set_path(params, 'network/_network/_layers/0/_module/bias', tf_leaves[114])
-  _set_path(params, 'network/_network/_layers/0/_module/kernel', tf_leaves[115])
-
-  for layer_index in range(3):
-    tf_base = 116 + layer_index * 9
-    recurrent_layer = 1 + layer_index * 2
-    ffw_layer = recurrent_layer + 1
-    recurrent_base = f'network/_network/_layers/{recurrent_layer}/_net/_core'
-    w_h_i, w_h_f, w_h_g, w_h_o = _split_gates(tf_leaves[tf_base])
-    w_i_i, w_i_f, w_i_g, w_i_o = _split_gates(tf_leaves[tf_base + 1])
-    b_i, b_f, b_g, b_o = _split_gates(tf_leaves[tf_base + 2])
-
-    _set_path(params, f'{recurrent_base}/hi/kernel', w_h_i)
-    _set_path(params, f'{recurrent_base}/hf/kernel', w_h_f)
-    _set_path(params, f'{recurrent_base}/hg/kernel', w_h_g)
-    _set_path(params, f'{recurrent_base}/ho/kernel', w_h_o)
-    _set_path(params, f'{recurrent_base}/ii/kernel', w_i_i)
-    _set_path(params, f'{recurrent_base}/if_/kernel', w_i_f)
-    _set_path(params, f'{recurrent_base}/ig/kernel', w_i_g)
-    _set_path(params, f'{recurrent_base}/io/kernel', w_i_o)
-    _set_path(params, f'{recurrent_base}/hi/bias', b_i)
-    _set_path(params, f'{recurrent_base}/hf/bias', b_f)
-    _set_path(params, f'{recurrent_base}/hg/bias', b_g)
-    _set_path(params, f'{recurrent_base}/ho/bias', b_o)
-
-    ffw_base = f'network/_network/_layers/{ffw_layer}/_module'
-    _set_path(params, f'{ffw_base}/layernorm/bias', tf_leaves[tf_base + 3])
-    _set_path(params, f'{ffw_base}/layernorm/scale', tf_leaves[tf_base + 4])
-    _set_path(params, f'{ffw_base}/linear1/bias', tf_leaves[tf_base + 5])
-    _set_path(params, f'{ffw_base}/linear1/kernel', tf_leaves[tf_base + 6])
-    _set_path(params, f'{ffw_base}/linear2/bias', tf_leaves[tf_base + 7])
-    _set_path(params, f'{ffw_base}/linear2/kernel', tf_leaves[tf_base + 8])
-
+  reader = LeafReader(tf_policy_state)
+  _convert_opponent_pooling(params, reader)
+  _convert_autoregressive_head(params, reader)
+  _convert_item_embeddings(params, reader)
+  _convert_network(params, reader, {'name': 'tx_like'})
+  _skip_legacy_policy_value_readout(reader, {'tx_like': {'hidden_size': policy.network.output_size}})
+  reader.finish()
   return params
 
 
-def convert_value_function_params(
-    value_function,
-    tf_value_state: tp.Any,
-) -> dict:
-  """Convert TF value-function tuple leaves into a named JAX state dict."""
-  tf_leaves = [np.asarray(x) for x in tree.flatten(tf_value_state)]
+def convert_value_function_params(value_function, tf_value_state: tp.Any) -> dict:
+  """Preserve the separate TF value network, including item and team embeddings."""
   params = jax_utils.get_module_state(value_function)
-
-  if len(tf_leaves) != 21:
-    raise ValueError(f'Expected 21 TF value-function leaves, got {len(tf_leaves)}')
-
-  # Item MLP.
-  item_base = 'network/_embed_module/_embedding_modules/0/_mlp'
-  _set_path(params, f'{item_base}/layers/0/bias', tf_leaves[0])
-  _set_path(params, f'{item_base}/layers/0/kernel', tf_leaves[1])
-  _set_path(params, f'{item_base}/layers/2/bias', tf_leaves[2])
-  _set_path(params, f'{item_base}/layers/2/kernel', tf_leaves[3])
-
-  # Opponent pooling.
-  _set_path(params, 'network/_input_preprocessor/_opp_enc/layers/0/bias', tf_leaves[4])
-  _set_path(params, 'network/_input_preprocessor/_opp_enc/layers/0/kernel', tf_leaves[5])
-  _set_opponent_context_params(
-      params['network']['_input_preprocessor'],
-      tf_leaves[6],
-      tf_leaves[7],
-  )
-
-  # Main recurrent stack encoder.
-  _set_path(params, 'network/_network/_layers/0/_module/bias', tf_leaves[8])
-  _set_path(params, 'network/_network/_layers/0/_module/kernel', tf_leaves[9])
-
-  recurrent_base = 'network/_network/_layers/1/_net/_core'
-  w_h_i, w_h_f, w_h_g, w_h_o = _split_gates(tf_leaves[10])
-  w_i_i, w_i_f, w_i_g, w_i_o = _split_gates(tf_leaves[11])
-  b_i, b_f, b_g, b_o = _split_gates(tf_leaves[12])
-  _set_path(params, f'{recurrent_base}/hi/kernel', w_h_i)
-  _set_path(params, f'{recurrent_base}/hf/kernel', w_h_f)
-  _set_path(params, f'{recurrent_base}/hg/kernel', w_h_g)
-  _set_path(params, f'{recurrent_base}/ho/kernel', w_h_o)
-  _set_path(params, f'{recurrent_base}/ii/kernel', w_i_i)
-  _set_path(params, f'{recurrent_base}/if_/kernel', w_i_f)
-  _set_path(params, f'{recurrent_base}/ig/kernel', w_i_g)
-  _set_path(params, f'{recurrent_base}/io/kernel', w_i_o)
-  _set_path(params, f'{recurrent_base}/hi/bias', b_i)
-  _set_path(params, f'{recurrent_base}/hf/bias', b_f)
-  _set_path(params, f'{recurrent_base}/hg/bias', b_g)
-  _set_path(params, f'{recurrent_base}/ho/bias', b_o)
-
-  ffw_base = 'network/_network/_layers/2/_module'
-  _set_path(params, f'{ffw_base}/layernorm/bias', tf_leaves[13])
-  _set_path(params, f'{ffw_base}/layernorm/scale', tf_leaves[14])
-  _set_path(params, f'{ffw_base}/linear1/bias', tf_leaves[15])
-  _set_path(params, f'{ffw_base}/linear1/kernel', tf_leaves[16])
-  _set_path(params, f'{ffw_base}/linear2/bias', tf_leaves[17])
-  _set_path(params, f'{ffw_base}/linear2/kernel', tf_leaves[18])
-
-  _set_path(params, 'value_head/bias', tf_leaves[19])
-  _set_path(params, 'value_head/kernel', tf_leaves[20])
+  reader = LeafReader(tf_value_state)
+  _convert_item_embeddings(params, reader)
+  _convert_opponent_pooling(params, reader)
+  _convert_network(params, reader, {'name': 'tx_like'})
+  _set_from_leaf(params, reader, 'value_head/bias')
+  _set_from_leaf(params, reader, 'value_head/kernel')
+  reader.finish()
   return params
 
 
@@ -249,6 +304,8 @@ def _dtype_from_name(name: str):
   normalized = str(name).lower()
   if normalized in ('float32', 'fp32', 'f32'):
     return jnp.float32
+  if normalized in ('float16', 'fp16', 'f16'):
+    return jnp.float16
   if normalized in ('bfloat16', 'bf16'):
     return jnp.bfloat16
   raise ValueError(f'Unsupported JAX policy dtype: {name}')
@@ -268,14 +325,6 @@ def cast_floating_state(state: dict, dtype_name: str) -> dict:
   return jax.tree.map(cast_leaf, state)
 
 
-def set_compute_dtype(module, dtype_name: str):
-  dtype = _dtype_from_name(dtype_name)
-  compute_dtype = None if dtype == jnp.float32 else dtype
-  target = getattr(module, 'network', module)
-  if hasattr(target, 'set_compute_dtype'):
-    target.set_compute_dtype(compute_dtype)
-
-
 def load_policy_from_tf_state(
     state: dict,
     *,
@@ -289,5 +338,4 @@ def load_policy_from_tf_state(
     params = convert_policy_params(policy, policy_state)
   params = cast_floating_state(params, param_dtype)
   jax_utils.set_module_state(policy, params)
-  set_compute_dtype(policy, param_dtype)
   return policy

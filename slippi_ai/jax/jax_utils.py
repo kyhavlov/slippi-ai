@@ -15,6 +15,8 @@ from jax.sharding import Mesh, NamedSharding, PartitionSpec as PS
 from flax import nnx
 from flax.nnx.transforms.transforms import _resolve_bound_callable
 
+from slippi_ai import utils
+
 Array = jax.Array
 
 P = tp.ParamSpec('P')
@@ -63,8 +65,82 @@ def num_devices() -> int:
   """Get the number of local devices."""
   return jax.local_device_count()
 
+def struct_dtype(struct) -> tp.Optional[jnp.dtype]:
+  leaves = jax.tree_util.tree_leaves(struct)
+  floating_dtypes = set[jnp.dtype]()
+  for leaf in leaves:
+    assert isinstance(leaf, jax.Array), f'Expected all leaves to be jax arrays, got {type(leaf)}.'
+    if jnp.issubdtype(leaf.dtype, jnp.floating):
+      floating_dtypes.add(leaf.dtype)
+  if not floating_dtypes:
+    return None
+  if len(floating_dtypes) > 1:
+    raise ValueError(f'Multiple floating point dtypes found in struct: {floating_dtypes}')
+  return floating_dtypes.pop()
+
+def module_dtype(module: nnx.Module) -> jnp.dtype:
+  state = nnx.state(module, nnx.Param)
+  dtype = struct_dtype(state)
+  if dtype is None:
+    raise ValueError('No floating point parameters found in module.')
+  return dtype
+
+def cast_floats_to_dtype(struct: T, dtype: jnp.dtype) -> T:
+  """Cast all floating point parameters in the module to the given dtype."""
+  return jax.tree.map(
+      lambda x: x.astype(dtype) if jnp.issubdtype(x.dtype, jnp.floating) else x,
+      struct)
+
+ModT = tp.TypeVar('ModT', bound=nnx.Module)
+
+def cast_params_to_dtype(module: ModT, dtype) -> ModT:
+  """Cast nnx.Param variables to given dtype."""
+  graphdef, state = nnx.split(module, nnx.Param)
+  new_state = cast_floats_to_dtype(state, dtype)
+  return nnx.merge(graphdef, new_state)
+
+def with_compute_dtype(
+    loss_fn: tp.Callable[tp.Concatenate[ModT, P], T],
+    dtype: jnp.dtype,
+) -> tp.Callable[tp.Concatenate[ModT, P], T]:
+  """Wraps loss_fn(module, ...) to cast params to bf16 before computing.
+
+  Gradients flow back as fp32 through JAX's VJP of the dtype cast, so
+  master weights and optimizer state remain fp32.
+  """
+  @functools.wraps(loss_fn)
+  def wrapped(module: ModT, *args: P.args, **kwargs: P.kwargs):
+    casted_module = cast_params_to_dtype(module, dtype=dtype)
+    return loss_fn(casted_module, *args, **kwargs)
+  return wrapped
 
 # Other utilities
+
+class MultiMap(tp.Protocol):
+
+  @tp.overload
+  def __call__(self, f: tp.Callable[[tp.Any], tp.Any], x: T, /) -> T:
+    ...
+
+  @tp.overload
+  def __call__(self, f: tp.Callable[[tp.Any, tp.Any], tp.Any], x: T, y: T, /) -> T:
+    ...
+
+  @tp.overload
+  def __call__(self, f: tp.Callable[[tp.Any, tp.Any, tp.Any], tp.Any], x: T, y: T, z: T, /) -> T:
+    ...
+
+  def __call__(self, f: tp.Callable, *args: T) -> T:
+    ...
+
+fast_map: MultiMap = tp.cast(MultiMap, jax.tree.map)
+
+class SliceMap(tp.Protocol):
+  def __call__(self, s: slice | tuple[slice, ...], struct: T) -> T:
+    ...
+
+slice_map: SliceMap = lambda s, struct: jax.tree.map(lambda x: x[s], struct)
+
 
 def mean_and_variance(xs: Array) -> tuple[Array, Array]:
   mean = jnp.mean(xs)
@@ -120,7 +196,7 @@ def get_module_state(module: nnx.Module, to_numpy: bool = True) -> dict:
 def set_module_state(module: nnx.Module | nnx.Optimizer, state_dict: dict):
   """Set the state of a module from a pure dict."""
   state = nnx.state(module)
-  nnx.replace_by_pure_dict(state, state_dict)
+  nnx.replace_by_pure_dict(state, jax.tree.map(jnp.asarray, state_dict))
   nnx.update(module, state)
 
 class MLP(nnx.Module):
@@ -290,18 +366,69 @@ Data = tp.TypeVar('Data')
 State = tp.TypeVar('State')
 GradsT = tp.TypeVar('GradsT')
 AuxT = tp.TypeVar('AuxT')
+Outputs = tp.TypeVarTuple('Outputs')
 Loss = Array
-ModT = tp.TypeVar('ModT', bound=nnx.Module)
 Grads = tp.Any
 
+def no_loss(
+    loss_fn: tp.Callable[P, tuple[Loss, *Outputs]],
+) -> tp.Callable[P, tuple[*Outputs]]:
+
+  @functools.wraps(loss_fn)
+  def wrapped(*args: P.args, **kwargs: P.kwargs) -> tuple[*Outputs]:
+    return loss_fn(*args, **kwargs)[1:]
+
+  return wrapped
 
 def grad_with_aux(
-    f: tp.Callable[P, tp.Tuple[Loss, AuxT]],
+    f: tp.Callable[P, tuple[Loss, AuxT]],
     argnums: int | tp.Sequence[int] = 0,
+    take_mean: bool = True,
+    fp32_grads: bool = True,
+    loss_scale: tp.Optional[float] = None,
 ) -> tp.Callable[P, tuple[Grads, AuxT]]:
   """Adds type signature to nnx.grad."""
-  return nnx.grad(f, argnums=argnums, has_aux=True)
 
+  def g(*args: P.args, **kwargs: P.kwargs):
+    loss, aux = f(*args, **kwargs)
+    if take_mean:
+      loss = jnp.mean(loss)
+    if loss_scale is not None:
+      loss = loss * loss_scale
+    return loss, aux
+
+  _grad_fn = nnx.grad(g, argnums=argnums, has_aux=True)
+
+  def grad_fn(*args: P.args, **kwargs: P.kwargs):
+    grad, aux = _grad_fn(*args, **kwargs)
+    if fp32_grads:
+      grad = jax.tree.map(lambda x: x.astype(jnp.float32), grad)
+    if loss_scale is not None:
+      grad = jax.tree.map(lambda x: x / loss_scale, grad)
+    return grad, aux
+
+  return grad_fn
+
+def grad_with_aux_tuple(
+    f: tp.Callable[P, tuple[Loss, *Outputs]],
+    take_mean: bool = True,
+    fp32_grads: bool = True,
+    loss_scale: tp.Optional[float] = None,
+) -> tp.Callable[P, tuple[Grads, *Outputs]]:
+
+  def packed_loss_fn(*args: P.args, **kwargs: P.kwargs):
+    outputs = f(*args, **kwargs)
+    return outputs[0], outputs[1:]
+
+  packed_grad_fn = grad_with_aux(
+      packed_loss_fn, take_mean=take_mean,
+      fp32_grads=fp32_grads, loss_scale=loss_scale)
+
+  def grad_fn(*args: P.args, **kwargs: P.kwargs):
+    grad, aux = packed_grad_fn(*args, **kwargs)
+    return (grad, *aux)
+
+  return grad_fn
 
 def pcast_module(module: ModT, axis_name: str, *, to: str) -> ModT:
   graphdef, state = nnx.split(module)
@@ -333,7 +460,6 @@ def loss_fn_with_mean(
 
 
 Inputs = tp.TypeVarTuple('Inputs')
-Outputs = tp.TypeVarTuple('Outputs')
 
 def sharded_grads(
     # Note: loss_fn should return loss of shape [B]
@@ -450,6 +576,7 @@ def _typed_transform(
 jit = _typed_transform(jax.jit)
 nnx_jit = _typed_transform(nnx.jit)
 shard_map = _typed_transform(jax.shard_map)
+annotate_function = _typed_transform(jax.profiler.annotate_function)
 
 def grad0(
     f: tp.Callable[tp.Concatenate[T, P], Loss],
@@ -778,7 +905,191 @@ def cached_functional_jit(
     donate_argnums=donate_argnums,
     **jit_kwargs)
 
-# TODO: accept kwargs?
+def microbatch_array(x: jax.Array, axis: int, microbatch_size: int):
+  new_shape = x.shape[:axis] + (-1, microbatch_size) + x.shape[axis+1:]
+  return x.reshape(new_shape)
+
+def unmicrobatch_array(x: jax.Array, axis: int):
+  assert len(x.shape) > axis + 1
+  new_shape = x.shape[:axis] + (-1,) + x.shape[axis+2:]
+  return x.reshape(new_shape)
+
+def get_batch_size(axis_prefix: T, struct: T) -> int:
+  full_in_axes = jax.tree.broadcast(axis_prefix, struct)
+  batch_sizes = jax.tree.map(lambda x, axis: x.shape[axis], struct, full_in_axes)
+  batch_sizes: set[int] = set(jax.tree.leaves(batch_sizes))
+  if len(batch_sizes) != 1:
+    raise ValueError('Got different batch sizes')
+  return batch_sizes.pop()
+
+def microbatch_struct(axis_prefix: T, struct: T, microbatch_size: int) -> T:
+  return utils.map_nt(
+      lambda axis, substruct: utils.map_nt(
+          functools.partial(microbatch_array, axis=axis, microbatch_size=microbatch_size),
+          substruct),
+      axis_prefix, struct)
+
+def microbatch_fn(
+    f: tp.Callable[tp.Concatenate[ModT, P], T],
+    microbatch_size: int,  # 0 means no microbatching
+    input_batch_dims: int | tuple = 0,
+    output_batch_dims: int | tuple = 0,
+) -> tp.Callable[tp.Concatenate[ModT, P], T]:
+  mbs = microbatch_size
+
+  if microbatch_size == 0:
+    return f
+
+  def microbatched(
+      module: ModT, *args: P.args, **kwargs: P.kwargs,
+  ) -> T:
+    batch_size = get_batch_size(input_batch_dims, args)
+
+    if batch_size % mbs != 0:
+      raise ValueError(f'microbatch size {mbs} must divide batch size {batch_size}')
+
+    full_in_axes = jax.tree.broadcast(input_batch_dims, args)
+    microbatched_inputs = utils.map_nt(
+        functools.partial(microbatch_array, microbatch_size=mbs),
+        args, full_in_axes)
+
+    output_shapes = nnx.eval_shape(f, module, *args, **kwargs)
+    full_out_axes = jax.tree.broadcast(output_batch_dims, output_shapes)
+
+    def with_kwargs(module: ModT, *args: P.args):
+      return f(module, *args, **kwargs)
+
+    scan_fn = nnx.scan(
+        with_kwargs,
+        in_axes=(None, *full_in_axes),
+        out_axes=full_out_axes,
+    )
+
+    microbatched_outputs = scan_fn(module, *microbatched_inputs)
+    return jax.tree.map(unmicrobatch_array, microbatched_outputs, full_out_axes)
+
+  return microbatched
+
+def microbatched_grads(
+    loss_fn: tp.Callable[tp.Concatenate[ModT, P], tuple[Loss, *Outputs]],
+    microbatch_size: int,
+    input_batch_dims: int | tuple = 0,
+    output_batch_dims: int | tuple = 0,  # doesn't include Loss
+    take_mean: bool = True,
+    fp32_grads: bool = True,
+    loss_scale: tp.Optional[float] = None,
+):
+  mbs = microbatch_size
+  grad_fn = grad_with_aux_tuple(
+      loss_fn, take_mean=take_mean,
+      fp32_grads=fp32_grads, loss_scale=loss_scale)
+
+  if microbatch_size == 0:
+    return grad_fn
+
+  def compute_grads(
+      module: ModT, *args: P.args, **kwargs: P.kwargs,
+  ) -> tuple[Grads, *Outputs]:
+    batch_size = get_batch_size(input_batch_dims, args)
+
+    num_microbatches, r = divmod(batch_size, mbs)
+    if r != 0:
+      raise ValueError(f'microbatch size {mbs} must divide batch size {batch_size}')
+
+    logging.info(f'Split inputs into {num_microbatches} microbatches of size {mbs}')
+    full_in_axes = jax.tree.broadcast(input_batch_dims, args)
+    microbatched_inputs = jax.tree.map(
+        functools.partial(microbatch_array, microbatch_size=mbs),
+        args, full_in_axes)
+
+    output_shapes = nnx.eval_shape(grad_fn, module, *args, **kwargs)
+    zero_grads = jax.tree.map(jnp.zeros_like, output_shapes[0])
+
+    full_out_axes = jax.tree.broadcast(output_batch_dims, output_shapes[1:])
+
+    @nnx.scan(
+        in_axes=(None, nnx.Carry, *full_in_axes),
+        out_axes=(nnx.Carry, *full_out_axes),
+    )
+    def scan_fn(module: ModT, grads_acc: Grads, *args: P.args):
+      grads_and_outputs = grad_fn(module, *args, **kwargs)
+      new_grads_acc: Grads = jax.tree.map(jnp.add, grads_and_outputs[0], grads_acc)
+      return (new_grads_acc, *grads_and_outputs[1:])
+
+    grads_and_outputs = scan_fn(module, zero_grads, *microbatched_inputs)
+
+    grads = grads_and_outputs[0]
+    if take_mean:
+      grads = jax.tree.map(lambda g: g / num_microbatches, grads)
+
+    microbatched_outputs = grads_and_outputs[1:]
+    outputs = jax.tree.map(unmicrobatch_array, microbatched_outputs, full_out_axes)
+
+    return (grads, *outputs)
+
+  return compute_grads
+
+def run_loss_fn(
+    module: ModT,
+    loss_fn: tp.Callable[tp.Concatenate[ModT, Data, State, P], tuple[Loss, AuxT, State, *Outputs]],
+    input_batch_dims: int | tuple = 0,
+    output_batch_dims: int | tuple = 0,  # doesn't include Loss
+    microbatch_size: int = 0,
+) -> tp.Callable[tp.Concatenate[Data, State, P], tuple[AuxT, State, *Outputs]]:
+  run_fn = no_loss(loss_fn)
+
+  if microbatch_size != 0:
+    run_fn = microbatch_fn(
+        run_fn,
+        microbatch_size=microbatch_size,
+        input_batch_dims=input_batch_dims,
+        output_batch_dims=output_batch_dims)
+
+  jit_run = nnx_jit(run_fn, donate_argnums=(0, 2))
+  return cached_partial(jit_run, module)
+
+def train_fn(
+    loss_fn: tp.Callable[tp.Concatenate[ModT, Data, State, P], tuple[Loss, AuxT, State, *Outputs]],
+    input_batch_dims: int | tuple = 0,
+    output_batch_dims: int | tuple = 0,  # doesn't include Loss
+    microbatch_size: int = 0,
+    fp32_grads: bool = True,
+    loss_scale: tp.Optional[float] = None,
+) -> tp.Callable[tp.Concatenate[ModT, nnx.Optimizer[ModT], Data, State, P], tuple[AuxT, State, *Outputs]]:
+
+  grad_fn = microbatched_grads(
+      loss_fn, microbatch_size,
+      input_batch_dims=input_batch_dims,
+      output_batch_dims=output_batch_dims,
+      fp32_grads=fp32_grads,
+      loss_scale=loss_scale,
+  )
+
+  def train(
+      module: ModT, optimizer: nnx.Optimizer[ModT],
+      data: Data, state: State, *args: P.args, **kwargs: P.kwargs,
+  ) -> tuple[AuxT, State, *Outputs]:
+    outputs = grad_fn(module, data, state, *args, **kwargs)
+    optimizer.update(module, outputs[0])
+    return outputs[1:]
+
+  return train
+
+def cached_train_fn(
+    module: ModT,
+    optimizer: nnx.Optimizer[ModT],
+    loss_fn: tp.Callable[tp.Concatenate[ModT, Data, State, P], tuple[Loss, AuxT, State, *Outputs]],
+    input_batch_dims: int | tuple = 0,
+    output_batch_dims: int | tuple = 0,  # doesn't include Loss
+    microbatch_size: int = 0,
+    loss_scale: tp.Optional[float] = None,
+) -> tp.Callable[tp.Concatenate[Data, State, P], tuple[AuxT, State, *Outputs]]:
+
+  train = train_fn(loss_fn, input_batch_dims, output_batch_dims, microbatch_size,
+                   loss_scale=loss_scale)
+  jit_train = nnx_jit(train, donate_argnums=(0, 1, 3))
+  return cached_partial(jit_train, module, optimizer)
+
 def data_parallel_train(
     module: ModT,
     optimizer: nnx.Optimizer[ModT],
@@ -1069,7 +1380,6 @@ def prefetch_data(
     queue.append(put_data(buffer, item))
 
   yield from queue
-
 
 # Misc
 

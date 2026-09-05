@@ -76,20 +76,16 @@ def get_bad_ledge_grabs(player: Player, opponent: Player) -> np.ndarray:
 def get_bad_ledge_grabs_team(player: Player, opponents: Sequence[Player]) -> np.ndarray:
   return _get_bad_ledge_grabs_multi(player, opponents)
 
-def normalize(xys, epsilon=1e-6):
-  r = np.sqrt(np.sum(np.square(xys), axis=-1, keepdims=True))
-  return xys / (r + epsilon)
-
 def _compute_approach_core(
     player: Player,
     opponent_xy: np.ndarray,
 ) -> np.ndarray:
-  xy = np.stack([player.x, player.y], axis=-1)
-  v = xy[1:] - xy[:-1]
-
-  dxy = normalize(opponent_xy - xy)
-
-  approach_factor = np.sum(v * dxy[:-1], axis=-1)
+  dx = opponent_xy[..., 0] - player.x
+  dy = opponent_xy[..., 1] - player.y
+  distance = np.sqrt(np.square(dx) + np.square(dy)) + 1e-6
+  approach_factor = (
+      np.diff(player.x, axis=0) * (dx / distance)[:-1]
+      + np.diff(player.y, axis=0) * (dy / distance)[:-1])
 
   # Player teleports when respawning.
   dying = is_dying(player.action)
@@ -391,6 +387,14 @@ def compute_rewards(
     raise ValueError('Reward calculation produced non-finite values.')
 
   return rewards
+
+def ko_diff(game: Game) -> np.ndarray:
+  """Team-normalized KO difference without shaping or percent weighting."""
+  deaths = [process_deaths(player.action) for player in
+            (game.p0, game.p1, game.p2, game.p3)]
+  return (deaths[2] + deaths[3] - deaths[0] - deaths[1]) / np.where(
+      np.asarray(game.is_teams)[1:], 2, 1)
+
 
 def player_stats(
     player: Player,

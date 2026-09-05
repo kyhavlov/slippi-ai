@@ -303,9 +303,10 @@ class LayerNorm(nnx.Module):
     self.bias = nnx.Param(jnp.zeros((residual_size,), dtype=jnp.float32))
 
   def __call__(self, inputs: Array) -> Array:
-    centered = inputs - jnp.mean(inputs, axis=-1, keepdims=True)
+    values = inputs.astype(jnp.float32)
+    centered = values - jnp.mean(values, axis=-1, keepdims=True)
     stddev = jnp.sqrt(jnp.mean(jnp.square(centered), axis=-1, keepdims=True))
-    return centered / stddev * self.scale + self.bias
+    return (centered / stddev * self.scale + self.bias).astype(inputs.dtype)
 
 class Identity(Network[InputTree, InputTree]):
   """Identity network."""
@@ -506,6 +507,31 @@ class GRU(RecurrentWrapper, BuildableNetwork[Array, Array]):
         output_size=hidden_size,
         remat=remat)
 
+class LSTMCell(nnx.LSTMCell):
+  """Combined gate matmuls with the existing per-gate checkpoint layout."""
+
+  def project_input(self, inputs):
+    kernel = jnp.concatenate([
+        gate.kernel[...] for gate in (self.ii, self.if_, self.ig, self.io)], axis=-1)
+    inputs, kernel = self.promote_dtype((inputs, kernel), dtype=self.dtype)
+    return inputs @ kernel
+
+  def step_projected(self, carry, projected):
+    c, h = carry
+    gates = (self.hi, self.hf, self.hg, self.ho)
+    kernel = jnp.concatenate([gate.kernel[...] for gate in gates], axis=-1)
+    bias = jnp.concatenate([gate.bias[...] for gate in gates])
+    h, kernel, bias = self.promote_dtype((h, kernel, bias), dtype=self.dtype)
+    # Same equations as nnx.OptimizedLSTMCell, without changing saved weights.
+    i, f, g, o = jnp.split(projected + (h @ kernel + bias), 4, axis=-1)
+    new_c = self.gate_fn(f) * c + self.gate_fn(i) * self.activation_fn(g)
+    new_h = self.gate_fn(o) * self.activation_fn(new_c)
+    return (new_c, new_h), new_h
+
+  def __call__(self, carry, inputs):
+    return self.step_projected(carry, self.project_input(inputs))
+
+
 class LSTM(RecurrentWrapper, BuildableNetwork[Array, Array]):
   @classmethod
   def name(cls) -> str:
@@ -519,7 +545,7 @@ class LSTM(RecurrentWrapper, BuildableNetwork[Array, Array]):
 
   def __init__(self, rngs: nnx.Rngs, input_size: int, hidden_size: int, remat: bool = False):
     super().__init__(
-        nnx.LSTMCell(
+        LSTMCell(
             in_features=input_size,
             hidden_features=hidden_size,
             rngs=rngs,
@@ -527,6 +553,25 @@ class LSTM(RecurrentWrapper, BuildableNetwork[Array, Array]):
         input_size=input_size,
         output_size=hidden_size,
         remat=remat)
+
+  def unroll(self, inputs, reset, initial_state):
+    # Inputs are known for the whole training sequence. Project them in one
+    # matmul; only the hidden-state projection belongs inside the recurrent loop.
+    projected = self._core.project_input(inputs)
+    fresh_state = self.initial_state(reset.shape[1:], nnx.Rngs(0))
+    state_dtype = first_floating_dtype(initial_state)
+    step = LSTMCell.step_projected
+    if self._remat:
+      step = nnx.remat(step, prevent_cse=False)
+
+    @nnx.scan(in_axes=(None, nnx.Carry, 0), out_axes=(nnx.Carry, 0))
+    def scan(core, carry, frame):
+      values, resetting = frame
+      carry = where_pytree(resetting, fresh_state, carry)
+      return cast_floating_tree(step(core, carry, values), state_dtype)
+
+    final_state, outputs = scan(self._core, initial_state, (projected, reset))
+    return outputs, final_state
 
 
 class ResBlock(nnx.Module):
@@ -780,7 +825,12 @@ class SimpleEmbedModule(nnx.Module, EmbedModule[Action]):
     return self._embed_game.from_state(game)
 
   def __call__(self, state_action: StateAction[S, Action]) -> Array:
-    return self._embed_state_action(state_action)
+    # Bind the static embedding tree to the modules transformed by NNX.
+    embedding = copy.deepcopy(self._embed_state_action, {
+        id(original): current for original, current in zip(
+            _collect_embedding_modules(self._embed_state_action),
+            self._embedding_modules, strict=True)})
+    return embedding(state_action)
 
 
 def _collect_embedding_modules(embedding: embed_lib.Embedding) -> list[nnx.Module]:
@@ -810,10 +860,6 @@ class SimpleEmbedNetwork(StateActionNetwork[Action]):
     self._input_preprocessor = input_preprocessor
     self._network = network
     self._remat = remat
-    self._compute_dtype = None
-
-  def set_compute_dtype(self, dtype):
-    self._compute_dtype = dtype
 
   @property
   def output_size(self) -> int:
@@ -824,7 +870,7 @@ class SimpleEmbedNetwork(StateActionNetwork[Action]):
 
   def initial_state(self, batch_size: Shape, rngs: nnx.Rngs) -> RecurrentState:
     state = self._network.initial_state(batch_size, rngs)
-    return cast_floating_tree(state, self._compute_dtype)
+    return cast_floating_tree(state, jax_utils.module_dtype(self))
 
   def encode(self, state_action: StateAction[S, Controller]) -> StateAction[S, Action]:
     return self._embed_module.encode(state_action)
@@ -837,9 +883,9 @@ class SimpleEmbedNetwork(StateActionNetwork[Action]):
       embedded = nnx.remat(apply)(self._embed_module, state_action)
     else:
       embedded = self._embed_module(state_action)
+    embedded = cast_floating_tree(embedded, jax_utils.module_dtype(self))
     if self._input_preprocessor is not None:
       embedded = self._input_preprocessor(embedded)
-    embedded = cast_floating_tree(embedded, self._compute_dtype)
     return embedded
 
   def step(
@@ -892,7 +938,7 @@ class ControllerRNN(nnx.Module, tp.Generic[Action]):
       raise ValueError('ControllerRNN requires at least one embedded component.')
 
     rnn_constructor = dict(
-        lstm=nnx.LSTMCell,
+        lstm=LSTMCell,
         gru=nnx.GRUCell,
     )[rnn_cell]
 
@@ -914,11 +960,13 @@ class ControllerRNN(nnx.Module, tp.Generic[Action]):
 
     # TODO: pass rngs properly? maybe reuse from __init__?
     hidden_state = self._initial_state_fn(input_shape, rngs=nnx.Rngs(0))
+    dtype = jax_utils.module_dtype(self)
+    hidden_state = cast_floating_tree(hidden_state, dtype)
 
     for cell, embed, component in zip(
         self._cells, self._embed_flat,
         self._embed_controller.flatten(controller)):
-      hidden_state, output = cell(hidden_state, embed(component))
+      hidden_state, output = cell(hidden_state, embed(component).astype(dtype))
 
     return output  # type: ignore
 

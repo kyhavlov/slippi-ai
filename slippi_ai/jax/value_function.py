@@ -89,6 +89,7 @@ class ValueFunction(nnx.Module):
 
       discounts = jnp.where(respawn_happened, discounts_on_death, discounts)
 
+    discounts = jnp.where(frames.is_resetting[1:], 0, discounts)
     value_targets = rl_lib.discounted_returns(
         rewards=rewards,
         discounts=discounts,
