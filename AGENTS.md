@@ -44,6 +44,17 @@
 - Sync scripts (`sync_to_vast.sh`, `sync_to_d2.sh`) push/pull to remote storage—verify credentials and dry-run.
 
 ## Core Workflows
+### Workload host and Discord priority
+- Run training, evaluation, conversion, and performance workloads on `training-host`
+  in `~/git/slippi-ai`, using its `.venv` environment. Do not run these workloads
+  on the local workstation.
+- Launch workloads through `python scripts/with_discord_priority.py -- COMMAND`.
+  It polls `http://127.0.0.1:8765/activity` and pauses the workload process group
+  whenever a Discord session is active or the endpoint is unavailable. Keep
+  worker processes in the inherited process group so they pause together.
+- Reserve GPU memory for the Discordbot; disable JAX's default preallocation.
+  Report both end-to-end RL throughput and any time spent paused for Discord.
+
 ### 1. Build / Update Dataset
 1. Drop .slp archives into `data/Raw`.
 2. Run `python slippi_db/parse_local.py --root=data` for parquet generation.
@@ -59,6 +70,9 @@
 1. Start from imitation checkpoint (`--config.teacher` in `scripts/rl_doubles.sh:28`).
 2. Tune env counts / rollout length according to hardware; optional singles mix via `--config.actor.enable_singles`.
 3. Self-play stats stream to wandb; checkpoints rotate under `experiments/rl/<tag>`.
+- For decomp/JAX training on training-host, use `scripts/rl_decomp_demo.sh` and
+  `scripts/eval_decomp_demo.sh`. See `docs/decomp_fp16_rl.md` for native source
+  requirements, TensorFlow conversion, measured throughput, and validation.
 
 ### 4. Evaluation & Deployment
 - `scripts/eval_doubles.py:1` pits agents vs each other/humans using `DOLPHIN_PATH`/`ISO_PATH`.
