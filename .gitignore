@@ -155,6 +155,9 @@ pickled_models/
 bot-replays/
 bot*.json
 *.AppImage
+*.AppImage.backup-*
+*.AppImage.bak-*
+*.AppImage.zsync
 *.iso
 scripts/*.ps1
 scripts/*doubles*.sh
@@ -186,4 +189,7 @@ melee_data/
 wandb_*
 .msl/
 reports/triage/
+/repro_artifacts/
+*.pcap
+*.pcapng
 top_100_meta_players_by_mode.txt
