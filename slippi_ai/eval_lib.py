@@ -29,9 +29,14 @@ Sample = Callable[
 def dummy_sample_outputs(
     controller_embedding: embed.Embedding[tp.Any, embed.Action],
     shape: tp.Sequence[int],
+    legacy_controller_compat: bool = True,
 ):
+  controller_state = (
+      controller_embedding.dummy(shape)
+      if legacy_controller_compat
+      else controller_embedding.from_state(neutral_controller(shape)))
   return SampleOutputs(
-      controller_state=controller_embedding.from_state(neutral_controller(shape)),
+      controller_state=controller_state,
       logits=controller_embedding.dummy_embedding(shape),
   )
 
@@ -46,6 +51,7 @@ class FakeAgent:
     del multi_step_size
     self._sample_outputs = dummy_sample_outputs(
         policy.controller_embedding, [batch_size])
+    self._prev_controller = self._sample_outputs.controller_state
     self.hidden_state = policy.initial_state(batch_size)
     self._name_code = embed.NAME_DTYPE(0)
 
@@ -80,6 +86,7 @@ class BasicAgent:
       run_on_cpu: bool = False,
       multi_step_size: int = 1,
       assume_game_is_from_state: bool = False,
+      legacy_controller_compat: bool = True,
   ):
     sample_kwargs = {} if sample_kwargs is None else sample_kwargs
     self._policy = policy
@@ -92,8 +99,10 @@ class BasicAgent:
     # The controller_head may discretize certain components of the action.
     # Agents only work with the discretized action space; you will need
     # to call `decode` on the action before sending it to Dolphin.
-    default_controller = self._embed_controller.from_state(
-        neutral_controller([batch_size]))
+    default_controller = (
+        self._embed_controller.dummy([batch_size])
+        if legacy_controller_compat
+        else self._embed_controller.from_state(neutral_controller([batch_size])))
     self._prev_controller = default_controller
 
     def sample(
@@ -316,6 +325,7 @@ class DelayedAgent:
       batch_size: int,
       console_delay: int = 0,
       batch_steps: int = 0,
+      legacy_controller_compat: bool = True,
       **agent_kwargs,
   ):
     policy = saving.load_policy_from_state(state)
@@ -327,6 +337,7 @@ class DelayedAgent:
         policy=policy,
         batch_size=batch_size,
         multi_step_size=self.batch_steps,
+        legacy_controller_compat=legacy_controller_compat,
         **agent_kwargs)
     self.warmup = self._agent.warmup
     self._policy = policy
@@ -339,7 +350,9 @@ class DelayedAgent:
 
     self.delay = policy.delay - console_delay
     self.dummy_sample_outputs = dummy_sample_outputs(
-        self.embed_controller, [batch_size])
+        self.embed_controller,
+        [batch_size],
+        legacy_controller_compat=legacy_controller_compat)
     self._reset_delay_queue()
 
     # TODO: put this in the BasicAgent?
@@ -383,15 +396,8 @@ class DelayedAgent:
     self.pop = self._output_queue.get
     self.peek_n = self._output_queue.peek_n
 
-  def _reset_all_lanes_if_needed(self, needs_reset: np.ndarray):
-    if np.asarray(needs_reset).size and np.all(needs_reset):
-      self._input_queue = []
-      self._agent._prev_controller = self.dummy_sample_outputs.controller_state
-      self._reset_delay_queue()
-
   # Present the same interface as the async agent.
   def push(self, game: embed.Game, needs_reset: np.ndarray):
-    self._reset_all_lanes_if_needed(needs_reset)
     if self._batch_steps == 0:
       with self.step_profiler:
         sampled_controller = self._agent.step(game, needs_reset)
@@ -431,6 +437,7 @@ class JaxDelayedAgent:
       batch_size: int,
       console_delay: int = 0,
       batch_steps: int = 0,
+      legacy_controller_compat: bool = True,
       name_code: tp.Union[int, tp.Sequence[int]] = 0,
       sample_kwargs: dict | None = None,
       compile: bool = True,
@@ -474,6 +481,8 @@ class JaxDelayedAgent:
     self.warmup = self._agent.warmup
     self._policy = policy
     self.embed_controller = policy.controller_head.controller_embedding
+    if legacy_controller_compat:
+      self._agent._prev_controller = self.embed_controller.dummy([batch_size])
 
     if console_delay > policy.delay:
       raise ValueError(
@@ -484,7 +493,9 @@ class JaxDelayedAgent:
     self._output_queue: utils.PeekableQueue[SampleOutputs] = utils.PeekableQueue()
 
     self.dummy_sample_outputs = dummy_sample_outputs(
-        self.embed_controller, [batch_size])
+        self.embed_controller,
+        [batch_size],
+        legacy_controller_compat=legacy_controller_compat)
     self._reset_delay_queue()
 
     self.step_profiler = utils.Profiler(burnin=1)
@@ -528,18 +539,12 @@ class JaxDelayedAgent:
     self.pop = self._output_queue.get
     self.peek_n = self._output_queue.peek_n
 
-  def _reset_all_lanes_if_needed(self, needs_reset: np.ndarray):
-    if np.asarray(needs_reset).size and np.all(needs_reset):
-      self._input_queue = []
-      self._agent._prev_controller = self.dummy_sample_outputs.controller_state
-      self._reset_delay_queue()
-
   def push(self, game: embed.Game, needs_reset: np.ndarray):
-    self._reset_all_lanes_if_needed(needs_reset)
     if self._batch_steps == 0:
       with self.step_profiler:
         sampled_controller = self._agent.step(game, needs_reset)
-      self._output_queue.put(_sample_outputs_to_numpy(sampled_controller))
+      sampled_controller = _sample_outputs_to_numpy(sampled_controller)
+      self._output_queue.put(sampled_controller)
       return
 
     self._input_queue.append((game, needs_reset))
@@ -547,7 +552,8 @@ class JaxDelayedAgent:
       with self.step_profiler:
         sample_outputs = self._agent.multi_step(self._input_queue)
       for output in sample_outputs:
-        self._output_queue.put(_sample_outputs_to_numpy(output))
+        output = _sample_outputs_to_numpy(output)
+        self._output_queue.put(output)
       self._input_queue = []
 
   @contextlib.contextmanager
@@ -615,12 +621,15 @@ class AsyncDelayedAgent:
       batch_size: int,
       console_delay: int = 0,
       batch_steps: int = 0,
+      legacy_controller_compat: bool = True,
       **agent_kwargs,
   ):
     self._state = state
     self._batch_size = batch_size
     self._batch_steps = batch_steps
-    self._agent_kwargs = agent_kwargs
+    self._agent_kwargs = dict(
+        agent_kwargs,
+        legacy_controller_compat=legacy_controller_compat)
 
     config = state['config']
     policy_delay = config['policy']['delay']
@@ -642,7 +651,9 @@ class AsyncDelayedAgent:
 
     # Fill the initial "delay queue" with dummy frames
     self.dummy_sample_outputs = dummy_sample_outputs(
-        self.embed_controller, [batch_size])
+        self.embed_controller,
+        [batch_size],
+        legacy_controller_compat=legacy_controller_compat)
     for _ in range(self.delay):
       self._output_delay_queue.put(self.dummy_sample_outputs)
 
@@ -748,6 +759,7 @@ def build_delayed_agent(
     jax_param_dtype: str = 'float32',
     **agent_kwargs,
 ) -> tp.Union[DelayedAgent, AsyncDelayedAgent, JaxDelayedAgent]:
+  agent_kwargs.pop('legacy_observation_compat', None)
   if isinstance(name, str) and not name.strip():
     name = nametags.DEFAULT_NAME
   elif isinstance(name, list):
@@ -831,6 +843,7 @@ class Agent:
       port: tp.Optional[int] = None,
       controller: tp.Optional[melee.Controller] = None,
       name_change_mode: NameChangeMode = NameChangeMode.FIXED,
+      legacy_observation_compat: bool = True,
       **agent_kwargs,
   ):
     self._controller = controller
@@ -847,6 +860,7 @@ class Agent:
     self.players += tuple(p for p in (1, 2, 3, 4) if p not in self.players)
 
     self._is_singles = is_singles
+    self._legacy_observation_compat = legacy_observation_compat
     if is_singles:
       self.players = (self._port, opponent_port)
     # print("agent players: ", self._port, self.players)
@@ -897,7 +911,11 @@ class Agent:
       self.update_name()
 
     needs_reset = np.array([new_game])
-    game = get_game(gamestate, ports=self.players)
+    game = get_game(
+        gamestate,
+        ports=self.players,
+        legacy_observation_compat=self._legacy_observation_compat,
+    )
 
     '''if gamestate.frame == 60:
       print("characters by port: ", {'p0': game.p0.character, 'p1': game.p1.character,
@@ -943,6 +961,7 @@ def build_agent(
     port: tp.Optional[int] = None,
     controller: tp.Optional[melee.Controller] = None,
     is_singles: bool = False,
+    legacy_observation_compat: bool = True,
     state: Optional[dict] = None,
     path: Optional[str] = None,
     tag: Optional[str] = None,
@@ -959,6 +978,7 @@ def build_agent(
       opponent_port=opponent_port,
       teammate_port=teammate_port,
       is_singles=is_singles,
+      legacy_observation_compat=legacy_observation_compat,
       config=state['config'],
       # The rest are passed through to build_delayed_agent
       state=state,
@@ -973,6 +993,9 @@ BATCH_AGENT_FLAGS = dict(
     compile=ff.Boolean(True, 'Compile the sample function.'),
     jit_compile=ff.Boolean(False, 'Jit-compile the sample function.'),
     batch_steps=ff.Integer(0, 'Batch consecutive agent steps for inference.'),
+    legacy_observation_compat=ff.Boolean(
+        True,
+        'Use legacy live-observation baselines for older checkpoints.'),
     name=ff.String(nametags.DEFAULT_NAME, 'Name of the agent.'),
     platform=ff.Enum('tf', ('tf', 'jax'), 'Inference backend.'),
     jax_param_dtype=ff.Enum(

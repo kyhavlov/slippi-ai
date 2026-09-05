@@ -61,6 +61,7 @@ class ActorConfig:
   sim_max_game_frames: int = 28800
   sim_initial_stagger_total_steps: int = 0
   sim_barrier_timeout: float = 900.0
+  legacy_observation_compat: bool = True
 
 
 @dataclasses.dataclass
@@ -501,7 +502,10 @@ def run(config: Config):
       ) for i in range(batch_size)
   ]
 
-  env_kwargs: dict[str, tp.Any] = dict(swap_ports=False)
+  env_kwargs: dict[str, tp.Any] = dict(
+      swap_ports=False,
+      legacy_observation_compat=config.actor.legacy_observation_compat,
+  )
   if config.actor.async_envs:
     env_kwargs.update(
         num_steps=config.actor.num_env_steps,

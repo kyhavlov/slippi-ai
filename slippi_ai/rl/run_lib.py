@@ -72,6 +72,9 @@ class ActorConfig:
   fuse_ports_inference: bool = False
   env_output_shm: bool = False
   env_output_shm_depth: int = 0
+  # Preserve live-observation baselines used by older checkpoints. Newer
+  # parser/sim-aligned observations must opt out explicitly.
+  legacy_observation_compat: bool = True
 
 @dataclasses.dataclass
 class AgentConfig:
@@ -83,6 +86,9 @@ class AgentConfig:
   assume_game_is_from_state: bool = False
   name: list[str] = field(lambda: [nametags.DEFAULT_NAME])
   batch_steps: int = 0
+  # Older TF checkpoints were trained with all-zero dummy previous-controller
+  # frames before enough delayed actions exist.
+  legacy_controller_compat: bool = True
   async_inference: bool = False
   use_name_scheduler: bool = True
   name_allowlist: tp.Optional[str] = None
@@ -103,6 +109,7 @@ class AgentConfig:
         jit_compile=self.jit_compile,
         assume_game_is_from_state=self.assume_game_is_from_state,
         batch_steps=self.batch_steps,
+        legacy_controller_compat=self.legacy_controller_compat,
         async_inference=self.async_inference,
     )
     if self.path or self.tag:
@@ -647,6 +654,7 @@ def run(config: Config):
   env_kwargs_base = dict(
       swap_ports=False,
       include_controller_state=include_controller_state,
+      legacy_observation_compat=config.actor.legacy_observation_compat,
   )
   if config.actor.async_envs:
     env_kwargs_base.update(

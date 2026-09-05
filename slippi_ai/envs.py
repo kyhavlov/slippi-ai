@@ -82,6 +82,7 @@ class Environment:
       check_controller_outputs: bool = False,
       enable_singles: bool = False,
       include_controller_state: bool = True,
+      legacy_observation_compat: bool = True,
       env_id: Optional[int] = None,
       scheduler = None,
   ):
@@ -95,6 +96,7 @@ class Environment:
     self._enable_singles = enable_singles
     self._is_singles = len(players) == 2
     self._include_controller_state = include_controller_state
+    self._legacy_observation_compat = legacy_observation_compat
     self._env_port = dolphin_kwargs.get('slippi_port')
     self._env_id = env_id
     self._scheduler = scheduler
@@ -183,6 +185,7 @@ class Environment:
             self._prev_state,
             ports,
             include_controller_state=self._include_controller_state,
+            legacy_observation_compat=self._legacy_observation_compat,
         )
     else:
       for port, ports in SINGLES_VIEWPOINTS.items():
@@ -190,6 +193,7 @@ class Environment:
             self._prev_state,
             ports,
             include_controller_state=self._include_controller_state,
+            legacy_observation_compat=self._legacy_observation_compat,
         )
 
     #print("current_state keys: ", self._enable_singles, games.keys())
@@ -447,6 +451,7 @@ class BatchedEnvironment:
       swap_ports: bool = True,  # Swap ports on half of the environments.
       enable_singles: bool = False,  # Enable singles mode for half the envs
       include_controller_state: bool = True,
+      legacy_observation_compat: bool = True,
       env_ids: Optional[list[int]] = None,
       scheduler = None,
   ):
@@ -475,6 +480,7 @@ class BatchedEnvironment:
           swap_ports=swap_ports and i >= num_envs // 2,
           enable_singles=enable_singles,
           include_controller_state=include_controller_state,
+          legacy_observation_compat=legacy_observation_compat,
       )
       envs.append(env)
 
@@ -1183,6 +1189,7 @@ class AsyncBatchedEnvironmentMP:
       swap_ports: bool = True,
       enable_singles: bool = False, # Enable singles mode for half the envs
       include_controller_state: bool = True,
+      legacy_observation_compat: bool = True,
       use_shared_memory: bool = False,
       shm_depth: int = 0,
       agent_names: list[tuple[str, str]] = [],
@@ -1233,6 +1240,7 @@ class AsyncBatchedEnvironmentMP:
           swap_ports=swap_ports,
           enable_singles=enable_singles,
           include_controller_state=include_controller_state,
+          legacy_observation_compat=legacy_observation_compat,
           agent_names=env_agent_names,
           env_ids=env_chunk_ids,
           scheduler=scheduler,

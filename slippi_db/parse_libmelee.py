@@ -103,10 +103,15 @@ def get_randall(game: melee.GameState) -> Randall:
       y=np.float32(y),
   )
 
-def get_player(player: melee.PlayerState) -> Player:
-  character = _valid_embedding_id(
-      player.character.value, _CHARACTER_EMBEDDING_SIZE)
-  action = _valid_embedding_id(player.action.value, _ACTION_EMBEDDING_SIZE)
+def get_player(
+    player: melee.PlayerState,
+    clamp_embedding_ids: bool = False,
+) -> Player:
+  character = player.character.value
+  action = player.action.value
+  if clamp_embedding_ids:
+    character = _valid_embedding_id(character, _CHARACTER_EMBEDDING_SIZE)
+    action = _valid_embedding_id(action, _ACTION_EMBEDDING_SIZE)
   base = dict(
       percent=np.uint16(player.percent),
       facing=np.bool_(player.facing),
@@ -125,10 +130,13 @@ def get_player(player: melee.PlayerState) -> Player:
 
   if player.nana is not None:
     nana_state = player.nana
-    nana_character = _valid_embedding_id(
-        nana_state.character.value, _CHARACTER_EMBEDDING_SIZE)
-    nana_action = _valid_embedding_id(
-        nana_state.action.value, _ACTION_EMBEDDING_SIZE)
+    nana_character = nana_state.character.value
+    nana_action = nana_state.action.value
+    if clamp_embedding_ids:
+      nana_character = _valid_embedding_id(
+          nana_character, _CHARACTER_EMBEDDING_SIZE)
+      nana_action = _valid_embedding_id(
+          nana_action, _ACTION_EMBEDDING_SIZE)
     nana = Nana(
         exists=np.bool_(True),
         percent=np.uint16(nana_state.percent),
@@ -155,6 +163,7 @@ def get_game(
     ports: Optional[Sequence[int]] = None,
     singles_opponent_port: int = 2,
     include_controller_state: bool = True,
+    legacy_observation_compat: bool = True,
 ) -> Game:
   ports = ports or sorted(game.players)
   
@@ -169,14 +178,20 @@ def get_game(
   players = {}
   for i, p in enumerate(ports):
     if p in game.players:
-      player = get_player(game.players[p])
+      player = get_player(
+          game.players[p],
+          clamp_embedding_ids=not legacy_observation_compat,
+      )
       if include_controller_state:
         player = player._replace(controller=get_controller(game.players[p].controller_state))
       players[f'p{i}'] = player
     else:
       state = melee.PlayerState()
       state.action = melee.Action.DEAD_DOWN
-      player = get_player(state)
+      player = get_player(
+          state,
+          clamp_embedding_ids=not legacy_observation_compat,
+      )
       players[f'p{i}'] = player._replace(is_dead=True)
 
   if len(game.players) == 0:
@@ -191,7 +206,10 @@ def get_game(
     # Create a dead player for empty slots
     state = melee.PlayerState()
     state.action = melee.Action.DEAD_DOWN
-    empty_player = get_player(state)._replace(is_dead=True)
+    empty_player = get_player(
+        state,
+        clamp_embedding_ids=not legacy_observation_compat,
+    )._replace(is_dead=True)
     
     # Save the original players
     p0 = players['p0']
@@ -210,8 +228,16 @@ def get_game(
   return Game(
       stage=np.uint8(game.stage.value),
       randall_phase=np.float32(game.frame % 1200),
-      randall=get_randall(game),
-      items=get_items(game),
+      randall=(
+          Randall(x=np.float32(0.0), y=np.float32(0.0))
+          if legacy_observation_compat
+          else get_randall(game)
+      ),
+      items=(
+          Items(**{f'item_{i}': _EMPTY_ITEM for i in range(len(Items._fields))})
+          if legacy_observation_compat
+          else get_items(game)
+      ),
       is_teams=not is_singles,
       **players,
   )

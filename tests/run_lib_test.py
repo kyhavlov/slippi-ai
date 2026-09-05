@@ -5,6 +5,7 @@ import numpy as np
 from melee import Character
 
 from slippi_ai import dolphin as dolphin_lib
+from slippi_ai import saving
 from slippi_ai import eval_lib, evaluators
 from slippi_ai.rl import run_lib
 
@@ -46,6 +47,53 @@ class BasicNameLayoutTest(unittest.TestCase):
         3: ['B', 'E'],
         4: ['C', 'F'],
     })
+
+
+class ControllerCompatTest(unittest.TestCase):
+
+  def test_dummy_sample_outputs_default_to_legacy_controller(self):
+    state = eval_lib.load_state(path='slippi_ai/data/checkpoints/demo')
+    policy = saving.load_policy_from_state(state)
+    controller_embedding = policy.controller_embedding
+
+    legacy = eval_lib.dummy_sample_outputs(controller_embedding, [2])
+    modern = eval_lib.dummy_sample_outputs(
+        controller_embedding,
+        [2],
+        legacy_controller_compat=False,
+    )
+
+    self.assertTrue(np.array_equal(
+        legacy.controller_state.main_stick,
+        controller_embedding.dummy([2]).main_stick,
+    ))
+    self.assertFalse(np.array_equal(
+        legacy.controller_state.main_stick,
+        modern.controller_state.main_stick,
+    ))
+
+  def test_delayed_agent_reset_does_not_discard_queued_outputs(self):
+    state = copy.deepcopy(eval_lib.load_state(path='slippi_ai/data/checkpoints/demo'))
+    state['config'] = copy.deepcopy(state['config'])
+    state['config']['policy']['delay'] = 2
+
+    agent = eval_lib.DelayedAgent(
+        state=state,
+        batch_size=1,
+        console_delay=1,
+        batch_steps=0,
+        name_code=0,
+        fake=True,
+    )
+    sentinel = object()
+    agent._output_queue = eval_lib.utils.PeekableQueue()
+    agent._output_queue.put(sentinel)
+    agent.pop = agent._output_queue.get
+    agent.peek_n = agent._output_queue.peek_n
+
+    agent.push(game=None, needs_reset=np.array([True]))
+
+    self.assertIs(agent.pop(), sentinel)
 
 
 class BasicSchedulingFakeEnvSmokeTest(unittest.TestCase):
