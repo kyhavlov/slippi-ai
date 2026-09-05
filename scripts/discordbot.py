@@ -20,15 +20,17 @@ from discord.ext import commands, tasks
 import numpy as np
 import ray
 import tensorflow as tf
+import tree
 
-from slippi_ai import data as data_lib
-from slippi_ai import flag_utils, eval_lib, nametags, utils, envs as env_lib
+from slippi_ai import controller_lib, data as data_lib
+from slippi_ai import flag_utils, eval_lib, nametags, shm_numpy, utils, envs as env_lib
 from slippi_ai import dolphin as dolphin_lib
 from slippi_ai.controller_lib import send_controller
 from slippi_db.parse_libmelee import get_game
 from slippi_ai.types import Game
 from melee.enums import Character
 import melee
+from melee.slippstream import EnetDisconnected
 
 # Discord settings
 default_bot_token = os.environ.get('DISCORD_BOT_TOKEN')
@@ -162,6 +164,23 @@ def get_supported_playstyle_name(state: dict, playstyle: Optional[str]) -> Optio
     return None
 
 
+def normalize_requested_playstyle(playstyle: Optional[str]) -> Optional[str]:
+    if playstyle is None:
+        return None
+    stripped = playstyle.strip()
+    if not stripped:
+        return None
+    normalized = stripped.lower()
+    if (
+        stripped == DEFAULT_PLAYSTYLE_SENTINEL or
+        normalized == 'default' or
+        normalized == 'none' or
+        (normalized.startswith('default (') and normalized.endswith(')'))
+    ):
+        return DEFAULT_PLAYSTYLE_SENTINEL
+    return stripped
+
+
 def resolve_playstyle_for_state(
     requested_playstyle: Optional[str],
     default_name: Optional[str],
@@ -176,6 +195,7 @@ def resolve_playstyle_for_state(
     if not supported_names:
         return nametags.DEFAULT_NAME
 
+    requested_playstyle = normalize_requested_playstyle(requested_playstyle)
     if requested_playstyle == DEFAULT_PLAYSTYLE_SENTINEL:
         requested_playstyle = None
 
@@ -193,6 +213,7 @@ def resolve_playstyle_for_state(
 
 
 def format_playstyle(requested_playstyle: Optional[str], resolved_playstyle: str) -> str:
+    requested_playstyle = normalize_requested_playstyle(requested_playstyle)
     if requested_playstyle == DEFAULT_PLAYSTYLE_SENTINEL:
         return resolved_playstyle
     if not requested_playstyle:
@@ -372,6 +393,63 @@ def build_discord_player_order(
     return tuple(ordered)
 
 
+_PHYSICAL_PORTS = (1, 2, 3, 4)
+
+
+def reorder_game_players(
+    game: Game,
+    source_order: Tuple[int, int, int, int],
+    target_order: Tuple[int, int, int, int],
+) -> Game:
+    players_by_port = {
+        port: getattr(game, f'p{index}')
+        for index, port in enumerate(source_order)
+    }
+    return game._replace(**{
+        f'p{index}': players_by_port[port]
+        for index, port in enumerate(target_order)
+    })
+
+
+def first_game_mismatch(left: Game, right: Game) -> Optional[int]:
+    for index, (left_value, right_value) in enumerate(
+        zip(tree.flatten(left), tree.flatten(right))
+    ):
+        if not np.array_equal(left_value, right_value, equal_nan=True):
+            return index
+    return None
+
+
+def log_game_view_mismatch(
+    *,
+    frame: int,
+    canonical_port: int,
+    logical_port: int,
+    canonical_game: Game,
+    other_game: Game,
+) -> bool:
+    mismatch = first_game_mismatch(canonical_game, other_game)
+    if mismatch is None:
+        return False
+
+    path = tree.flatten_with_path(canonical_game)[mismatch][0]
+    canonical_value = tree.flatten(canonical_game)[mismatch]
+    other_value = tree.flatten(other_game)[mismatch]
+    logging.warning(
+        "Discord finalized observations diverged frame=%s "
+        "canonical_port=%s logical_port=%s leaf=%s field=%s "
+        "canonical=%r other=%r; continuing with per-worker observations",
+        frame,
+        canonical_port,
+        logical_port,
+        mismatch,
+        '.'.join(path),
+        canonical_value,
+        other_value,
+    )
+    return True
+
+
 class FinalizedDelayBuffer:
     """Publishes exact delayed frames once netplay has finalized them."""
 
@@ -418,8 +496,6 @@ class FinalizedDelayBuffer:
             self._next_frame = frame
 
         target_frame = frame - self.delay
-        if self._first_frame is not None:
-            target_frame = max(target_frame, self._first_frame)
 
         ready = []
         while (
@@ -530,6 +606,121 @@ class DiscordInGameFrameProcessor:
             self.last_logged_gap_frame = self.finalized_buffer.last_gap_frame
         return published
 
+
+def _controller_scalar(value):
+    return np.asarray(value).item()
+
+
+def _controller_fingerprint(controller_state) -> Tuple[Any, ...]:
+    return (
+        int(_controller_scalar(controller_lib.to_raw_axis(controller_state.main_stick.x))),
+        int(_controller_scalar(controller_lib.to_raw_axis(controller_state.main_stick.y))),
+        int(_controller_scalar(controller_lib.to_raw_axis(controller_state.c_stick.x))),
+        int(_controller_scalar(controller_lib.to_raw_axis(controller_state.c_stick.y))),
+        int(_controller_scalar(controller_lib.to_raw_trigger(controller_state.shoulder))),
+        tuple(
+            bool(_controller_scalar(getattr(controller_state.buttons, name)))
+            for name in controller_state.buttons._fields
+        ),
+    )
+
+
+class BotFrameActionCache:
+    def __init__(self, max_frames: int = 512):
+        self.max_frames = max_frames
+        self._actions: Dict[Tuple[int, int], Tuple[Tuple[Any, ...], Any]] = {}
+        self._last_conflict_log_frame: Dict[int, int] = {}
+
+    def clear(self):
+        self._actions.clear()
+        self._last_conflict_log_frame.clear()
+
+    def action_for_frame(self, logical_port: int, frame: int, action):
+        if frame < 0:
+            return action
+
+        key = (logical_port, frame)
+        fingerprint = _controller_fingerprint(action)
+        cached = self._actions.get(key)
+        if cached is not None:
+            cached_fingerprint, cached_action = cached
+            if cached_fingerprint != fingerprint:
+                last_log_frame = self._last_conflict_log_frame.get(logical_port, -1000000)
+                if frame - last_log_frame >= 60:
+                    self._last_conflict_log_frame[logical_port] = frame
+                    logging.warning(
+                        "Discord bot rollback action changed logical_port=%s frame=%s "
+                        "cached=%s proposed=%s; reusing cached action",
+                        logical_port, frame, cached_fingerprint, fingerprint)
+            return copy.deepcopy(cached_action)
+
+        self._actions[key] = (fingerprint, copy.deepcopy(action))
+        self._trim(logical_port, frame)
+        return action
+
+    def _trim(self, logical_port: int, frame: int):
+        min_frame = frame - self.max_frames
+        stale_keys = [
+            key for key in self._actions
+            if key[0] == logical_port and key[1] < min_frame
+        ]
+        for key in stale_keys:
+            del self._actions[key]
+
+
+class _DiscordLoopTiming:
+    """Periodically summarizes the fused session's frame-critical phases."""
+
+    _REPORT_EVERY = 300
+
+    def __init__(self):
+        self._samples: list[tuple[float, float, float, float, float]] = []
+
+    def add(
+        self,
+        *,
+        frame: int,
+        collect: float,
+        action: float,
+        prepare: float,
+        submit: float,
+        cycle: float,
+    ):
+        self._samples.append((collect, action, prepare, submit, cycle))
+        if len(self._samples) < self._REPORT_EVERY:
+            return
+
+        samples = np.asarray(self._samples, dtype=np.float64) * 1000
+        self._samples.clear()
+
+        def summary(column: int) -> tuple[float, float, float]:
+            values = samples[:, column]
+            return (
+                float(np.mean(values)),
+                float(np.percentile(values, 95)),
+                float(np.max(values)),
+            )
+
+        collect_stats = summary(0)
+        action_stats = summary(1)
+        prepare_stats = summary(2)
+        submit_stats = summary(3)
+        cycle_stats = summary(4)
+        logging.info(
+            "Discord fused loop timing frame=%s samples=%s "
+            "mean/p95/max_ms collect=%.2f/%.2f/%.2f "
+            "action=%.2f/%.2f/%.2f prepare=%.2f/%.2f/%.2f "
+            "submit=%.2f/%.2f/%.2f release_cycle=%.2f/%.2f/%.2f",
+            frame,
+            len(samples),
+            *collect_stats,
+            *action_stats,
+            *prepare_stats,
+            *submit_stats,
+            *cycle_stats,
+        )
+
+
 def _make_dummy_raw_game(batch_size: int) -> Game:
     game = utils.map_nt(
         lambda t: np.zeros([batch_size], dtype=t),
@@ -554,10 +745,164 @@ def _make_dummy_raw_game(batch_size: int) -> Game:
 class _SessionGpuAgent:
     agent: Any
     batch_size: int
+    shared_slots: list[Any] = dataclasses.field(default_factory=list)
 
 
-class LocalDiscordGpuInferenceServer:
-    """Single-process GPU owner that uses the normal delayed-agent path."""
+@dataclasses.dataclass(frozen=True)
+class _SharedGameSlotSpec:
+    name: str
+    arrays: tuple[shm_numpy.ShmArraySpec, ...]
+
+
+class _SharedGameSlot:
+    def __init__(
+        self,
+        buffer: shm_numpy.ShmNumpyBuffer,
+        template: Game,
+        arrays: tuple[shm_numpy.ShmArraySpec, ...],
+    ):
+        self._buffer = buffer
+        self._game_arrays = [
+            buffer.array(spec.key)
+            for spec in arrays
+            if spec.key.startswith('game.')
+        ]
+        self.game = tree.unflatten_as(template, self._game_arrays)
+        self.needs_reset = buffer.array('needs_reset')
+        self._views_validated = False
+
+    @classmethod
+    def create(cls, batch_size: int):
+        template = cls._template(batch_size)
+        arrays = tuple(
+            shm_numpy.ShmArraySpec(
+                key=f'game.{index}',
+                dtype=np.asarray(value).dtype,
+                shape=np.asarray(value).shape,
+            )
+            for index, value in enumerate(tree.flatten(template))
+        ) + (
+            shm_numpy.ShmArraySpec(
+                key='needs_reset',
+                dtype=np.dtype(np.bool_),
+                shape=(batch_size,),
+            ),
+        )
+        buffer = shm_numpy.ShmNumpyBuffer.create(arrays)
+        slot = cls(buffer, template, arrays)
+        return slot, _SharedGameSlotSpec(buffer.name, arrays)
+
+    @classmethod
+    def attach(cls, spec: _SharedGameSlotSpec, batch_size: int):
+        template = cls._template(batch_size)
+        buffer = shm_numpy.ShmNumpyBuffer.attach(spec.name, spec.arrays)
+        return cls(buffer, template, spec.arrays)
+
+    @staticmethod
+    def _template(batch_size: int):
+        return _make_dummy_raw_game(batch_size)._replace(fod_platforms=())
+
+    def write(self, game: Game, needs_reset: np.ndarray):
+        source_arrays = tree.flatten(game)
+        if len(source_arrays) != len(self._game_arrays):
+            raise ValueError(
+                f'Expected {len(self._game_arrays)} game arrays, '
+                f'got {len(source_arrays)}')
+        for destination, source in zip(self._game_arrays, source_arrays):
+            source = np.asarray(source)
+            if source.shape != destination.shape or source.dtype != destination.dtype:
+                raise ValueError(
+                    'Shared game array mismatch: '
+                    f'expected {destination.shape}/{destination.dtype}, '
+                    f'got {source.shape}/{source.dtype}')
+            np.copyto(destination, source)
+        np.copyto(self.needs_reset, needs_reset)
+
+    def write_views(self, games: list[Game], needs_reset: np.ndarray):
+        if len(games) != self.needs_reset.shape[0]:
+            raise ValueError(
+                f'Expected {self.needs_reset.shape[0]} game views, '
+                f'got {len(games)}')
+        flattened_games = [tree.flatten(game) for game in games]
+        if any(len(game) != len(self._game_arrays) for game in flattened_games):
+            raise ValueError(
+                f'Expected {len(self._game_arrays)} arrays per game view')
+
+        if not self._views_validated:
+            for destination, sources in zip(
+                self._game_arrays, zip(*flattened_games)
+            ):
+                expected_shape = destination.shape[1:]
+                for source in sources:
+                    source = np.asarray(source)
+                    if source.shape != expected_shape or source.dtype != destination.dtype:
+                        raise ValueError(
+                            'Shared game view array mismatch: '
+                            f'expected {expected_shape}/{destination.dtype}, '
+                            f'got {source.shape}/{source.dtype}')
+            self._views_validated = True
+
+        for destination, sources in zip(
+            self._game_arrays, zip(*flattened_games)
+        ):
+            destination[:] = sources
+        np.copyto(self.needs_reset, needs_reset)
+
+    def write_row(self, row: int, game: Game):
+        if not 0 <= row < self.needs_reset.shape[0]:
+            raise ValueError(
+                f'Game row {row} outside batch size {self.needs_reset.shape[0]}')
+        source_arrays = tree.flatten(game)
+        if len(source_arrays) != len(self._game_arrays):
+            raise ValueError(
+                f'Expected {len(self._game_arrays)} game arrays, '
+                f'got {len(source_arrays)}')
+        for destination, source in zip(self._game_arrays, source_arrays):
+            source = np.asarray(source)
+            expected_shape = destination.shape[1:]
+            if source.shape != expected_shape or source.dtype != destination.dtype:
+                raise ValueError(
+                    'Shared game row array mismatch: '
+                    f'expected {expected_shape}/{destination.dtype}, '
+                    f'got {source.shape}/{source.dtype}')
+            destination[row] = source
+
+    def close(self):
+        self._buffer.close()
+
+    def unlink(self):
+        self._buffer.unlink()
+
+
+class _SharedGameTransport:
+    def __init__(
+        self,
+        slots: list[_SharedGameSlot],
+        specs: list[_SharedGameSlotSpec],
+    ):
+        self.slots = slots
+        self.specs = specs
+
+    @classmethod
+    def create(cls, batch_size: int, depth: int = 2):
+        created = [_SharedGameSlot.create(batch_size) for _ in range(depth)]
+        return cls(
+            slots=[slot for slot, _ in created],
+            specs=[spec for _, spec in created],
+        )
+
+    def close(self):
+        for slot in self.slots:
+            slot.close()
+        for slot in self.slots:
+            try:
+                slot.unlink()
+            except FileNotFoundError:
+                pass
+
+
+class DiscordGpuInferenceWorker:
+    """Ray worker that exclusively owns Discord TensorFlow GPU inference."""
 
     def __init__(
         self,
@@ -571,27 +916,30 @@ class LocalDiscordGpuInferenceServer:
         jit_compile: bool,
         sample_temperature: float,
         batch_steps: int,
+        memory_limit_mb: Optional[int],
     ):
         if batch_steps != 0:
             raise ValueError(
                 'Discord GPU inference server currently requires batch_steps=0.')
+        configure_tensorflow_gpu_limit(memory_limit_mb)
         self.model_path = model_path
         self.console_delay = int(console_delay)
         self.max_total_batch = int(max_sessions) * int(max_local_bots)
         del batch_window_ms
         self._state = eval_lib.load_state(path=model_path)
-        policy_delay = int(self._state['config']['policy']['delay'])
-        if self.console_delay > policy_delay:
+        self.policy_delay = int(self._state['config']['policy']['delay'])
+        if self.console_delay > self.policy_delay:
             raise ValueError(
-                f'console_delay={self.console_delay} exceeds policy delay={policy_delay}.')
-        self.delay = policy_delay - self.console_delay
+                f'console_delay={self.console_delay} exceeds '
+                f'policy delay={self.policy_delay}.')
+        self.delay = self.policy_delay - self.console_delay
+        self.pipeline_frames = min(1, self.delay)
+        self.observation_delay = self.delay - self.pipeline_frames
         self._compile = compile
         self._jit_compile = jit_compile
         self._sample_temperature = sample_temperature
         self._closed = False
         self._session_agents: dict[str, _SessionGpuAgent] = {}
-        self._infer_lock = threading.Lock()
-        self._lifecycle_lock = threading.RLock()
         self._batches_processed = 0
         self._last_batch_size = 0
         self._max_batch_size_seen = 0
@@ -600,11 +948,11 @@ class LocalDiscordGpuInferenceServer:
         start_time = time.time()
         warm_names = [self._default_name()] * min(3, self.max_total_batch)
         agent = self._build_agent(warm_names)
-        agent.start()
         self._warm_agent(agent, len(warm_names))
+        agent.start()
         agent.stop()
         logging.info(
-            'Warmed local Discord GPU inference server for %s in %.3fs',
+            'Warmed Discord GPU inference worker for %s in %.3fs',
             os.path.basename(self.model_path),
             time.time() - start_time,
         )
@@ -617,26 +965,57 @@ class LocalDiscordGpuInferenceServer:
             if key in self._state
         }
 
-    def register_session(self, session_key: str, names: list[str]):
+    def register_session(
+        self,
+        session_key: str,
+        names: list[str],
+        shared_slot_specs: list[_SharedGameSlotSpec],
+    ):
         if not names:
             raise ValueError('GPU-served sessions require at least one agent name.')
-        with self._lifecycle_lock:
-            if session_key in self._session_agents:
-                raise ValueError(f'Session {session_key} already registered.')
-            agent = self._build_agent(names)
-            agent.start()
-            self._warm_agent(agent, len(names))
-            self._session_agents[session_key] = _SessionGpuAgent(
-                agent=agent,
-                batch_size=len(names),
-            )
-        return dict(delay=self.delay, batch_size=len(names))
+        if session_key in self._session_agents:
+            raise ValueError(f'Session {session_key} already registered.')
+        agent = self._build_agent(names)
+        self._warm_agent(agent, len(names))
+        agent.start()
+        shared_slots = []
+        try:
+            shared_slots = [
+                _SharedGameSlot.attach(spec, len(names))
+                for spec in shared_slot_specs
+            ]
+        except BaseException:
+            for slot in shared_slots:
+                slot.close()
+            agent.stop()
+            raise
+        try:
+            initial_output = agent.embed_controller.decode(
+                agent.dummy_sample_outputs.controller_state)
+        except BaseException:
+            for slot in shared_slots:
+                slot.close()
+            agent.stop()
+            raise
+        self._session_agents[session_key] = _SessionGpuAgent(
+            agent=agent,
+            batch_size=len(names),
+            shared_slots=shared_slots,
+        )
+        return dict(
+            delay=self.delay,
+            observation_delay=self.observation_delay,
+            pipeline_frames=self.pipeline_frames,
+            batch_size=len(names),
+            initial_output=initial_output,
+        )
 
     def unregister_session(self, session_key: str):
-        with self._lifecycle_lock:
-            session = self._session_agents.pop(session_key, None)
+        session = self._session_agents.pop(session_key, None)
         if session is not None:
             session.agent.stop()
+            for slot in session.shared_slots:
+                slot.close()
 
     def infer(
         self,
@@ -653,12 +1032,32 @@ class LocalDiscordGpuInferenceServer:
             raise ValueError(
                 f'Session {session_key} expected batch_size={session.batch_size}, '
                 f'got {len(needs_reset)}')
-        with self._infer_lock:
-            self._batches_processed += 1
-            self._last_batch_size = len(needs_reset)
-            self._max_batch_size_seen = max(self._max_batch_size_seen, len(needs_reset))
-            sample_outputs = session.agent.step_undelayed(game, needs_reset)
-            return session.agent.embed_controller.decode(sample_outputs.controller_state)
+        return self._infer(session, game, needs_reset)
+
+    def infer_shared(self, session_key: str, slot_index: int):
+        if self._closed:
+            raise RuntimeError('Discord GPU inference server is closed.')
+        session = self._session_agents.get(session_key)
+        if session is None:
+            raise ValueError(f'Unknown GPU session {session_key}.')
+        if not 0 <= slot_index < len(session.shared_slots):
+            raise ValueError(
+                f'Session {session_key} has no shared slot {slot_index}.')
+        slot = session.shared_slots[slot_index]
+        return self._infer(session, slot.game, slot.needs_reset)
+
+    def _infer(
+        self,
+        session: _SessionGpuAgent,
+        game: Game,
+        needs_reset: np.ndarray,
+    ):
+        self._batches_processed += 1
+        self._last_batch_size = session.batch_size
+        self._max_batch_size_seen = max(
+            self._max_batch_size_seen, session.batch_size)
+        sample_outputs = session.agent.step_undelayed(game, needs_reset)
+        return session.agent.embed_controller.decode(sample_outputs.controller_state)
 
     def stats(self):
         return dict(
@@ -669,11 +1068,12 @@ class LocalDiscordGpuInferenceServer:
 
     def close(self):
         self._closed = True
-        with self._lifecycle_lock:
-            sessions = list(self._session_agents.values())
-            self._session_agents.clear()
+        sessions = list(self._session_agents.values())
+        self._session_agents.clear()
         for session in sessions:
             session.agent.stop()
+            for slot in session.shared_slots:
+                slot.close()
 
     def _default_name(self) -> str:
         rl_name = eval_lib.get_name_from_rl_state(self._state)
@@ -688,9 +1088,10 @@ class LocalDiscordGpuInferenceServer:
         return eval_lib.build_delayed_agent(
             state=self._state,
             batch_size=len(names),
-            console_delay=self.console_delay,
+            console_delay=self.policy_delay,
             name=names,
             async_inference=False,
+            threaded_inference=False,
             sample_temperature=self._sample_temperature,
             compile=self._compile,
             jit_compile=self._jit_compile,
@@ -706,6 +1107,209 @@ class LocalDiscordGpuInferenceServer:
             agent.embed_controller.decode(sample_outputs.controller_state)
 
 
+RemoteDiscordGpuInferenceWorker = ray.remote(
+    num_cpus=1,
+    num_gpus=1,
+)(DiscordGpuInferenceWorker)
+
+
+@dataclasses.dataclass
+class _PendingGpuInference:
+    initial_output: Any
+    initial_output_ref: Any
+    transport: _SharedGameTransport
+    result_ref: Optional[Any] = None
+    next_slot: int = 0
+
+
+class DiscordGpuInferenceClient:
+    """Pipelines session requests through a dedicated GPU worker process."""
+
+    def __init__(self, worker: Any):
+        self._worker = worker
+        self._sessions: dict[str, _PendingGpuInference] = {}
+        self._lock = threading.RLock()
+
+    def warmup(self):
+        return ray.get(self._worker.warmup.remote())
+
+    def model_metadata(self):
+        return ray.get(self._worker.model_metadata.remote())
+
+    def register_session(self, session_key: str, names: list[str]):
+        with self._lock:
+            if session_key in self._sessions:
+                raise ValueError(f'Session {session_key} already registered.')
+        transport = _SharedGameTransport.create(len(names))
+        try:
+            registration = ray.get(
+                self._worker.register_session.remote(
+                    session_key, names, transport.specs))
+        except BaseException:
+            transport.close()
+            raise
+        initial_output = registration.pop('initial_output')
+        with self._lock:
+            self._sessions[session_key] = _PendingGpuInference(
+                initial_output=initial_output,
+                initial_output_ref=ray.put(initial_output),
+                transport=transport,
+            )
+        return registration
+
+    def unregister_session(self, session_key: str):
+        with self._lock:
+            session = self._sessions.pop(session_key, None)
+        try:
+            if session is not None and session.result_ref is not None:
+                ray.get(session.result_ref)
+        finally:
+            try:
+                ray.get(self._worker.unregister_session.remote(session_key))
+            finally:
+                if session is not None:
+                    session.transport.close()
+
+    def infer(
+        self,
+        session_key: str,
+        game: Game,
+        needs_reset: np.ndarray,
+    ):
+        decoded = self.take_result(session_key, needs_reset)
+        self.submit(session_key, game, needs_reset)
+        return decoded
+
+    def take_result(
+        self,
+        session_key: str,
+        needs_reset: np.ndarray,
+    ):
+        with self._lock:
+            session = self._sessions.get(session_key)
+            if session is None:
+                raise ValueError(f'Unknown GPU session {session_key}.')
+            previous_ref = session.result_ref
+            session.result_ref = None
+            initial_output = session.initial_output
+        if previous_ref is None:
+            return copy.deepcopy(initial_output)
+        if np.any(needs_reset):
+            # The outstanding result belongs to the previous game. Drain it so
+            # worker errors still propagate, but never apply it after a reset.
+            ray.get(previous_ref)
+            return copy.deepcopy(initial_output)
+        return ray.get(previous_ref)
+
+    def take_result_ref(
+        self,
+        session_key: str,
+        needs_reset: np.ndarray,
+    ):
+        with self._lock:
+            session = self._sessions.get(session_key)
+            if session is None:
+                raise ValueError(f'Unknown GPU session {session_key}.')
+            previous_ref = session.result_ref
+            session.result_ref = None
+            initial_output_ref = session.initial_output_ref
+        if previous_ref is None:
+            return initial_output_ref
+        if np.any(needs_reset):
+            ray.get(previous_ref)
+            return initial_output_ref
+        return previous_ref
+
+    def submit(
+        self,
+        session_key: str,
+        game: Game,
+        needs_reset: np.ndarray,
+    ):
+        with self._lock:
+            session = self._sessions.get(session_key)
+            if session is None:
+                raise ValueError(f'Unknown GPU session {session_key}.')
+            if session.result_ref is not None:
+                raise RuntimeError(
+                    f'Session {session_key} already has pending GPU inference.')
+            slot_index = session.next_slot
+            session.transport.slots[slot_index].write(game, needs_reset)
+            session.result_ref = self._worker.infer_shared.remote(
+                session_key, slot_index)
+            session.next_slot = (slot_index + 1) % len(session.transport.slots)
+
+    def submit_views(
+        self,
+        session_key: str,
+        games: list[Game],
+        needs_reset: np.ndarray,
+    ):
+        with self._lock:
+            session = self._sessions.get(session_key)
+            if session is None:
+                raise ValueError(f'Unknown GPU session {session_key}.')
+            if session.result_ref is not None:
+                raise RuntimeError(
+                    f'Session {session_key} already has pending GPU inference.')
+            slot_index = session.next_slot
+            session.transport.slots[slot_index].write_views(games, needs_reset)
+            session.result_ref = self._worker.infer_shared.remote(
+                session_key, slot_index)
+            session.next_slot = (slot_index + 1) % len(session.transport.slots)
+
+    def submit_prepared(
+        self,
+        session_key: str,
+        slot_index: int,
+        needs_reset: np.ndarray,
+    ):
+        with self._lock:
+            session = self._sessions.get(session_key)
+            if session is None:
+                raise ValueError(f'Unknown GPU session {session_key}.')
+            if session.result_ref is not None:
+                raise RuntimeError(
+                    f'Session {session_key} already has pending GPU inference.')
+            if slot_index != session.next_slot:
+                raise ValueError(
+                    f'Session {session_key} expected shared slot '
+                    f'{session.next_slot}, got {slot_index}')
+            np.copyto(
+                session.transport.slots[slot_index].needs_reset,
+                needs_reset,
+            )
+            session.result_ref = self._worker.infer_shared.remote(
+                session_key, slot_index)
+            session.next_slot = (
+                slot_index + 1
+            ) % len(session.transport.slots)
+
+    def shared_slot_specs(self, session_key: str):
+        with self._lock:
+            session = self._sessions.get(session_key)
+            if session is None:
+                raise ValueError(f'Unknown GPU session {session_key}.')
+            return list(session.transport.specs)
+
+    def shared_slot(self, session_key: str, slot_index: int):
+        with self._lock:
+            session = self._sessions.get(session_key)
+            if session is None:
+                raise ValueError(f'Unknown GPU session {session_key}.')
+            return session.transport.slots[slot_index]
+
+    def stats(self):
+        return ray.get(self._worker.stats.remote())
+
+    def close(self):
+        with self._lock:
+            session_keys = list(self._sessions)
+        for session_key in session_keys:
+            self.unregister_session(session_key)
+        ray.get(self._worker.close.remote())
+
+
 @dataclasses.dataclass
 class BotSpec:
     """Configuration for one local bot inside a Discord session."""
@@ -715,6 +1319,289 @@ class BotSpec:
     character: Optional[Character]
     playstyle: Optional[str] = None
     user_json_path: Optional[str] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class _DiscordDolphinFrame:
+    menu: bool
+    frame: int
+    needs_reset: bool
+    player_order: Tuple[int, ...] = ()
+    disconnected: bool = False
+
+
+class DiscordDolphinIoWorker:
+    """Owns one Dolphin's stepping, parsing, conversion, and controller."""
+
+    def __init__(
+        self,
+        dolphin_config: dolphin_lib.DolphinConfig,
+        spec: BotSpec,
+        state_config: dict,
+        connect_code: str,
+        observation_delay: int,
+        shared_slot_specs: list[_SharedGameSlotSpec],
+        batch_size: int,
+        batch_row: int,
+        save_replays: bool,
+    ):
+        eval_lib.disable_gpus()
+        self.logical_port = spec.logical_port
+        self._batch_row = batch_row
+        self._stop_requested = threading.Event()
+        self._processor = DiscordInGameFrameProcessor(
+            logical_port=spec.logical_port,
+            observation_delay=observation_delay,
+        )
+        self._pending_gamestates: list[melee.GameState] = []
+        self._last_gamestate: Optional[melee.GameState] = None
+        self._player_order: Optional[Tuple[int, ...]] = None
+        self._teammate_port: Optional[int] = None
+        self._team_signature = None
+        self._dead_frames = 0
+        self._pressed_start = False
+        self._frame_action_cache = BotFrameActionCache()
+        self._shared_slots = [
+            _SharedGameSlot.attach(slot_spec, batch_size)
+            for slot_spec in shared_slot_specs
+        ]
+
+        config = dataclasses.replace(dolphin_config)
+        config.slippi_port = utils.find_open_udp_port()
+        config.connect_code = connect_code
+        config.teams_connect_code = connect_code
+        config.save_replays = save_replays
+        if spec.user_json_path:
+            config.user_json_path = spec.user_json_path
+        with open(config.user_json_path) as user_json_file:
+            self._bot_code = json.load(user_json_file)['connectCode']
+
+        player = dolphin_lib.AI()
+        if spec.character is not None:
+            player.character = spec.character
+        eval_lib.update_character(player, state_config)
+
+        dolphin_kwargs = config.to_kwargs()
+        dolphin_kwargs['headless'] = config.headless
+        dolphin_kwargs['render'] = config.render
+        logging.info(
+            "Launching Discord bot Dolphin IO worker logical_port=%s "
+            "save_replays=%s user_json=%s slippi_port=%s team=%s",
+            spec.logical_port, save_replays, config.user_json_path,
+            config.slippi_port, spec.team_color)
+        try:
+            self._dolphin = dolphin_lib.Dolphin(
+                players={1: player},
+                desired_teams={1: spec.team_color},
+                **dolphin_kwargs,
+            )
+        except BaseException:
+            for slot in self._shared_slots:
+                slot.close()
+            raise
+        self._controller = self._dolphin.controllers[1]
+        self._gamestates = self._dolphin.iter_gamestates(
+            skip_menu_frames=False)
+        log_path = os.path.join(
+            self._dolphin.console._get_dolphin_home_path(),
+            'Logs',
+            'dolphin.log',
+        )
+        self._ready = {
+            'logical_port': spec.logical_port,
+            'temp_dir': self._dolphin.console.temp_dir,
+            'log_path': log_path,
+            'slippi_port': config.slippi_port,
+        }
+
+    def ready(self):
+        return self._ready
+
+    def next_frame(self, action_batch, slot_index: int) -> _DiscordDolphinFrame:
+        if self._stop_requested.is_set():
+            return _DiscordDolphinFrame(
+                menu=True, frame=-10000, needs_reset=False, disconnected=True)
+        if action_batch is not None:
+            action = utils.map_single_structure(
+                lambda value: value[self._batch_row],
+                action_batch,
+            )
+            self._apply_action(action)
+
+        try:
+            while not self._stop_requested.is_set():
+                if self._pending_gamestates:
+                    gamestate = self._pending_gamestates.pop(0)
+                else:
+                    gamestate = next(self._gamestates)
+                    if dolphin_lib.is_menu_state(gamestate):
+                        self._processor.clear()
+                        self._last_gamestate = gamestate
+                        self._frame_action_cache.clear()
+                        return _DiscordDolphinFrame(
+                            menu=True,
+                            frame=int(gamestate.frame),
+                            needs_reset=False,
+                        )
+                    self._pending_gamestates.extend(
+                        self._processor.process(gamestate))
+                    if not self._pending_gamestates:
+                        continue
+                    gamestate = self._pending_gamestates.pop(0)
+
+                new_game = int(gamestate.frame) == -123
+                self._refresh_player_ports(gamestate, new_game)
+                if new_game:
+                    self._frame_action_cache.clear()
+                game = get_game(gamestate, ports=self._player_order)
+                self._shared_slots[slot_index].write_row(
+                    self._batch_row, game)
+                self._last_gamestate = gamestate
+                return _DiscordDolphinFrame(
+                    menu=False,
+                    frame=int(gamestate.frame),
+                    needs_reset=new_game,
+                    player_order=self._player_order,
+                )
+        except EnetDisconnected:
+            return _DiscordDolphinFrame(
+                menu=True, frame=-10000, needs_reset=False, disconnected=True)
+
+        return _DiscordDolphinFrame(
+            menu=True, frame=-10000, needs_reset=False, disconnected=True)
+
+    def stop(self):
+        self._stop_requested.set()
+        self._dolphin.stop()
+
+    def _local_player_port(self, gamestate: melee.GameState) -> int:
+        my_port = getattr(gamestate, 'local_player_port', None)
+        if my_port not in gamestate.players:
+            matching_ports = [
+                port for port, player in gamestate.players.items()
+                if player.connectCode == self._bot_code
+            ]
+            if len(matching_ports) != 1:
+                raise RuntimeError(
+                    f"Could not uniquely identify bot port for "
+                    f"{self._bot_code}: {matching_ports}")
+            my_port = matching_ports[0]
+        return int(my_port)
+
+    def _refresh_player_ports(
+        self,
+        gamestate: melee.GameState,
+        new_game: bool,
+    ):
+        try:
+            my_port = self._local_player_port(gamestate)
+        except RuntimeError:
+            if self._player_order is None:
+                raise
+            return
+        team_signature = (
+            my_port,
+            tuple(sorted(
+                (int(port), int(player.team_id))
+                for port, player in gamestate.players.items()
+            )),
+        )
+        if (
+            not new_game and
+            self._player_order is not None and
+            self._teammate_port is not None and
+            team_signature == self._team_signature
+        ):
+            return
+
+        teammate_port = next(
+            (
+                int(port)
+                for port, player in gamestate.players.items()
+                if int(port) != my_port
+                and player.team_id == gamestate.players[my_port].team_id
+            ),
+            None,
+        )
+        self._player_order = build_discord_player_order(
+            my_port,
+            [int(port) for port in gamestate.players],
+            teammate_port,
+        )
+        self._teammate_port = teammate_port
+        self._team_signature = team_signature
+        logging.info(
+            "Discord bot IO worker logical_port=%s local_player_port=%s "
+            "teammate_port=%s player_order=%s",
+            self.logical_port, my_port, teammate_port, self._player_order)
+
+    def _apply_action(self, action):
+        gamestate = self._last_gamestate
+        if gamestate is None or dolphin_lib.is_menu_state(gamestate):
+            return
+        if self._is_game_over(gamestate):
+            self._controller.release_all()
+            return
+
+        action = self._frame_action_cache.action_for_frame(
+            self.logical_port, int(gamestate.frame), action)
+        send_controller(self._controller, action)
+        self._maybe_stock_steal(
+            self._player_stock(gamestate, self._player_order[0]) == 0,
+            gamestate,
+        )
+
+    def _maybe_stock_steal(
+        self,
+        is_dead: bool,
+        gamestate: melee.GameState,
+    ):
+        if self._pressed_start:
+            self._controller.release_all()
+            self._pressed_start = False
+            if not is_dead:
+                self._dead_frames = 0
+            return
+
+        if is_dead:
+            self._dead_frames += 1
+            teammate_has_stock = (
+                self._teammate_port in gamestate.players and
+                gamestate.players[self._teammate_port].stock > 1
+            )
+            if self._dead_frames >= 120 and teammate_has_stock:
+                logging.info(
+                    "logical_port=%s p0 is dead, stock stealing from %s",
+                    self.logical_port, self._teammate_port)
+                self._controller.release_all()
+                self._controller.press_button(melee.Button.BUTTON_START)
+                self._pressed_start = True
+        else:
+            self._dead_frames = 0
+
+    @staticmethod
+    def _player_stock(gamestate: melee.GameState, port: int) -> int:
+        player = gamestate.players.get(port)
+        return int(player.stock) if player is not None else 0
+
+    def _is_game_over(self, gamestate: melee.GameState) -> bool:
+        p0, p1, p2, p3 = self._player_order
+        left_team_out = (
+            self._player_stock(gamestate, p0) == 0 and
+            self._player_stock(gamestate, p1) == 0
+        )
+        right_team_out = (
+            self._player_stock(gamestate, p2) == 0 and
+            self._player_stock(gamestate, p3) == 0
+        )
+        return left_team_out or right_team_out or gamestate.frame >= 28799
+
+
+RemoteDiscordDolphinIoWorker = ray.remote(
+    num_cpus=1,
+    max_concurrency=2,
+)(DiscordDolphinIoWorker)
+
 
 class DoublesSession:
     """Session actor that owns all local bots and one fused inference worker."""
@@ -739,6 +1626,8 @@ class DoublesSession:
         self._gpu_model_basename = gpu_model_basename
         self._gpu_session_key: Optional[str] = None
         self._gpu_serving_enabled = False
+        self._gpu_slot_specs: list[_SharedGameSlotSpec] = []
+        self._gpu_input_slot = 0
         self._resolved_agent_names: list[str] = []
         self._policy_observation_delay = 0
 
@@ -756,22 +1645,28 @@ class DoublesSession:
         self._pending_agent_kwargs: Optional[dict] = None
         self._pending_agent_label: Optional[str] = None
         self._dolphins: Dict[int, dolphin_lib.Dolphin] = {}
+        self._dolphin_workers: Dict[int, Any] = {}
+        self._dolphin_workers_stopped = False
         self._players: Dict[int, dolphin_lib.AI] = {}
         self._controllers: Dict[int, melee.Controller] = {}
         self._stopped_dolphins: set[int] = set()
         self._bot_codes: Dict[int, str] = {}
         self._player_orders: Dict[int, Tuple[int, ...]] = {}
         self._teammate_ports: Dict[int, Optional[int]] = {}
+        self._team_signatures: Dict[int, Tuple[int, Tuple[Tuple[int, int], ...]]] = {}
         self._no_teammate_signatures: Dict[int, Tuple[int, Tuple[int, ...]]] = {}
         self._player_order_signatures: Dict[int, Tuple[int, Optional[int], Tuple[int, ...]]] = {}
         self._dead_frames: Dict[int, int] = {spec.logical_port: 0 for spec in self.bot_specs}
         self._pressed_start: Dict[int, bool] = {spec.logical_port: False for spec in self.bot_specs}
+        self._frame_action_cache = BotFrameActionCache()
         self._has_entered_game = False
+        self._game_started = False
         self._in_menu = True
         now = time.monotonic()
         self._last_activity_time = now
         self._last_frame_advance_time = now
         self._last_frame_signature: Optional[Tuple[int, ...]] = None
+        self._canonical_observation_verified = False
         
     def num_menu_frames(self) -> int:
         return self._num_menu_frames
@@ -908,12 +1803,16 @@ class DoublesSession:
             return state, None, self._agent_label(source_agent_kwargs), True
 
         agent_kwargs['name'] = resolved_names
+        policy_delay = int(state['config']['policy']['delay'])
+        total_delay = policy_delay - self.dolphin_config.online_delay
+        pipeline_frames = min(1, total_delay)
         agent = eval_lib.build_delayed_agent(
             state=state,
             batch_size=len(self.bot_specs),
-            console_delay=self.dolphin_config.online_delay,
+            console_delay=policy_delay - pipeline_frames,
             run_on_cpu=True,
             async_inference=False,
+            threaded_inference=bool(pipeline_frames),
             **agent_kwargs,
         )
         if agent.batch_steps > agent.delay + 1:
@@ -928,9 +1827,12 @@ class DoublesSession:
         self._agent = agent
         self._current_agent_label = label
         self._gpu_serving_enabled = gpu_serving_enabled
-        self._policy_observation_delay = (
-            int(self._state['config']['policy']['delay']) - self.dolphin_config.online_delay
+        total_delay = (
+            int(self._state['config']['policy']['delay']) -
+            self.dolphin_config.online_delay
         )
+        pipeline_frames = self._agent.delay if self._agent is not None else 0
+        self._policy_observation_delay = total_delay - pipeline_frames
         self.agent_kwargs = source_agent_kwargs.copy()
 
     def _register_gpu_session_if_needed(self):
@@ -942,9 +1844,20 @@ class DoublesSession:
                 self._gpu_session_key = f"{actor_id}:{self.connect_code}"
             else:
                 self._gpu_session_key = f"local:{uuid.uuid4().hex}:{self.connect_code}"
-        self._gpu_server.register_session(
+        registration = self._gpu_server.register_session(
             self._gpu_session_key,
             self._resolved_agent_names,
+        )
+        self._policy_observation_delay = registration['observation_delay']
+        self._gpu_slot_specs = self._gpu_server.shared_slot_specs(
+            self._gpu_session_key)
+        self._gpu_input_slot = 0
+        logging.info(
+            "Discord inference pipeline observation_delay=%s "
+            "worker_delay=%s total_delay=%s",
+            registration['observation_delay'],
+            registration['pipeline_frames'],
+            registration['delay'],
         )
 
     def _unregister_gpu_session_if_needed(self):
@@ -957,6 +1870,8 @@ class DoublesSession:
                 logging.exception("Failed to unregister Discord GPU inference session")
         finally:
             self._gpu_session_key = None
+            self._gpu_slot_specs = []
+            self._gpu_input_slot = 0
 
     def _apply_pending_agent_if_needed(self):
         with self._lock:
@@ -994,6 +1909,11 @@ class DoublesSession:
         self._agent = agent
         self._current_agent_label = label
         self._gpu_serving_enabled = gpu_serving_enabled
+        total_delay = (
+            int(state['config']['policy']['delay']) -
+            self.dolphin_config.online_delay
+        )
+        self._policy_observation_delay = total_delay - agent.delay
         self.agent_kwargs = pending_agent_kwargs.copy()
         with self._lock:
             self._pending_agent_kwargs = None
@@ -1003,6 +1923,10 @@ class DoublesSession:
         logging.info("Switched Discord fused session model to %s", label)
 
     def _start_dolphins(self):
+        if self._gpu_serving_enabled:
+            self._start_dolphin_workers()
+            return
+
         for index, spec in enumerate(self.bot_specs):
             config = self._dolphin_config_for_spec(spec, save_replays=(index == 0))
             with open(config.user_json_path) as f:
@@ -1037,6 +1961,40 @@ class DoublesSession:
             self._dolphins[spec.logical_port] = dolphin
             self._controllers[spec.logical_port] = dolphin.controllers[1]
 
+    def _start_dolphin_workers(self):
+        batch_size = len(self.bot_specs)
+        workers = {}
+        for batch_row, spec in enumerate(self.bot_specs):
+            workers[spec.logical_port] = RemoteDiscordDolphinIoWorker.remote(
+                dolphin_config=self.dolphin_config,
+                spec=spec,
+                state_config=self._state['config'],
+                connect_code=self.connect_code,
+                observation_delay=int(self._policy_observation_delay),
+                shared_slot_specs=self._gpu_slot_specs,
+                batch_size=batch_size,
+                batch_row=batch_row,
+                save_replays=batch_row == 0,
+            )
+        self._dolphin_workers = workers
+        try:
+            ready_values = ray.get([
+                workers[spec.logical_port].ready.remote()
+                for spec in self.bot_specs
+            ])
+        except BaseException:
+            self._stop_dolphins()
+            raise
+        for ready in ready_values:
+            logging.info(
+                "Started Discord bot Dolphin IO worker "
+                "logical_port=%s temp_dir=%s log=%s slippi_port=%s",
+                ready['logical_port'],
+                ready['temp_dir'],
+                ready['log_path'],
+                ready['slippi_port'],
+            )
+
     def _dolphin_config_for_spec(
         self,
         spec: BotSpec,
@@ -1052,6 +2010,10 @@ class DoublesSession:
         return config
 
     def _run_loop(self):
+        if self._dolphin_workers:
+            self._run_dolphin_worker_loop()
+            return
+
         gamestate_queues: Dict[int, queue.Queue] = {
             logical_port: queue.Queue(maxsize=1)
             for logical_port in self._dolphins
@@ -1093,6 +2055,12 @@ class DoublesSession:
 
                     for published in processor.process(gamestate):
                         publish_gamestate(published)
+            except EnetDisconnected as exc:
+                if not self.stop_requested.is_set():
+                    logging.info(
+                        "Discord bot Dolphin disconnected for logical_port=%s",
+                        logical_port)
+                    gamestate_queues[logical_port].put(exc)
             except Exception as exc:
                 if not self.stop_requested.is_set():
                     logging.exception(
@@ -1112,10 +2080,17 @@ class DoublesSession:
         for thread in self._reader_threads.values():
             thread.start()
 
+        pending_gamestates = {}
+        loop_timing = _DiscordLoopTiming()
+        last_release_time: Optional[float] = None
+
         try:
             while not self.stop_requested.is_set():
-                current = {}
+                cycle_start = time.perf_counter()
+                current = dict(pending_gamestates)
                 for logical_port, gamestate_queue in gamestate_queues.items():
+                    if logical_port in current:
+                        continue
                     while not self.stop_requested.is_set():
                         try:
                             item = gamestate_queue.get(timeout=0.5)
@@ -1127,91 +2102,358 @@ class DoublesSession:
                     if isinstance(item, Exception):
                         raise item
                     current[logical_port] = item
+                collect_done = time.perf_counter()
                 self._last_activity_time = time.monotonic()
 
-                if any(dolphin_lib.is_menu_state(gs) for gs in current.values()):
+                menu_ports = {
+                    logical_port
+                    for logical_port, gamestate in current.items()
+                    if dolphin_lib.is_menu_state(gamestate)
+                }
+                if menu_ports:
+                    last_release_time = None
                     self._in_menu = True
                     self._num_menu_frames += 1
-                    for event in advance_events.values():
-                        event.set()
+                    self._frame_action_cache.clear()
+                    all_menu = len(menu_ports) == len(current)
+                    if all_menu:
+                        self._game_started = False
+
+                    if all_menu or self._game_started:
+                        pending_gamestates.clear()
+                        ports_to_advance = current.keys()
+                    else:
+                        pending_gamestates = {
+                            logical_port: gamestate
+                            for logical_port, gamestate in current.items()
+                            if logical_port not in menu_ports
+                        }
+                        ports_to_advance = menu_ports
+
+                    for logical_port in ports_to_advance:
+                        advance_events[logical_port].set()
                     continue
 
+                pending_gamestates.clear()
                 self._in_menu = False
                 self._num_menu_frames = 0
                 self._has_entered_game = True
+                self._game_started = True
                 frame_signature = tuple(current[p].frame for p in sorted(current))
+                if len(set(frame_signature)) != 1:
+                    raise RuntimeError(
+                        "Discord bot Dolphins produced misaligned finalized frames: "
+                        f"{frame_signature}")
                 if frame_signature != self._last_frame_signature:
                     self._last_frame_signature = frame_signature
                     self._last_frame_advance_time = self._last_activity_time
                 if any(gs.frame == -123 for gs in current.values()):
+                    self._frame_action_cache.clear()
                     self._apply_pending_agent_if_needed()
 
-                games = []
                 needs_reset = []
                 ordered_ports = [spec.logical_port for spec in self.bot_specs]
 
                 for logical_port in ordered_ports:
                     gamestate = current[logical_port]
                     new_game = gamestate.frame == -123
-                    if (
-                        new_game or
-                        logical_port not in self._player_orders or
-                        self._teammate_ports.get(logical_port) is None
-                    ):
-                        self._set_player_ports(logical_port, gamestate)
-                    game = get_game(gamestate, ports=self._player_orders[logical_port])
-                    games.append(utils.map_nt(lambda x: np.expand_dims(x, 0), game))
+                    should_refresh, team_signature = self._player_port_refresh(
+                        logical_port, gamestate, new_game)
+                    if should_refresh:
+                        self._set_player_ports(logical_port, gamestate, team_signature)
                     needs_reset.append(new_game)
 
-                batched_game = utils.map_nt(
-                    lambda *xs: np.concatenate(xs, axis=0), *games)
                 assert all(
                     gs.custom.get('discordbot_delayed_finalized', False)
                     for gs in current.values()
                 ), 'Expected only finalized delayed in-game frames in Discord bot session.'
+                needs_reset_array = np.array(needs_reset, dtype=np.bool_)
+
                 if self._gpu_serving_enabled:
-                    decoded = self._gpu_server.infer(
+                    # The previous observation's result is already available.
+                    # Send it and release Dolphin before preparing this
+                    # observation so conversion and submission overlap the next
+                    # emulated frame.
+                    decoded = self._gpu_server.take_result(
                         self._gpu_session_key,
-                        batched_game,
-                        np.array(needs_reset, dtype=np.bool_),
+                        needs_reset_array,
                     )
+                    self._apply_decoded_actions(ordered_ports, current, decoded)
+                    for event in advance_events.values():
+                        event.set()
+                    release_done = time.perf_counter()
+
+                    canonical_port = ordered_ports[0]
+                    canonical_game = get_game(
+                        current[canonical_port],
+                        ports=_PHYSICAL_PORTS,
+                    )
+                    games = [
+                        reorder_game_players(
+                            canonical_game,
+                            _PHYSICAL_PORTS,
+                            self._player_orders[logical_port],
+                        )
+                        for logical_port in ordered_ports
+                    ]
+                    frame = int(current[canonical_port].frame)
+                    should_validate_canonical = (
+                        frame == -123 or
+                        frame % _DiscordLoopTiming._REPORT_EVERY == 0
+                    )
+                    if should_validate_canonical:
+                        observations_diverged = False
+                        for logical_port in ordered_ports[1:]:
+                            other_game = get_game(
+                                current[logical_port],
+                                ports=_PHYSICAL_PORTS,
+                            )
+                            observations_diverged |= log_game_view_mismatch(
+                                frame=frame,
+                                canonical_port=canonical_port,
+                                logical_port=logical_port,
+                                canonical_game=canonical_game,
+                                other_game=other_game,
+                            )
+                        if (
+                            not observations_diverged and
+                            not self._canonical_observation_verified
+                        ):
+                            logging.info(
+                                "Verified identical finalized observations "
+                                "across %s Discord bot Dolphins",
+                                len(ordered_ports))
+                            self._canonical_observation_verified = True
+                    prepare_done = time.perf_counter()
+                    self._gpu_server.submit_views(
+                        self._gpu_session_key,
+                        games,
+                        needs_reset_array,
+                    )
+                    submit_done = time.perf_counter()
+
+                    if last_release_time is not None:
+                        loop_timing.add(
+                            frame=min(int(gs.frame) for gs in current.values()),
+                            collect=collect_done - cycle_start,
+                            action=release_done - collect_done,
+                            prepare=prepare_done - release_done,
+                            submit=submit_done - prepare_done,
+                            cycle=release_done - last_release_time,
+                        )
+                    last_release_time = release_done
                 else:
-                    sample_outputs = self._agent.step_undelayed(
+                    games = [
+                        get_game(
+                            current[logical_port],
+                            ports=self._player_orders[logical_port],
+                        )
+                        for logical_port in ordered_ports
+                    ]
+                    batched_game = utils.batch_nest_nt(games)
+                    sample_outputs = self._agent.step(
                         batched_game,
-                        np.array(needs_reset, dtype=np.bool_),
+                        needs_reset_array,
                     )
                     decoded = self._agent.embed_controller.decode(
                         sample_outputs.controller_state)
+                    self._apply_decoded_actions(ordered_ports, current, decoded)
+                    for event in advance_events.values():
+                        event.set()
 
-                for index, logical_port in enumerate(ordered_ports):
-                    controller = self._controllers[logical_port]
-                    game = games[index]
-                    gamestate = current[logical_port]
-                    if self._is_game_over(game, gamestate):
-                        controller.release_all()
-                        continue
-
-                    action = utils.map_single_structure(lambda x: x[index], decoded)
-                    send_controller(controller, action)
-                    self._maybe_stock_steal(logical_port, game, gamestate, controller)
-
-                for event in advance_events.values():
-                    event.set()
-
+        except EnetDisconnected:
+            if not self.stop_requested.is_set():
+                logging.info("Discord fused session ended after Dolphin disconnect")
         except Exception as exc:
             if not self.stop_requested.is_set():
                 self._last_error = str(exc)
                 logging.exception("Discord fused session crashed")
         finally:
-            if self._agent is not None:
-                self._agent.stop()
-                self._agent = None
-            self._stop_dolphins()
-            for thread in self._reader_threads.values():
-                if thread.is_alive():
-                    thread.join(timeout=2)
+            self._cleanup_after_run_loop()
 
-    def _set_player_ports(self, logical_port: int, gamestate: melee.GameState):
+    def _run_dolphin_worker_loop(self):
+        ordered_ports = [spec.logical_port for spec in self.bot_specs]
+        pending_frames: Dict[int, _DiscordDolphinFrame] = {}
+        pending_refs = {
+            logical_port: self._dolphin_workers[
+                logical_port
+            ].next_frame.remote(None, self._gpu_input_slot)
+            for logical_port in ordered_ports
+        }
+        loop_timing = _DiscordLoopTiming()
+        last_release_time: Optional[float] = None
+
+        try:
+            while not self.stop_requested.is_set():
+                cycle_start = time.perf_counter()
+                missing_ports = [
+                    logical_port
+                    for logical_port in ordered_ports
+                    if logical_port not in pending_frames
+                ]
+                if missing_ports:
+                    refs = [pending_refs.pop(port) for port in missing_ports]
+                    frames = ray.get(refs)
+                    pending_frames.update(zip(missing_ports, frames))
+                collect_done = time.perf_counter()
+                self._last_activity_time = time.monotonic()
+
+                if any(
+                    frame.disconnected for frame in pending_frames.values()
+                ):
+                    raise EnetDisconnected()
+
+                menu_ports = {
+                    logical_port
+                    for logical_port, frame in pending_frames.items()
+                    if frame.menu
+                }
+                if menu_ports:
+                    last_release_time = None
+                    self._in_menu = True
+                    self._num_menu_frames += 1
+                    all_menu = len(menu_ports) == len(pending_frames)
+                    if all_menu:
+                        self._game_started = False
+
+                    if all_menu or self._game_started:
+                        ports_to_advance = list(pending_frames)
+                        pending_frames.clear()
+                    else:
+                        ports_to_advance = list(menu_ports)
+                        pending_frames = {
+                            logical_port: frame
+                            for logical_port, frame in pending_frames.items()
+                            if logical_port not in menu_ports
+                        }
+
+                    for logical_port in ports_to_advance:
+                        pending_refs[logical_port] = self._dolphin_workers[
+                            logical_port
+                        ].next_frame.remote(None, self._gpu_input_slot)
+                    continue
+
+                self._in_menu = False
+                self._num_menu_frames = 0
+                self._has_entered_game = True
+                self._game_started = True
+                frame_signature = tuple(
+                    pending_frames[port].frame for port in ordered_ports)
+                if len(set(frame_signature)) != 1:
+                    raise RuntimeError(
+                        "Discord bot Dolphin workers produced misaligned "
+                        f"finalized frames: {frame_signature}")
+                if frame_signature != self._last_frame_signature:
+                    self._last_frame_signature = frame_signature
+                    self._last_frame_advance_time = self._last_activity_time
+                if frame_signature[0] == -123:
+                    self._apply_pending_agent_if_needed()
+
+                needs_reset_array = np.array(
+                    [
+                        pending_frames[port].needs_reset
+                        for port in ordered_ports
+                    ],
+                    dtype=np.bool_,
+                )
+                frame = frame_signature[0]
+                should_validate = (
+                    frame == -123 or
+                    frame % _DiscordLoopTiming._REPORT_EVERY == 0
+                )
+                if should_validate:
+                    shared_game = self._gpu_server.shared_slot(
+                        self._gpu_session_key,
+                        self._gpu_input_slot,
+                    ).game
+                    canonical_games = []
+                    for batch_row, logical_port in enumerate(ordered_ports):
+                        game = utils.map_nt(
+                            lambda value, row=batch_row: value[row],
+                            shared_game,
+                        )
+                        canonical_games.append(reorder_game_players(
+                            game,
+                            pending_frames[logical_port].player_order,
+                            _PHYSICAL_PORTS,
+                        ))
+                    observations_diverged = False
+                    for logical_port, other_game in zip(
+                        ordered_ports[1:], canonical_games[1:]
+                    ):
+                        observations_diverged |= log_game_view_mismatch(
+                            frame=frame,
+                            canonical_port=ordered_ports[0],
+                            logical_port=logical_port,
+                            canonical_game=canonical_games[0],
+                            other_game=other_game,
+                        )
+                    if (
+                        not observations_diverged and
+                        not self._canonical_observation_verified
+                    ):
+                        logging.info(
+                            "Verified identical finalized observations "
+                            "across %s Discord Dolphin IO workers",
+                            len(ordered_ports))
+                        self._canonical_observation_verified = True
+                prepare_done = time.perf_counter()
+
+                action_ref = self._gpu_server.take_result_ref(
+                    self._gpu_session_key,
+                    needs_reset_array,
+                )
+                next_slot = (
+                    self._gpu_input_slot + 1
+                ) % len(self._gpu_slot_specs)
+                pending_frames.clear()
+                for logical_port in ordered_ports:
+                    pending_refs[logical_port] = self._dolphin_workers[
+                        logical_port
+                    ].next_frame.remote(action_ref, next_slot)
+                release_done = time.perf_counter()
+
+                self._gpu_server.submit_prepared(
+                    self._gpu_session_key,
+                    self._gpu_input_slot,
+                    needs_reset_array,
+                )
+                submit_done = time.perf_counter()
+                self._gpu_input_slot = next_slot
+
+                if last_release_time is not None:
+                    loop_timing.add(
+                        frame=frame,
+                        collect=collect_done - cycle_start,
+                        action=release_done - prepare_done,
+                        prepare=prepare_done - collect_done,
+                        submit=submit_done - release_done,
+                        cycle=release_done - last_release_time,
+                    )
+                last_release_time = release_done
+
+        except EnetDisconnected:
+            if not self.stop_requested.is_set():
+                logging.info(
+                    "Discord fused session ended after Dolphin disconnect")
+        except Exception as exc:
+            if not self.stop_requested.is_set():
+                self._last_error = str(exc)
+                logging.exception("Discord fused session crashed")
+        finally:
+            self._cleanup_after_run_loop()
+
+    def _cleanup_after_run_loop(self):
+        if self._agent is not None:
+            self._agent.stop()
+            self._agent = None
+        self._unregister_gpu_session_if_needed()
+        self._stop_dolphins()
+        for thread in self._reader_threads.values():
+            if thread.is_alive():
+                thread.join(timeout=2)
+
+    def _local_player_port(self, logical_port: int, gamestate: melee.GameState) -> int:
         my_port = getattr(gamestate, 'local_player_port', None)
         if my_port not in gamestate.players:
             bot_code = self._bot_codes[logical_port]
@@ -1224,7 +2466,54 @@ class DoublesSession:
                     f"Could not uniquely identify bot port for {bot_code}: "
                     f"{matching_ports}")
             my_port = matching_ports[0]
+        return int(my_port)
 
+    def _team_signature(
+        self,
+        logical_port: int,
+        gamestate: melee.GameState,
+    ) -> Tuple[int, Tuple[Tuple[int, int], ...]]:
+        my_port = self._local_player_port(logical_port, gamestate)
+        return (
+            my_port,
+            tuple(sorted(
+                (int(port), int(player.team_id))
+                for port, player in gamestate.players.items()
+            )),
+        )
+
+    def _player_port_refresh(
+        self,
+        logical_port: int,
+        gamestate: melee.GameState,
+        new_game: bool,
+    ) -> Tuple[bool, Optional[Tuple[int, Tuple[Tuple[int, int], ...]]]]:
+        try:
+            team_signature = self._team_signature(logical_port, gamestate)
+        except RuntimeError:
+            if logical_port not in self._player_orders:
+                raise
+            # End-of-game and transition frames can lack enough identity data to
+            # re-map ports. Keep the last known-good order until a usable frame.
+            return False, None
+
+        return (
+            new_game or
+            logical_port not in self._player_orders or
+            self._teammate_ports.get(logical_port) is None or
+            team_signature != self._team_signatures.get(logical_port),
+            team_signature,
+        )
+
+    def _set_player_ports(
+        self,
+        logical_port: int,
+        gamestate: melee.GameState,
+        team_signature: Optional[Tuple[int, Tuple[Tuple[int, int], ...]]] = None,
+    ):
+        my_port = self._local_player_port(logical_port, gamestate)
+        if team_signature is None:
+            team_signature = self._team_signature(logical_port, gamestate)
         teammate_port = None
         for port, player in gamestate.players.items():
             if port == my_port:
@@ -1254,6 +2543,7 @@ class DoublesSession:
         )
         self._player_orders[logical_port] = player_order
         self._teammate_ports[logical_port] = teammate_port
+        self._team_signatures[logical_port] = team_signature
         signature = (int(my_port), teammate_port, player_order)
         if self._player_order_signatures.get(logical_port) != signature:
             self._player_order_signatures[logical_port] = signature
@@ -1262,15 +2552,50 @@ class DoublesSession:
                 "player_order=%s",
                 logical_port, my_port, teammate_port, player_order)
 
+    def _apply_decoded_actions(
+        self,
+        ordered_ports: list[int],
+        current: Dict[int, melee.GameState],
+        decoded,
+    ):
+        for index, logical_port in enumerate(ordered_ports):
+            controller = self._controllers[logical_port]
+            gamestate = current[logical_port]
+            if self._is_game_over(logical_port, gamestate):
+                controller.release_all()
+                continue
+
+            action = utils.map_single_structure(lambda x: x[index], decoded)
+            action = self._frame_action_cache.action_for_frame(
+                logical_port, int(gamestate.frame), action)
+            send_controller(controller, action)
+            self._maybe_stock_steal(
+                logical_port,
+                self._player_stock(gamestate, self._player_orders[logical_port][0]) == 0,
+                gamestate,
+                controller,
+            )
+
     def _maybe_stock_steal(
         self,
         logical_port: int,
-        game,
+        is_dead: bool,
         gamestate: melee.GameState,
         controller: melee.Controller,
     ):
         teammate_port = self._teammate_ports.get(logical_port)
-        if self._as_bool(game.p0.is_dead):
+
+        # A Start pulse must always be followed by a neutral release frame.
+        # Successful stock steals make p0 alive immediately, so handling this
+        # only in the dead branch can otherwise leave Start held indefinitely.
+        if self._pressed_start[logical_port]:
+            controller.release_all()
+            self._pressed_start[logical_port] = False
+            if not is_dead:
+                self._dead_frames[logical_port] = 0
+            return
+
+        if is_dead:
             self._dead_frames[logical_port] += 1
             teammate_has_stock = (
                 teammate_port in gamestate.players and
@@ -1284,29 +2609,57 @@ class DoublesSession:
                 logging.info(
                     "logical_port=%s p0 is dead, stock stealing from %s",
                     logical_port, teammate_port)
+                controller.release_all()
                 controller.press_button(melee.Button.BUTTON_START)
                 self._pressed_start[logical_port] = True
-            elif self._pressed_start[logical_port]:
-                controller.release_button(melee.Button.BUTTON_START)
-                self._pressed_start[logical_port] = False
         else:
             self._dead_frames[logical_port] = 0
 
-    def _is_game_over(self, game, gamestate: melee.GameState) -> bool:
+    @staticmethod
+    def _player_stock(gamestate: melee.GameState, port: int) -> int:
+        player = gamestate.players.get(port)
+        return int(player.stock) if player is not None else 0
+
+    def _is_game_over(
+        self,
+        logical_port: int,
+        gamestate: melee.GameState,
+    ) -> bool:
+        p0, p1, p2, p3 = self._player_orders[logical_port]
         left_team_out = (
-            self._as_bool(game.p0.stocks_left == 0) and
-            self._as_bool(game.p1.stocks_left == 0)
+            self._player_stock(gamestate, p0) == 0 and
+            self._player_stock(gamestate, p1) == 0
         )
         right_team_out = (
-            self._as_bool(game.p2.stocks_left == 0) and
-            self._as_bool(game.p3.stocks_left == 0)
+            self._player_stock(gamestate, p2) == 0 and
+            self._player_stock(gamestate, p3) == 0
         )
         return left_team_out or right_team_out or gamestate.frame >= 28799
 
-    def _as_bool(self, value) -> bool:
-        return bool(np.asarray(value).reshape(-1)[0])
-
     def _stop_dolphins(self, clear: bool = True):
+        with self._dolphins_lock:
+            dolphin_workers = list(self._dolphin_workers.values())
+            should_stop_workers = (
+                dolphin_workers and not self._dolphin_workers_stopped)
+            if should_stop_workers:
+                self._dolphin_workers_stopped = True
+        if should_stop_workers:
+            try:
+                ray.get(
+                    [worker.stop.remote() for worker in dolphin_workers],
+                    timeout=10,
+                )
+            except Exception:
+                if not self.stop_requested.is_set():
+                    logging.exception(
+                        "Failed to stop Discord Dolphin IO workers cleanly")
+            finally:
+                for worker in dolphin_workers:
+                    ray.kill(worker, no_restart=True)
+        if clear:
+            with self._dolphins_lock:
+                self._dolphin_workers.clear()
+
         with self._dolphins_lock:
             dolphins = list(self._dolphins.items())
         for logical_port, dolphin in dolphins:
@@ -1612,7 +2965,8 @@ class DiscordBot(commands.Bot):
 
     async def setup_hook(self):
         """Setup hook that runs when the bot is first connecting"""
-        # Start the task when the bot is ready
+        await self.setup_slash_commands()
+        logging.info("Slash commands synced")
         self._do_chores.start()
 
     async def on_ready(self):
@@ -1623,11 +2977,7 @@ class DiscordBot(commands.Bot):
         # Set up status
         await self.change_presence(activity=discord.Game(name=f"Use /help to learn commands"))
         
-        # Setup slash commands
-        await self.setup_slash_commands()
-        
-        logging.info("Slash commands synced")
-    
+
     async def setup_slash_commands(self):
         """Setup and sync all slash commands"""
         # Create a command tree for the bot
@@ -2840,15 +4190,13 @@ def main(_):
     gpu_server = None
     gpu_model_basename = None
     gpu_model_path = resolve_gpu_model_path(MODELS_PATH.value, GPU_MODEL.value)
-    if not gpu_model_path:
-        eval_lib.disable_gpus()
+    eval_lib.disable_gpus()
     if gpu_model_path:
-        configure_tensorflow_gpu_limit(GPU_MEMORY_LIMIT_MB.value)
         gpu_model_basename = os.path.basename(gpu_model_path)
         logging.info(
             'Starting shared Discord GPU inference server for %s',
             gpu_model_basename)
-        gpu_server = LocalDiscordGpuInferenceServer(
+        gpu_worker = RemoteDiscordGpuInferenceWorker.remote(
             model_path=gpu_model_path,
             console_delay=DOLPHIN.value['online_delay'],
             max_sessions=MAX_SESSIONS.value,
@@ -2858,7 +4206,9 @@ def main(_):
             jit_compile=agent_kwargs.get('jit_compile', False),
             sample_temperature=agent_kwargs.get('sample_temperature', 1.0),
             batch_steps=agent_kwargs.get('batch_steps', 0),
+            memory_limit_mb=GPU_MEMORY_LIMIT_MB.value,
         )
+        gpu_server = DiscordGpuInferenceClient(gpu_worker)
         gpu_server.warmup()
 
     bot = DiscordBot(

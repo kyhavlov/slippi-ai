@@ -424,6 +424,94 @@ class DelayedAgent:
     """For compatibility with the async agent."""
 
 
+class ThreadedDelayedAgent(DelayedAgent):
+  """Runs one delayed agent's inference on a background thread."""
+
+  _STOP = object()
+
+  def __init__(
+      self,
+      *args,
+      inference_lock=None,
+      **kwargs,
+  ):
+    super().__init__(*args, **kwargs)
+    self._inference_lock = inference_lock
+    self._input_queue = queue.Queue()
+    self._worker_thread: Optional[threading.Thread] = None
+
+  def start(self):
+    if self._worker_thread is not None:
+      raise RuntimeError('ThreadedDelayedAgent is already started.')
+    self._worker_thread = threading.Thread(
+        target=self._run_worker,
+        name='DelayedAgentInference',
+        daemon=True,
+    )
+    self._worker_thread.start()
+
+  def stop(self):
+    worker = self._worker_thread
+    if worker is None:
+      return
+    if worker.is_alive():
+      self._input_queue.put(self._STOP)
+      worker.join(timeout=10)
+    if worker.is_alive():
+      logging.error('Timed out stopping threaded delayed-agent inference.')
+    self._worker_thread = None
+
+  def push(self, game: embed.Game, needs_reset: np.ndarray):
+    if self._worker_thread is None:
+      raise RuntimeError('ThreadedDelayedAgent must be started before use.')
+    self._input_queue.put((game, needs_reset))
+
+  def step(
+      self,
+      game: embed.Game,
+      needs_reset: np.ndarray,
+  ) -> SampleOutputs:
+    self.push(game, needs_reset)
+    output = self.pop()
+    if isinstance(output, BaseException):
+      raise output
+    return output
+
+  def step_undelayed(
+      self,
+      game: embed.Game,
+      needs_reset: np.ndarray,
+  ) -> SampleOutputs:
+    if self._worker_thread is not None:
+      raise RuntimeError(
+          'step_undelayed cannot run while threaded inference is active.')
+    return super().step_undelayed(game, needs_reset)
+
+  def _run_worker(self):
+    try:
+      while True:
+        inputs = []
+        num_inputs = self._batch_steps or 1
+        for _ in range(num_inputs):
+          item = self._input_queue.get()
+          if item is self._STOP:
+            return
+          inputs.append(item)
+
+        lock = self._inference_lock or contextlib.nullcontext()
+        with lock:
+          with self.step_profiler:
+            if self._batch_steps:
+              outputs = self._agent.multi_step(inputs)
+            else:
+              game, needs_reset = inputs[0]
+              outputs = [self._agent.step(game, needs_reset)]
+        for output in outputs:
+          self._output_queue.put(output)
+    except BaseException as exc:
+      self._output_queue.put(exc)
+
+
 def _sample_outputs_to_numpy(sample_outputs: SampleOutputs) -> SampleOutputs:
   return utils.map_single_structure(np.asarray, sample_outputs)
 
@@ -754,12 +842,22 @@ def build_delayed_agent(
     console_delay: int,
     name: Optional[tp.Union[str, list[str]]] = None,
     async_inference: bool = False,
+    threaded_inference: bool = False,
     sample_temperature: float = 1.0,
     platform: str = 'tf',
     jax_param_dtype: str = 'float32',
     **agent_kwargs,
-) -> tp.Union[DelayedAgent, AsyncDelayedAgent, JaxDelayedAgent]:
+) -> tp.Union[
+    DelayedAgent,
+    ThreadedDelayedAgent,
+    AsyncDelayedAgent,
+    JaxDelayedAgent,
+]:
   agent_kwargs.pop('legacy_observation_compat', None)
+  if async_inference and threaded_inference:
+    raise ValueError(
+        'async_inference and threaded_inference are mutually exclusive.')
+
   if isinstance(name, str) and not name.strip():
     name = nametags.DEFAULT_NAME
   elif isinstance(name, list):
@@ -802,13 +900,19 @@ def build_delayed_agent(
 
   platform = str(platform).lower()
   if platform == 'jax':
-    if async_inference:
-      raise ValueError('async_inference is not supported with platform="jax"')
+    if async_inference or threaded_inference:
+      raise ValueError(
+          'Asynchronous inference is not supported with platform="jax"')
     agent_class = JaxDelayedAgent
   elif platform == 'tf':
     if str(jax_param_dtype).lower() not in ('float32', 'fp32', 'f32'):
       raise ValueError('jax_param_dtype is only supported with platform="jax"')
-    agent_class = AsyncDelayedAgent if async_inference else DelayedAgent
+    if async_inference:
+      agent_class = AsyncDelayedAgent
+    elif threaded_inference:
+      agent_class = ThreadedDelayedAgent
+    else:
+      agent_class = DelayedAgent
   else:
     raise ValueError(f'Unknown inference platform: {platform}')
 

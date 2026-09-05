@@ -105,6 +105,23 @@ def _enable_gecko_cheats(console: melee.Console):
   with open(config_path, 'w') as f:
     config.write(f)
 
+
+def _unplug_unused_controller_ports(console: melee.Console, local_ports: set[int]):
+  config_path = os.path.join(console._get_dolphin_home_path(), 'Config', 'Dolphin.ini')
+  config = configparser.ConfigParser()
+  config.read(config_path)
+  if not config.has_section('Core'):
+    config.add_section('Core')
+
+  for port in range(1, 5):
+    if port not in local_ports:
+      config.set('Core', f'SIDevice{port - 1}', melee.ControllerType.UNPLUGGED.value)
+      config.set('Core', f'AdapterRumble{port - 1}', 'False')
+
+  with open(config_path, 'w') as f:
+    config.write(f)
+
+
 class Dolphin:
 
   def __init__(
@@ -212,15 +229,18 @@ class Dolphin:
     self._teams_connect_code = teams_connect_code
     self._desired_teams = desired_teams
     self._prev_menu_state = False
+    local_controller_ports = set()
     for port, player in players.items():
       controller = melee.Controller(
           console, port, player.controller_type())
       if not isinstance(player, RemoteAI):
         self.controllers[port] = controller
+        local_controller_ports.add(port)
       if isinstance(player, Human):
         self._autostart = False
       elif not isinstance(player, RemoteAI):
         self._menuing_controllers.append((controller, player))
+    _unplug_unused_controller_ports(console, local_controller_ports)
 
     if not existing_dolphin:
       console.run(

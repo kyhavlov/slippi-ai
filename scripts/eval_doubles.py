@@ -77,6 +77,14 @@ def _doubles_player_order(port: int, teammate_port: int) -> tuple[int, ...]:
   return order + tuple(p for p in PORTS if p not in order)
 
 
+def _reorder_game_players(game, player_order: tuple[int, ...]):
+  players_by_port = dict(zip(PORTS, (game.p0, game.p1, game.p2, game.p3)))
+  return game._replace(**{
+      f'p{index}': players_by_port[port]
+      for index, port in enumerate(player_order)
+  })
+
+
 def _as_bool(value) -> bool:
   return bool(np.asarray(value).reshape(-1)[0])
 
@@ -121,10 +129,14 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
     agent_config.pop('name', None)
     agent_config.pop('name_change_mode', None)
 
-    if agent_config.pop('async_inference', False):
+    requested_async_inference = agent_config.pop('async_inference', False)
+    threaded_inference = (
+        str(agent_config.get('platform', 'tf')).lower() == 'tf'
+    )
+    if requested_async_inference:
       logging.info(
-          'Ignoring --p*.ai.async_inference=True for fused local eval; '
-          'the local eval loop is already the batched inference worker.')
+          'Fused local eval uses one shared delayed inference worker; '
+          '--p*.ai.async_inference does not create per-port workers.')
 
     names = [
         PLAYERS[port].value['ai']['name']
@@ -137,6 +149,7 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
         console_delay=DOLPHIN.value['online_delay'],
         name=names,
         async_inference=False,
+        threaded_inference=threaded_inference,
         **agent_config,
     )
     if agent.batch_steps > agent.delay + 1:
@@ -149,8 +162,9 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
 
     logging.info(
         'Fused local eval group ports=%s batch_size=%d path=%s tag=%s '
-        'jit_compile=%s',
-        group_ports, len(group_ports), path, tag, agent_config.get('jit_compile'))
+        'jit_compile=%s threaded_inference=%s',
+        group_ports, len(group_ports), path, tag,
+        agent_config.get('jit_compile'), threaded_inference)
     agent_groups.append(dict(ports=group_ports, agent=agent))
 
   dolphin = dolphin_lib.Dolphin(
@@ -176,17 +190,17 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
     while True:
       gamestate = dolphin.step()
       new_game = gamestate.frame == -123
+      canonical_game = get_game(gamestate, ports=PORTS)
 
       for group in agent_groups:
         group_ports = group['ports']
         agent = group['agent']
         games = []
         for port in group_ports:
-          game = get_game(gamestate, ports=player_orders[port])
-          games.append(utils.map_nt(lambda x: np.expand_dims(x, 0), game))
+          games.append(
+              _reorder_game_players(canonical_game, player_orders[port]))
 
-        batched_game = utils.map_nt(
-            lambda *xs: np.concatenate(xs, axis=0), *games)
+        batched_game = utils.batch_nest_nt(games)
         needs_reset = np.full([len(group_ports)], new_game, dtype=np.bool_)
 
         with step_timer:
