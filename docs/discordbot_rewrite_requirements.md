@@ -1,0 +1,156 @@
+# Discordbot Rewrite Requirements
+
+- Provide Discord slash commands for discovering, configuring, starting, inspecting, and stopping doubles bot sessions.
+- Allow all commands in direct messages.
+- Restrict guild commands to the configured bot-play channel and explain the restriction ephemerally elsewhere.
+- Globally synchronize the slash-command schema during startup.
+- Advertise a Discord presence that points users toward the help command.
+- Provide `/help` with the available play, model-selection, stop, and status workflows.
+- Show the configured concurrent-session limit in `/help`.
+- Generate model-capability guidance from current checkpoint metadata instead of hard-coding model-family claims in help text.
+- Provide `/agents` with the complete set of currently available model names grouped into basic imitation, trained RL, and uncategorized sections.
+- Present model sections one entry per line in deterministic natural order, with the configured default first, without exceeding Discord message or embed limits.
+- Provide `/agent` for selecting the model used by a user's future sessions.
+- Use the remembered model or service default for play commands without requiring a model argument on every launch.
+- Remember each user's selected model for the lifetime of the service process.
+- Lazily load a cold model when an idle service receives `/agent` or a launch requesting it.
+- Reject unknown model selections and return the current set of valid model names.
+- Preserve remembered model selections across catalog reloads and notify affected users only when a removed model forces fallback to the service default.
+- Apply an active-session model change at the next game boundary without interrupting the current game.
+- Run every supported checkpoint through the same shared GPU inference path without exposing backend controls to users.
+- Report the current and pending model when an active-session switch is queued.
+- Preserve the user's future model selection even if the active-session switch cannot be completed.
+- Validate a pending model against every active bot's character and playstyle before accepting the switch.
+- Load and warm a pending model before its game-boundary cutover.
+- Keep the current model active if preparing or applying its replacement fails.
+- Re-resolve each bot's playstyle against the destination model during a switch.
+- Reset recurrent and delayed inference state when a new model becomes active.
+- Notify the user and expose an actionable status error if a queued switch later fails.
+- Provide `/play1` for adding one AI-controlled player to a direct doubles lobby.
+- Provide `/play2` for adding two AI-controlled players to a direct doubles lobby.
+- Provide `/play3` for adding three AI-controlled players to a direct doubles lobby.
+- Trim surrounding whitespace, accept an optional `#`, normalize Slippi direct-lobby connect codes to uppercase, and validate their complete format before allocating resources.
+- Reject connect codes beginning with `EC` or `WC` with a specific user-facing explanation.
+- Allow only one active session per immutable Discord user ID while continuing to display readable Discord names.
+- Reject a second play request from a user who already owns an active session.
+- Run stale-session cleanup before deciding that global session capacity is exhausted.
+- Enforce a configurable maximum number of concurrent user sessions.
+- Return an ephemeral capacity error when no session slot is available.
+- Let each requested AI independently select a character.
+- Let each requested AI independently select a red, blue, or green team.
+- Let each requested AI independently select an optional model-supported playstyle or nametag.
+- Require a character for each AI in the slash-command interface.
+- Default the single-bot command's team to red while requiring explicit teams for multi-bot commands.
+- Use one selected checkpoint for every AI within a session.
+- Allow arbitrary team-color combinations so users can place bots with or against human players.
+- Keep each bot's selected character, team, and resolved playstyle stable across rematches.
+- Present conventional character names and resolve established aliases, exact names, and partial inputs case-insensitively.
+- Drive character autocomplete from checkpoint restrictions when present, otherwise offer the full roster, and validate the selected character again at launch with an actionable error.
+- Derive each model's playstyle vocabulary from explicit RL agent-name metadata before legacy name-map metadata and deduplicate names that represent the same checkpoint code.
+- Provide case-insensitive, character-aware playstyle autocomplete with the effective default first, friendly display labels, and Discord's choice limit respected.
+- Support and validate model-scoped character defaults using character-specific, configured-agent, and checkpoint-standard precedence.
+- Interpret `default`, `none`, the internal default sentinel, and stale rendered `Default (...)` values as requests for the current effective default.
+- Reject explicitly named unsupported playstyles before launch rather than silently substituting another playstyle.
+- Show only the effective resolved playstyle in user-facing session details and use the standard nametag when no selectable vocabulary exists.
+- Defer slow play-command interactions before launching model or Dolphin resources.
+- Register and expose a `Launching` session before expensive startup so status, stop, duplicate-launch rejection, and capacity accounting work immediately.
+- Reserve session ownership and capacity atomically, then perform model loading and Dolphin startup without holding the shared command lock.
+- Make repeated delivery of the same Discord interaction idempotent so it cannot launch duplicate sessions.
+- Apply a bounded launch deadline that fully cleans up partial resources and updates the original launch message with the failure.
+- Show a launch embed immediately with the opponent name, connect code, model, character, team, and playstyle for every bot.
+- Progress the launch embed through distinct `Launching`, `Queueing`, and `Playing` states, or a terminal failure if gameplay never begins.
+- Mark a session as `Playing` only after its Dolphins have entered gameplay.
+- Update the launch message in place instead of sending a new message for every state transition.
+- Retire launch-message updates immediately after the first `Playing` update and never edit that message for later games or terminal outcomes.
+- Use readable team markers and human-friendly character names in session embeds.
+- Return concise launch failures in the original interaction and include the most relevant underlying error text.
+- Bound displayed failure text so it cannot exceed Discord embed limits.
+- Avoid exposing secrets, internal tracebacks, or irrelevant worker noise in user-facing failures.
+- Keep session status and stop controls functional when launch-message creation or later embed updates fail.
+- Provide `/stop` so a user can terminate and unregister their own active session.
+- Return an ephemeral explanation when `/stop` is used without an active session.
+- Provide `/status` with every active user's name, connect code, duration, menu time, model, pending switch, health, last error, and per-bot setup.
+- Return a simple `No active sessions` response when the service is idle.
+- Ensure status reflects the actual active model after a model switch rather than stale launch-time metadata.
+- Provide an administrator-only `/reload` command that rescans available checkpoints.
+- Let `/reload` optionally change the service-wide default model after validating it.
+- Provide an administrator-only `/gc` command that reports which idle sessions it stopped.
+- Provide an administrator-only `/stop_session` command that targets an immutable Discord user ID while presenting the corresponding readable Discord name.
+- Use configurable administrator authorization rather than relying on an embedded username.
+- Return authorization failures ephemerally without performing any privileged action.
+- Discover models dynamically from the configured model directory.
+- Ignore or clearly report malformed model-directory entries without making unrelated valid models unavailable.
+- Load enough checkpoint metadata during discovery to drive character, playstyle, and delay decisions.
+- Validate the configured default model during startup and reload.
+- Before connecting to Discord, validate model metadata, GPU availability, Dolphin and ISO paths, bot-account files and connect-code uniqueness, UDP-port availability, and replay-directory writability.
+- Keep active sessions stable when the model catalog is reloaded.
+- Support the existing TensorFlow imitation and RL checkpoint formats, including their configuration-upgrade path.
+- Serve all Discordbot checkpoints through TensorFlow and reject incompatible checkpoint formats before launch.
+- Serve every checkpoint from one shared GPU process with configurable memory limits and isolated recurrent state per session.
+- Keep TensorFlow and GPU ownership out of Discord and Dolphin processes and admit sessions according to bot identities, session count, and model availability.
+- Load and JIT-compile only the configured default checkpoint in the shared TensorFlow GPU process before Discord login, then load all other checkpoints lazily while the service is idle.
+- Retain loaded checkpoints for reuse and permit active-session switching only to checkpoints already resident in the shared GPU process.
+- Never load or compile a cold checkpoint while another session is active because doing so can interrupt real-time inference.
+- Isolate recurrent state, previous actions, and playstyle identity across sessions and bots while rejecting duplicate registrations and exposing per-model batch counters.
+- Preserve checkpoint policy delay through validated finalized-observation delay and ordered inference pipelining with at most one outstanding result per session.
+- Overlap one frame of inference with Dolphin stepping when delay permits and apply each completed action to the observation that preceded it.
+- Support configurable sampling temperature, TensorFlow graph compilation, and JIT compilation without changing live inference semantics.
+- Sustain at least real-time 60 FPS at the configured maximum bot and session concurrency on supported deployment hardware.
+- Provide enough unthrottled headroom above 60 FPS to establish and recover the configured bot future-input buffer.
+- Isolate each Dolphin's stepping, Slippstream parsing, observation conversion, and controller output in an independently schedulable process.
+- Step independent Dolphin processes concurrently rather than serializing all emulator work per frame.
+- Avoid treating intentional Dolphin pauses after reaching the runahead target as performance stalls.
+- Batch all bots in a session into one policy call while preserving a separate observation perspective for each bot.
+- Deliver each bot's row of the batched action directly to its owning Dolphin worker without routing bulky controller data through the Discord event loop.
+- Keep gameplay frames in strict lockstep across every Dolphin belonging to a session.
+- Record a diagnostic error and restart the session's Dolphin group if finalized gameplay frame numbers diverge across Dolphins; never continue inference with divergent frames.
+- Publish only contiguous, ordered gameplay observations that satisfy both the configured delay and Slippi's finalized-frame boundary, while accepting metadata-free negative reset markers and rejecting metadata-free gameplay frames.
+- Keep finalization metadata attached to its exact event, incorporate rollback corrections before publication, bound delayed history, and clear delayed state at menu and game boundaries.
+- Reuse the first controller action generated for each bot and frame across rollbacks and clear rollback caches at menu and game boundaries.
+- Build each bot's observation as self, teammate, and opponents, preserving an empty teammate slot when necessary and identifying the bot port through local-player metadata with an unambiguous connect-code fallback.
+- Refresh player and team mappings at every game and randomized-team change while retaining the last valid mapping through incomplete transition frames.
+- Preserve every supported observation field through bounded low-copy transport with shape and dtype validation, exclusive slot ownership, independent Dolphin views, and diagnostic logging for cross-Dolphin disagreement.
+- Use isolated bot account configuration for each simultaneously launched Dolphin.
+- Ensure the bot identities within each lobby are distinct and recognized by the custom Dolphin's bot-runahead logic.
+- Allocate a unique open Slippi UDP port to every Dolphin instance.
+- Configure every Dolphin to join the requested teams direct lobby automatically.
+- Configure every Dolphin's selected character and desired team before entering the lobby.
+- Expose one local standard-controller port per bot Dolphin and unplug unused local controller ports.
+- Automatically navigate menus, ready up, and continue rematching without user intervention.
+- Continue controlling bots through Slippi sudden-death gameplay as well as ordinary in-game states.
+- Use normal finite-match rules rather than evaluation-only infinite-time rules.
+- Support custom headless doubles Dolphin builds with rendering and audio disabled in production.
+- Allow the Dolphin executable, Melee ISO, bot account files, replay directory, logging, and forced LAN address to be configured.
+- Preserve the bot-runahead design in which bot Dolphins advance and buffer inputs ahead of high-ping human clients.
+- Preserve the configured future-input target of approximately the Dolphin online-delay window rather than merely matching the human client's current frame.
+- Save one authoritative Slippi replay per game from a single bot Dolphin into the configured shared replay directory and rely on Slippi's monthly subfolder organization.
+- Use collision-resistant replay paths so consecutive or concurrent games cannot overwrite one another.
+- Determine game completion from raw physical-player stocks rather than transformed model observations.
+- Stop sending model actions after either team has lost all stocks or the normal game frame limit is reached.
+- Neutralize controls once the game is over.
+- Automatically steal a teammate's stock after a bot has remained dead for 120 frames and the teammate has more than one stock.
+- Neutralize model input before pressing Start for a stock steal.
+- Hold Start for exactly one frame during a stock-steal request and force a neutral release on the following frame.
+- Never leave Start held when a stock steal revives the bot immediately.
+- Model gameplay, postgame draining, menu matchmaking, and next-game reset as explicit bounded lifecycle states shared by normal endings, timeouts, sudden death, LRAS, failed matchmaking, and disconnects.
+- Drain lagging old-game frames while holding peers in postgame, advance ready menu workers independently and fairly, and treat transient old-game frames after menu events as postgame data.
+- Hold reset frames behind an all-Dolphin barrier, continue menu-timeout accounting while waiting, and resume strict gameplay lockstep only after every Dolphin reaches the new game.
+- Discard old inference at game boundaries, use safe initial controls before fresh inference, and never run policy inference or gameplay actions in menus.
+- Track and expose session liveness, game and menu state, frame progress, lifecycle phase, per-worker waits, and the last actionable error.
+- Automatically recover disconnected or stalled Dolphin workers and incomplete game boundaries by stopping the session's Dolphin group and re-searching with the same settings. Use monotonic deadlines, keep stop available, and retain the configured menu-idle expiry across recovery attempts.
+- Isolate session failures, propagate Dolphin, disconnect, model, and worker errors into status, and clean every partially created resource after launch failure.
+- Make shutdown bounded, interruptible, and idempotent by escalating stuck workers, completing account and matchmaking cleanup before identity reuse, and releasing all Dolphins, agents, processes, threads, GPU registrations, and transport buffers.
+- On service shutdown, stop every session, drain outstanding GPU errors, close inference workers, and release shared transport resources.
+- Emit structured session-scoped logs for model warmup and routing, policy delay, GPU memory, launches, Dolphin resources, player mappings, rollbacks, frame gaps, finalized lag, and missing delayed frames.
+- Emit periodic timing summaries and rate-limited overdue-worker diagnostics with enough lifecycle, port, frame, held-worker, and reset context to identify stalls.
+- Persist enough service and Dolphin logging to reconstruct launch through cleanup while distinguishing clean disconnects from crashes and retaining the last actionable failure.
+- Keep secrets such as the Discord bot token outside source control and accept them through protected runtime configuration.
+- Treat bot-account configuration as sensitive data and never log its contents.
+- Keep long model loads, Dolphin launches, status probes, and cleanup operations from blocking unrelated Discord interactions.
+- Bound status, stop, and maintenance probes so an unresponsive session cannot hang the Discord command loop.
+- Keep periodic maintenance running after one session status or message-update operation fails.
+- Protect shared session registries and mutable session state from concurrent command and maintenance-task races.
+- Tolerate Discord gateway reconnects without killing active game sessions or starting duplicate maintenance loops.
+- Preserve identical menuing, rematch, control, status, cleanup, and diagnostic behavior for every checkpoint.
+- Cover command validation, model metadata, player ordering, finalized buffering, rollback actions, stock stealing, inference resets, lifecycle transitions, and cleanup with automated tests.
+- Provide repeatable real-Dolphin regression coverage for consecutive model-driven rematches and for one Dolphin blocking while its peers continue matchmaking.

@@ -15,7 +15,9 @@ git+https://github.com/vladfi1/py7zr.git@dev
 git+https://github.com/kyhavlov/libmelee.git@doubles
 portpicker
 ray
+psutil
 discord
+aiohttp
 trueskill
 Flask>=2.0
 matplotlib

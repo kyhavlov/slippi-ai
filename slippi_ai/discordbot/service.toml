@@ -1,0 +1,56 @@
+root_dir = "../.."
+
+[discord]
+token_env = "DISCORD_BOT_TOKEN"
+command_prefix = "!"
+channel_name = "phillip-connect"
+admin_role_name = "AI Admin"
+admin_user_ids = []
+
+[dolphin]
+path = "Slippi_Online_doublesbot-x86_64.AppImage"
+iso = "SSBM.iso"
+account_paths = ["bot1-user.json", "bot2-user.json", "bot3-user.json"]
+replay_dir = "discordbot/replays"
+online_delay_frames = 15
+force_lan_ip = ""
+headless = true
+custom_headless = true
+render = false
+disable_audio = true
+log_level = 3
+log_types = ["SLIPPI_ONLINE"]
+
+[models]
+directory = "discordbot/models"
+default_model_id = "rl_doubles_d21_v4_latest"
+gpu_memory_limit_mb = 4096
+compile = true
+jit_compile = true
+sample_temperature = 1.0
+
+[models.character_defaults.rl_doubles_d21_v4_latest]
+MARTH = "Dragunov"
+FOX = "Cody"
+SHEIK = "Darkatma"
+FALCO = "Ralph"
+CPTFALCON = "Amsa"
+PEACH = "Darkatma"
+JIGGLYPUFF = "Darkatma"
+YOSHI = "Amsa"
+
+[runtime]
+max_sessions = 2
+activity_host = "127.0.0.1"
+activity_port = 8765
+launch_timeout_s = 180
+menu_timeout_s = 180
+stall_timeout_s = 120
+status_poll_s = 1
+maintenance_interval_s = 5
+rpc_timeout_s = 10
+shutdown_timeout_s = 15
+recent_session_limit = 32
+runtime_dir = "discordbot/runtime-v2"
+log_dir = "discordbot/logs-v2"
+incident_dir = "discordbot/incidents-v2"

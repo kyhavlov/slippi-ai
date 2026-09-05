@@ -393,6 +393,7 @@ class DolphinConfig:
   render: Optional[bool] = None  # Render frames. Only disable if using vladfi1\'s slippi fork.
   save_replays: bool = False  # Save slippi replays to the usual location.
   replay_dir: Optional[str] = None  # Directory to save replays to.
+  replay_month_folders: bool = False  # Organize replays into YYYY-MM folders.
   gfx_backend: str = ''  # Graphics backend to use.
   disable_audio: bool = False  # Disable dolphin audio.
   headless: bool = True  # Headless configuration: exi + ffw, no graphics or audio.
@@ -441,6 +442,8 @@ DOLPHIN_FLAGS = dict(
     render=ff.Boolean(None, 'Render frames. Only disable if using vladfi1\'s slippi fork.'),
     save_replays=ff.Boolean(False, 'Save slippi replays to the usual location.'),
     replay_dir=ff.String(None, 'Directory to save replays to.'),
+    replay_month_folders=ff.Boolean(
+        False, 'Organize replays into YYYY-MM folders.'),
     headless=ff.Boolean(
         False, 'Headless configuration: exi + ffw, no graphics or audio.'),
     custom_headless=ff.Boolean(
