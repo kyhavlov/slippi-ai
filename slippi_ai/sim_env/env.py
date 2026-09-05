@@ -35,7 +35,11 @@ from slippi_ai.types import Buttons, Controller, Game, Item, Items, Nana, Player
 Port = int
 Controllers = tp.Mapping[Port, Controller]
 
-_SUPPORTED_PORTS = (1, 2)
+_SUPPORTED_PORT_SETS = ((1, 2), (1, 2, 3, 4))
+_TEAM_IDS = {
+    2: (0, 1),
+    4: (0, 1, 1, 0),
+}
 _MELEE_TO_SIM_STAGE = {
     melee.Stage.FOUNTAIN_OF_DREAMS: melee_sim.Stage.FOUNTAIN_OF_DREAMS,
     melee.Stage.POKEMON_STADIUM: melee_sim.Stage.POKEMON_STADIUM,
@@ -59,8 +63,15 @@ SUPPORTED_STAGES = tuple(
 SUPPORTED_CHARACTERS = (
     melee.Character.FOX,
     melee.Character.FALCO,
+    melee.Character.CPTFALCON,
+    melee.Character.MARTH,
+    melee.Character.SHEIK,
+    melee.Character.ZELDA,
 )
-DEFAULT_CHARACTER_POOL = SUPPORTED_CHARACTERS
+DEFAULT_CHARACTER_POOL = (
+    melee.Character.FOX,
+    melee.Character.FALCO,
+)
 
 _TERMINAL_DTYPE = np.dtype(
     [
@@ -87,7 +98,7 @@ class SimStepInfo:
 
 @dataclasses.dataclass(slots=True)
 class GameBatch:
-  """Policy-facing batch laid out as [all p1 views, all p2 views]."""
+  """Policy-facing batch laid out as one contiguous batch per port."""
   game: Game
   needs_reset: np.ndarray
 
@@ -117,6 +128,7 @@ class SimBatchedEnvironment:
       data_dir: str | None = None,
       include_controller_state: bool = True,
       include_items: bool = True,
+      random_seed: int | None = None,
   ):
     self._num_envs = int(num_envs)
     self._length = int(length)
@@ -130,16 +142,26 @@ class SimBatchedEnvironment:
     else:
       self._players = players
     self._ports = tuple(sorted(self._players))
-    if self._ports != _SUPPORTED_PORTS:
-      raise ValueError('SimBatchedEnvironment currently supports ports 1 and 2.')
+    if self._ports not in _SUPPORTED_PORT_SETS:
+      raise ValueError(
+          'SimBatchedEnvironment supports ports (1, 2) or (1, 2, 3, 4).')
+    self._num_players = len(self._ports)
     self._stage_by_env = _normalize_stages(stage, self._num_envs)
-    self._character_cycle_offset = _character_cycle_offset(
-        self._character_pool, self._players)
-    self._character_assignments = character_assignments_for_pool(
-        self._character_pool,
-        self._num_envs,
-        offset=self._character_cycle_offset,
-    )
+    self._random = (
+        None if random_seed is None else np.random.default_rng(random_seed))
+    self._frame_seeds = np.arange(self._num_envs, dtype=np.uint32)
+    if self._random is None:
+      character_cycle_offset = _character_cycle_offset(
+          self._character_pool, self._players)
+      self._character_assignments = list(character_assignments_for_pool(
+          self._character_pool,
+          self._num_envs,
+          offset=character_cycle_offset,
+          num_players=self._num_players,
+      ))
+    else:
+      self._character_assignments = [tuple()] * self._num_envs
+      self._randomize_character_assignments(np.arange(self._num_envs))
     self._max_frame_id = int(max_frame_id)
     self._include_controller_state = bool(include_controller_state)
     self._include_items = bool(include_items)
@@ -148,12 +170,11 @@ class SimBatchedEnvironment:
     self._env = melee_sim.EnvBatch(
         batch_size=self._num_envs,
         length=self._length,
-        num_players=2,
+        num_players=self._num_players,
         data_dir=data_dir,
     )
-    self._buffers = self._env.buffers(action_format='controller')
+    self._buffers = self._env.buffers
     self._configure_all_matches()
-    self._env.bind(self._buffers)
     self._env.reset_all()
 
     self._last_controllers = {
@@ -167,6 +188,7 @@ class SimBatchedEnvironment:
     )
     self._game_batch = make_game_batch_buffers(
         self._num_envs,
+        num_players=self._num_players,
         include_items=self._include_items,
     )
     self._output_queue = collections.deque([
@@ -192,7 +214,7 @@ class SimBatchedEnvironment:
     )
 
   def current_game_batch(self, needs_reset: np.ndarray | None = None) -> GameBatch:
-    """Return a [port1 batch, port2 batch] game view for batched policy calls."""
+    """Return a port-major game view for batched policy calls."""
     needs_reset = np.zeros(self._num_envs, dtype=np.bool_) if needs_reset is None else needs_reset
     frame = self._buffers.gamestate_view[self._env.t]
     # Reuse one Game nest and mutate its leaves. This is the high-throughput
@@ -208,6 +230,9 @@ class SimBatchedEnvironment:
     if np.any(ids < 0) or np.any(ids >= self._num_envs):
       raise ValueError('env_ids contains an out-of-range env index')
     self._ensure_cursor_room()
+    if self._random is not None:
+      self._randomize_character_assignments(ids)
+      self._configure_matches(ids)
     reset_mask = self._buffers.reset_mask
     reset_mask[self._env.t, :] = 0
     reset_mask[self._env.t, ids] = 1
@@ -237,42 +262,32 @@ class SimBatchedEnvironment:
       axis_spacing: int,
       shoulder_spacing: int,
   ) -> np.ndarray:
-    """Step from encoded default-controller buckets shaped [p1 batch, p2 batch]."""
+    """Step from encoded default-controller buckets in port-major order."""
     self._ensure_cursor_room()
 
     action = self._buffers.controller_action_view[self._env.t]
     # Decode policy buckets straight into the native action ring, and mirror the
     # same decoded values into previous-controller state for the next Game view.
-    write_encoded_controller_action(
-        action,
-        controller_state,
-        player_index=0,
-        source_slice=slice(0, self._num_envs),
-        axis_spacing=axis_spacing,
-        shoulder_spacing=shoulder_spacing,
-    )
-    write_encoded_controller_action(
-        action,
-        controller_state,
-        player_index=1,
-        source_slice=slice(self._num_envs, 2 * self._num_envs),
-        axis_spacing=axis_spacing,
-        shoulder_spacing=shoulder_spacing,
-    )
-    copy_encoded_controller(
-        self._last_controllers[1],
-        controller_state,
-        source_slice=slice(0, self._num_envs),
-        axis_spacing=axis_spacing,
-        shoulder_spacing=shoulder_spacing,
-    )
-    copy_encoded_controller(
-        self._last_controllers[2],
-        controller_state,
-        source_slice=slice(self._num_envs, 2 * self._num_envs),
-        axis_spacing=axis_spacing,
-        shoulder_spacing=shoulder_spacing,
-    )
+    for player_index, port in enumerate(self._ports):
+      source_slice = slice(
+          player_index * self._num_envs,
+          (player_index + 1) * self._num_envs,
+      )
+      write_encoded_controller_action(
+          action,
+          controller_state,
+          player_index=player_index,
+          source_slice=source_slice,
+          axis_spacing=axis_spacing,
+          shoulder_spacing=shoulder_spacing,
+      )
+      copy_encoded_controller(
+          self._last_controllers[port],
+          controller_state,
+          source_slice=source_slice,
+          axis_spacing=axis_spacing,
+          shoulder_spacing=shoulder_spacing,
+      )
 
     step_t = self._env.t
     self._env.step(max_frame_id=self._max_frame_id)
@@ -338,41 +353,62 @@ class SimBatchedEnvironment:
       self.reset(np.flatnonzero(needs_reset))
 
   def _configure_all_matches(self):
+    self._configure_matches(np.arange(self._num_envs))
+
+  def _configure_matches(self, env_ids: np.ndarray):
+    team_ids = _TEAM_IDS[self._num_players]
     self._env.configure_matches(
-        self._buffers,
         [
             melee_sim.MatchConfig(
-                stage=_MELEE_TO_SIM_STAGE[stage],
-                players=(
-                    melee_sim.PlayerConfig(character=int(char_pair[0].value)),
-                    melee_sim.PlayerConfig(character=int(char_pair[1].value)),
+                stage=_MELEE_TO_SIM_STAGE[self._stage_by_env[env_id]],
+                players=tuple(
+                    melee_sim.PlayerConfig(
+                        character=int(character.value),
+                        team_id=team_ids[player_index],
+                    )
+                    for player_index, character in enumerate(
+                        self._character_assignments[env_id])
                 ),
+                frame_pre_random_seed=int(self._frame_seeds[env_id]),
+                is_teams=self._num_players == 4,
             )
-            for stage, char_pair in zip(self._stage_by_env, self._character_assignments)
+            for env_id in env_ids
         ],
+        env_ids=env_ids,
     )
 
+  def _randomize_character_assignments(self, env_ids: np.ndarray):
+    indices = self._random.integers(
+        len(self._character_pool),
+        size=(len(env_ids), self._num_players),
+    )
+    for env_id, assignment in zip(env_ids, indices):
+      self._character_assignments[int(env_id)] = tuple(
+          self._character_pool[int(index)] for index in assignment)
+    self._frame_seeds[env_ids] = self._random.integers(
+        0, 2**32, size=len(env_ids), dtype=np.uint32)
+
   def _game_for_port(self, frame: np.ndarray, port: Port) -> Game:
-    slots_by_source = _slots_by_source(frame['slots'])
+    slots_by_source = _slots_by_source(
+        frame['slots'], required_sources=range(self._num_players))
     self_source = port - 1
-    opponent_source = 1 - self_source
-    self_controller = (
-        self._last_controllers[port]
-        if self._include_controller_state
-        else neutral_controllers(self._num_envs)
-    )
-    opponent_port = 1 if port == 2 else 2
-    opponent_controller = (
-        self._last_controllers[opponent_port]
-        if self._include_controller_state
-        else neutral_controllers(self._num_envs)
-    )
-    empty = _empty_player(self._num_envs)
+    sources = _perspective_sources(self_source, self._num_players)
+    players = []
+    for source in sources:
+      if source is None:
+        players.append(_empty_player(self._num_envs))
+        continue
+      controller = (
+          self._last_controllers[source + 1]
+          if self._include_controller_state
+          else neutral_controllers(self._num_envs)
+      )
+      players.append(player_from_slot(slots_by_source[source], controller))
     return Game(
-        p0=player_from_slot(slots_by_source[self_source], self_controller),
-        p1=empty,
-        p2=player_from_slot(slots_by_source[opponent_source], opponent_controller),
-        p3=empty,
+        p0=players[0],
+        p1=players[1],
+        p2=players[2],
+        p3=players[3],
         stage=_stage_array(frame['stage_id']),
         randall_phase=np.mod(frame['frame_id'], 1200).astype(np.float32),
         randall=Randall(
@@ -426,12 +462,14 @@ def character_assignments_for_pool(
     character_pool: CharacterPool,
     num_envs: int,
     offset: int = 0,
+    *,
+    num_players: int = 2,
 ) -> tuple[tuple[melee.Character, ...], ...]:
   # Pools expand to the ordered player assignment matrix and then cycle over env
   # lanes. `fox,falco` starts FF, F-Falco, Falco-F, Falco-Falco.
   matrix = _character_assignment_matrix(
       normalize_character_pool(character_pool),
-      num_players=2,
+      num_players=num_players,
   )
   return tuple(matrix[(int(offset) + i) % len(matrix)]
                for i in range(int(num_envs)))
@@ -470,12 +508,14 @@ def normalize_character_pool(
 def make_game_batch_buffers(
     batch_size: int,
     *,
+    num_players: int = 2,
     array_factory: ArrayFactory = np.zeros,
     include_items: bool = True,
 ) -> '_GameBatchBuffers':
-  """Create reusable [p1 batch, p2 batch] policy-game buffers."""
+  """Create reusable port-major policy-game buffers."""
   return _GameBatchBuffers(
       batch_size,
+      num_players=num_players,
       array_factory=array_factory,
       include_items=include_items,
   )
@@ -573,8 +613,10 @@ def _character_cycle_offset(
     character_pool: tuple[melee.Character, ...],
     players: tp.Mapping[int, dolphin.Player],
 ) -> int:
-  matrix = _character_assignment_matrix(character_pool, num_players=2)
-  first_assignment = (_character_enum(players[1]), _character_enum(players[2]))
+  matrix = _character_assignment_matrix(
+      character_pool, num_players=len(players))
+  first_assignment = tuple(
+      _character_enum(players[port]) for port in sorted(players))
   if first_assignment not in matrix:
     raise ValueError(
         f'players {first_assignment!r} are not contained in character pool '
@@ -593,7 +635,10 @@ def _coerce_character(character) -> melee.Character:
   return melee.Character(character)
 
 
-def _slots_by_source(slots: np.ndarray) -> dict[int, np.ndarray]:
+def _slots_by_source(
+    slots: np.ndarray,
+    required_sources: tp.Iterable[int] = (0, 1),
+) -> dict[int, np.ndarray]:
   result = {}
   for i in range(slots.shape[1]):
     if not np.any(slots[:, i]['present']):
@@ -601,9 +646,27 @@ def _slots_by_source(slots: np.ndarray) -> dict[int, np.ndarray]:
     source = slots[:, i]['source_player']
     if np.all(source == source[0]):
       result[int(source[0])] = slots[:, i]
-  if 0 not in result or 1 not in result:
-    raise RuntimeError('melee_sim gamestate did not contain source players 0 and 1')
+  missing = tuple(source for source in required_sources if source not in result)
+  if missing:
+    raise RuntimeError(
+        f'melee_sim gamestate did not contain source players {missing}')
   return result
+
+
+def _perspective_sources(
+    self_source: int,
+    num_players: int,
+) -> tuple[int | None, ...]:
+  if num_players == 2:
+    return (self_source, None, 1 - self_source, None)
+  team_ids = _TEAM_IDS[num_players]
+  teammate = next(
+      source for source, team_id in enumerate(team_ids)
+      if source != self_source and team_id == team_ids[self_source])
+  opponents = tuple(
+      source for source, team_id in enumerate(team_ids)
+      if team_id != team_ids[self_source])
+  return (self_source, teammate, *opponents)
 
 
 def player_from_slot(slot: np.ndarray, controller: Controller) -> Player:
@@ -740,25 +803,37 @@ def _make_array(
 class _GameBatchBuffers:
   """Reusable Game storage for batched policy calls.
 
-  The policy sees each env twice: first from port 1's perspective, then from
-  port 2's perspective. Keeping this storage live lets rollout code fill arrays
-  in place instead of allocating a fresh Game nest for every frame.
+  The policy sees each env once per port in port-major order. Keeping this
+  storage live lets rollout code fill arrays in place instead of allocating a
+  fresh Game nest for every frame.
   """
 
   def __init__(
       self,
       batch_size: int,
       *,
+      num_players: int = 2,
       array_factory: ArrayFactory = np.zeros,
       include_items: bool = True,
   ):
     self.batch_size = int(batch_size)
-    self.num_players = self.batch_size * 2
+    if num_players not in _TEAM_IDS:
+      raise ValueError('num_players must be 2 or 4')
+    self.players_per_env = int(num_players)
+    self.num_players = self.batch_size * self.players_per_env
     self._include_items = bool(include_items)
     self.needs_reset = _make_array(array_factory, self.num_players, np.bool_)
     self._percent_tmp = np.zeros(self.batch_size, dtype=np.float32)
-    self._p0_arrays = _player_arrays(self.num_players, array_factory=array_factory)
-    self._p2_arrays = _player_arrays(self.num_players, array_factory=array_factory)
+    active_game_slots = (0, 2) if self.players_per_env == 2 else (0, 1, 2, 3)
+    self._player_arrays = {
+        game_slot: _player_arrays(
+            self.num_players, array_factory=array_factory)
+        for game_slot in active_game_slots
+    }
+    self._player_controllers = {
+        game_slot: _controller_buffers(self.num_players, array_factory)
+        for game_slot in active_game_slots
+    }
     self._item_arrays = [
         _item_arrays(self.num_players, array_factory=array_factory)
         for _ in Items._fields
@@ -767,14 +842,22 @@ class _GameBatchBuffers:
         f'item_{i}': Item(**arrays)
         for i, arrays in enumerate(self._item_arrays)
     })
-    self._p0_controller = _controller_buffers(self.num_players, array_factory)
-    self._p2_controller = _controller_buffers(self.num_players, array_factory)
     empty_nana = _empty_nana(self.num_players)
+    players = [
+        Player(
+            **self._player_arrays[game_slot],
+            controller=self._player_controllers[game_slot],
+            nana=empty_nana,
+        )
+        if game_slot in self._player_arrays
+        else _empty_player(self.num_players)
+        for game_slot in range(4)
+    ]
     self.game = Game(
-        p0=Player(**self._p0_arrays, controller=self._p0_controller, nana=empty_nana),
-        p1=_empty_player(self.num_players),
-        p2=Player(**self._p2_arrays, controller=self._p2_controller, nana=empty_nana),
-        p3=_empty_player(self.num_players),
+        p0=players[0],
+        p1=players[1],
+        p2=players[2],
+        p3=players[3],
         stage=_make_array(array_factory, self.num_players, np.uint8),
         randall_phase=_make_array(array_factory, self.num_players, np.float32),
         randall=Randall(
@@ -801,41 +884,34 @@ class _GameBatchBuffers:
       controllers: tp.Mapping[Port, Controller] | None = None,
       controller_slice: slice | None = None,
   ):
-    # Each native env contributes two policy examples: port 1 perspective in the
-    # first half and port 2 perspective in the second. p0/p2 swap between halves;
-    # p1/p3 stay as the empty singles sentinels.
-    first = env_slice
-    second = slice(
-        self.batch_size + int(env_slice.start or 0),
-        self.batch_size + int(env_slice.stop),
-    )
     local_batch = int(env_slice.stop) - int(env_slice.start or 0)
     if self._percent_tmp.shape[0] != local_batch:
       self._percent_tmp = np.zeros(local_batch, dtype=np.float32)
-    self.needs_reset[first] = needs_reset
-    self.needs_reset[second] = needs_reset
-
-    slots_by_source = _slots_by_source(frame['slots'])
-    src0 = slots_by_source[0]
-    src1 = slots_by_source[1]
-    self._fill_player(self._p0_arrays, first, src0)
-    self._fill_player(self._p0_arrays, second, src1)
-    self._fill_player(self._p2_arrays, first, src1)
-    self._fill_player(self._p2_arrays, second, src0)
-    if controllers is not None:
-      # Controller history is perspective-local: p0 sees its own previous
-      # controller and p2 sees the opponent's previous controller.
-      source = env_slice if controller_slice is None else controller_slice
-      _copy_controller_slice(self._p0_controller, controllers[1], first, source)
-      _copy_controller_slice(self._p0_controller, controllers[2], second, source)
-      _copy_controller_slice(self._p2_controller, controllers[2], first, source)
-      _copy_controller_slice(self._p2_controller, controllers[1], second, source)
-
-    self._fill_stage_like(frame, first)
-    self._fill_stage_like(frame, second)
-    if self._include_items:
-      self._fill_items(frame['items'], first)
-      self._fill_items(frame['items'], second)
+    slots_by_source = _slots_by_source(
+        frame['slots'], required_sources=range(self.players_per_env))
+    controller_source = env_slice if controller_slice is None else controller_slice
+    for perspective_source in range(self.players_per_env):
+      target = slice(
+          perspective_source * self.batch_size + int(env_slice.start or 0),
+          perspective_source * self.batch_size + int(env_slice.stop),
+      )
+      self.needs_reset[target] = needs_reset
+      for game_slot, source in enumerate(_perspective_sources(
+          perspective_source, self.players_per_env)):
+        if source is None:
+          continue
+        self._fill_player(
+            self._player_arrays[game_slot], target, slots_by_source[source])
+        if controllers is not None:
+          _copy_controller_slice(
+              self._player_controllers[game_slot],
+              controllers[source + 1],
+              target,
+              controller_source,
+          )
+      self._fill_stage_like(frame, target)
+      if self._include_items:
+        self._fill_items(frame['items'], target)
 
   def _fill_player(self, dst: dict[str, np.ndarray], target: slice, slot: np.ndarray):
     np.clip(slot['percent'], 0, np.iinfo(np.uint16).max, out=self._percent_tmp)

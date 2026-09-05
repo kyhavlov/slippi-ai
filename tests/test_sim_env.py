@@ -55,8 +55,22 @@ class SimEnvTest(unittest.TestCase):
       )
       self.assertTrue(np.all(initial.gamestates[1].p0.jumps_left == 1))
       self.assertFalse(np.any(initial.gamestates[1].items.item_0.exists))
-      self.assertTrue(np.all(initial.gamestates[2].p0.character == melee.Character.FALCO.value))
-      self.assertTrue(np.all(initial.gamestates[2].p2.character == melee.Character.FOX.value))
+      self.assertEqual(
+          initial.gamestates[2].p0.character.tolist(),
+          [
+              melee.Character.FALCO.value,
+              melee.Character.FOX.value,
+              melee.Character.FALCO.value,
+          ],
+      )
+      self.assertEqual(
+          initial.gamestates[2].p2.character.tolist(),
+          [
+              melee.Character.FOX.value,
+              melee.Character.FALCO.value,
+              melee.Character.FALCO.value,
+          ],
+      )
 
       controllers = {
           1: sim_env.neutral_controllers(3),
@@ -282,6 +296,91 @@ class SimEnvTest(unittest.TestCase):
       self.assertEqual(needs_reset.shape, (2,))
       next_state = env.current_game_batch(needs_reset=needs_reset)
       self.assertEqual(next_state.game.p0.x.shape, (4,))
+    finally:
+      env.stop()
+
+  def test_doubles_perspectives_and_encoded_step(self):
+    characters = (
+        melee.Character.FOX,
+        melee.Character.FALCO,
+        melee.Character.MARTH,
+        melee.Character.CPTFALCON,
+    )
+    env = self._sim_env(
+        num_envs=2,
+        players={
+            port: dolphin.AI(character)
+            for port, character in enumerate(characters, start=1)
+        },
+        length=8,
+        character_pool='fox,falco,marth,cptfalcon',
+    )
+    try:
+      state = env.current_game_batch(np.ones(2, dtype=np.bool_))
+      self.assertEqual(state.needs_reset.shape, (8,))
+      perspective_indices = [0, 2, 4, 6]
+      self.assertEqual(
+          state.game.p0.character[perspective_indices].tolist(),
+          [character.value for character in characters],
+      )
+      self.assertEqual(
+          state.game.p1.character[perspective_indices].tolist(),
+          [
+              melee.Character.CPTFALCON.value,
+              melee.Character.MARTH.value,
+              melee.Character.FALCO.value,
+              melee.Character.FOX.value,
+          ],
+      )
+      self.assertEqual(
+          state.game.p2.character[perspective_indices].tolist(),
+          [
+              melee.Character.FALCO.value,
+              melee.Character.FOX.value,
+              melee.Character.FOX.value,
+              melee.Character.FALCO.value,
+          ],
+      )
+      self.assertTrue(np.all(state.game.is_teams))
+
+      encoded = _neutral_encoded_controller(batch_size=8)
+      encoded.main_stick.x[:] = np.arange(8, dtype=np.uint8)
+      env.step_encoded(encoded, axis_spacing=32, shoulder_spacing=4)
+      action = env.buffers.controller_action_view[0]['p'][0]
+      self.assertTrue(np.allclose(
+          action['main_stick_x'], np.asarray([0, 2, 4, 6]) / 32))
+    finally:
+      env.stop()
+
+  def test_doubles_randomizes_character_compositions_on_reset(self):
+    players = {
+        port: dolphin.AI(melee.Character.FOX)
+        for port in range(1, 5)
+    }
+    env = self._sim_env(
+        num_envs=2,
+        players=players,
+        length=8,
+        character_pool='fox,falco,cptfalcon,marth,sheik,zelda',
+        random_seed=123,
+    )
+    try:
+      before = tuple(env._character_assignments)
+      before_seed = int(env._frame_seeds[0])
+      env.reset([0])
+      after = tuple(env._character_assignments)
+      self.assertNotEqual(before[0], after[0])
+      self.assertEqual(before[1], after[1])
+      self.assertNotEqual(before_seed, int(env._frame_seeds[0]))
+      self.assertEqual(
+          int(env.buffers.match_config_view[0]['frame_pre_random_seed']),
+          int(env._frame_seeds[0]),
+      )
+      self.assertEqual(
+          env.buffers.match_config_view[0]['players']['team_id'].tolist(),
+          [0, 1, 1, 0],
+      )
+      self.assertTrue(bool(env.buffers.match_config_view[0]['is_teams']))
     finally:
       env.stop()
 

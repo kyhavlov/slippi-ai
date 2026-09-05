@@ -317,39 +317,27 @@ def step_worker_with_shared_actions(
   env._ensure_cursor_room()
 
   action = env.buffers.controller_action_view[env.cursor]
-  first = slice(offset, offset + batch_size)
-  second = slice(total_batch + offset, total_batch + offset + batch_size)
   axis_spacing, shoulder_spacing = controller_spacing
-  sim_env.write_encoded_controller_action(
-      action,
-      action_controller,
-      player_index=0,
-      source_slice=first,
-      axis_spacing=axis_spacing,
-      shoulder_spacing=shoulder_spacing,
-  )
-  sim_env.write_encoded_controller_action(
-      action,
-      action_controller,
-      player_index=1,
-      source_slice=second,
-      axis_spacing=axis_spacing,
-      shoulder_spacing=shoulder_spacing,
-  )
-  sim_env.copy_encoded_controller(
-      env._last_controllers[1],
-      action_controller,
-      source_slice=first,
-      axis_spacing=axis_spacing,
-      shoulder_spacing=shoulder_spacing,
-  )
-  sim_env.copy_encoded_controller(
-      env._last_controllers[2],
-      action_controller,
-      source_slice=second,
-      axis_spacing=axis_spacing,
-      shoulder_spacing=shoulder_spacing,
-  )
+  for player_index, port in enumerate(env._ports):
+    source_slice = slice(
+        player_index * total_batch + offset,
+        player_index * total_batch + offset + batch_size,
+    )
+    sim_env.write_encoded_controller_action(
+        action,
+        action_controller,
+        player_index=player_index,
+        source_slice=source_slice,
+        axis_spacing=axis_spacing,
+        shoulder_spacing=shoulder_spacing,
+    )
+    sim_env.copy_encoded_controller(
+        env._last_controllers[port],
+        action_controller,
+        source_slice=source_slice,
+        axis_spacing=axis_spacing,
+        shoulder_spacing=shoulder_spacing,
+    )
 
   step_t = env.cursor
   env._env.step(max_frame_id=max_frame_id)

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import jax
 import melee
+import melee_sim
 import numpy as np
 from flax import nnx
 
@@ -29,10 +30,21 @@ def main():
   parser.add_argument('--model-b', required=True)
   parser.add_argument('--workers', type=int, default=8)
   parser.add_argument('--batch-size', type=int, default=256)
-  parser.add_argument('--games', type=int, default=250)
+  parser.add_argument(
+      '--games', type=int, default=250,
+      help='Recorded games per assignment (doubled only with --swap-sides).')
   parser.add_argument('--length', type=int, default=128)
   parser.add_argument('--max-game-frames', type=int, default=28800)
-  parser.add_argument('--character-pool', default='fox,falco')
+  parser.add_argument(
+      '--num-players', type=int, choices=(2, 4), default=2,
+      help='Use 4 for doubles teams (ports 1/4 versus ports 2/3).')
+  parser.add_argument(
+      '--swap-sides', action='store_true',
+      help='Run a second round with the models assigned to opposite teams.')
+  parser.add_argument(
+      '--character-pool',
+      default='')
+  parser.add_argument('--seed', type=int, default=0)
   parser.add_argument('--sample-temperature', type=float, default=1.0)
   parser.add_argument('--learner-param-dtype', choices=('float32', 'bfloat16'),
                       default='float32')
@@ -40,6 +52,12 @@ def main():
   parser.add_argument('--print-every', type=int, default=100)
   parser.add_argument('--output-json', default='')
   args = parser.parse_args()
+  if args.workers <= 0 or args.batch_size <= 0 or args.games <= 0:
+    raise ValueError('--workers, --batch-size, and --games must be positive')
+  if not args.character_pool:
+    args.character_pool = (
+        'fox,falco' if args.num_players == 2
+        else 'fox,falco,cptfalcon,marth,sheik')
 
   model_a = eval_lib.load_state(path=args.model_a)
   model_b = eval_lib.load_state(path=args.model_b)
@@ -48,21 +66,32 @@ def main():
     raise ValueError('model controller embeddings use different spacing')
 
   summaries = []
-  for a_port in (1, 2):
+  for a_team in ((0, 1) if args.swap_sides else (0,)):
     summaries.append(_run_round(
         args=args,
         model_a=model_a,
         model_b=model_b,
         controller_spacing=spacing,
-        a_port=a_port,
+        a_team=a_team,
     ))
+
+  game_records = []
+  for round_index, summary in enumerate(summaries):
+    for record in summary.pop('game_records'):
+      record['game_id'] = len(game_records)
+      record['round'] = round_index
+      game_records.append(record)
 
   result = {
       'model_a': args.model_a,
       'model_b': args.model_b,
       'character_pool': args.character_pool,
+      'num_players': args.num_players,
+      'games_per_assignment': args.games,
+      'swap_sides': args.swap_sides,
       'rounds': summaries,
       'aggregate': _aggregate_rounds(summaries),
+      'games': game_records,
   }
   if args.output_json:
     output_path = Path(args.output_json)
@@ -77,15 +106,18 @@ def _run_round(
     model_a: dict,
     model_b: dict,
     controller_spacing: tuple[int, int],
-    a_port: int,
+    a_team: int,
 ) -> dict:
   total_batch = args.workers * args.batch_size
-  total_players = total_batch * 2
+  total_players = total_batch * args.num_players
+  model_batch = total_players // 2
   ctx = mp.get_context('spawn')
 
   obs_owner = multiprocess_env.SharedArrayOwner()
   game_batch = sim_env.make_game_batch_buffers(
-      total_batch, array_factory=obs_owner.array)
+      total_batch,
+      num_players=args.num_players,
+      array_factory=obs_owner.array)
   action_owner = multiprocess_env.SharedArrayOwner()
   action = multiprocess_env.shared_action_buffer(total_players, action_owner.array)
 
@@ -108,7 +140,10 @@ def _run_round(
               offset,
               args.length,
               args.max_game_frames,
+              args.num_players,
               args.character_pool,
+              args.seed,
+              args.games // args.workers + (worker_id < args.games % args.workers),
               obs_owner.specs,
               action_owner.specs,
               controller_spacing,
@@ -124,17 +159,18 @@ def _run_round(
       processes.append(process)
 
     agent_a = _build_agent(
-        model_a, total_batch, args.sample_temperature,
+        model_a, model_batch, args.sample_temperature,
         args.learner_param_dtype, seed=0)
     agent_b = _build_agent(
-        model_b, total_batch, args.sample_temperature,
+        model_b, model_batch, args.sample_temperature,
         args.learner_param_dtype, seed=1)
     action_queue_a = _action_delay_queue(agent_a)
     action_queue_b = _action_delay_queue(agent_b)
     multiprocess_env.barrier_wait(
         obs_barrier, args.barrier_timeout, 'initial observations')
 
-    a_slice, b_slice = _model_slices(a_port, total_batch)
+    a_slice, b_slice = _model_slices(
+        a_team, total_batch, args.num_players)
     completed_games = 0
     step = 0
     start = time.perf_counter()
@@ -185,7 +221,7 @@ def _run_round(
       if args.print_every and step % args.print_every == 0:
         elapsed = time.perf_counter() - start
         print(
-            f'round_a_port={a_port} steps={step} games={completed_games} '
+            f'round_a_team={a_team} steps={step} games={completed_games} '
             f'env_steps_per_sec={total_batch * step / max(elapsed, 1e-9):.1f}',
             flush=True,
         )
@@ -199,18 +235,43 @@ def _run_round(
         raise RuntimeError(f'worker {process.pid} exited with {process.exitcode}')
 
     elapsed = time.perf_counter() - start
-    port_stats = _combine_worker_stats(worker_results)
-    model_stats = _map_port_stats_to_models(port_stats, a_port)
+    game_records = []
+    for result in worker_results:
+      for record in result.pop('game_records', []):
+        record['model_a_team'] = a_team
+        record['model_b_team'] = 1 - a_team
+        record['model_a_ports'] = [
+            port for port, team in enumerate(_team_ids(args.num_players), start=1)
+            if team == a_team
+        ]
+        record['model_b_ports'] = [
+            port for port, team in enumerate(_team_ids(args.num_players), start=1)
+            if team != a_team
+        ]
+        record['model_a_characters'] = record[f'team{a_team}_characters']
+        record['model_b_characters'] = record[f'team{1 - a_team}_characters']
+        winner_team = record['winner_team']
+        record['winner_model'] = (
+            'tie' if winner_team is None
+            else 'model_a' if winner_team == a_team
+            else 'model_b'
+        )
+        game_records.append(record)
+    game_records.sort(key=lambda item: (
+        item['worker_id'], item['lane_id'], item['episode']))
+    team_stats = _combine_worker_stats(worker_results)
+    model_stats = _map_team_stats_to_models(team_stats, a_team)
     return {
-        'a_port': a_port,
+        'a_team': a_team,
         'elapsed_sec': elapsed,
         'steps': step,
         'env_steps_per_sec': total_batch * step / max(elapsed, 1e-9),
         'main_timings_sec': dict(timings),
         'main_counters': dict(counters),
-        'port_stats': port_stats,
+        'team_stats': team_stats,
         'model_stats': model_stats,
         'worker_results': worker_results,
+        'game_records': game_records,
     }
   finally:
     for process in processes:
@@ -230,7 +291,10 @@ def _worker_main(
     offset: int,
     length: int,
     max_game_frames: int,
+    num_players: int,
     character_pool: str,
+    random_seed: int,
+    game_quota: int,
     obs_specs: list[multiprocess_env.SharedArraySpec],
     action_specs: list[multiprocess_env.SharedArraySpec],
     controller_spacing: tuple[int, int],
@@ -247,22 +311,24 @@ def _worker_main(
   try:
     game_batch = sim_env.make_game_batch_buffers(
         total_batch,
+        num_players=num_players,
         array_factory=obs_attacher.array,
     )
     action = multiprocess_env.shared_action_buffer(
-        total_batch * 2, action_attacher.array)
-    p1_character, p2_character = sim_env.character_assignments_for_pool(
-        character_pool, 1, offset)[0]
+        total_batch * num_players, action_attacher.array)
+    first_assignment = sim_env.character_assignments_for_pool(
+        character_pool, 1, offset, num_players=num_players)[0]
     env = sim_env.SimBatchedEnvironment(
         num_envs=batch_size,
         players={
-            1: dolphin.AI(p1_character),
-            2: dolphin.AI(p2_character),
+            port: dolphin.AI(character)
+            for port, character in enumerate(first_assignment, start=1)
         },
         length=length,
         stage=multiprocess_env.cycle_stages(batch_size, offset),
         character_pool=character_pool,
         max_frame_id=max_game_frames - 123,
+        random_seed=random_seed + offset,
     )
     env_slice = slice(offset, offset + batch_size)
     post_step_frame = np.empty_like(env.buffers.gamestate_view[env.cursor])
@@ -276,7 +342,17 @@ def _worker_main(
     multiprocess_env.barrier_wait(
         obs_barrier, barrier_timeout, f'worker {worker_id} initial observations')
 
-    stats = _empty_port_stats()
+    stats = _empty_team_stats()
+    current_characters = np.asarray([
+        [int(character.value) for character in assignment]
+        for assignment in env._character_assignments
+    ], dtype=np.uint8)
+    current_frame_seeds = env._frame_seeds.copy()
+    episode_indices = np.zeros(batch_size, dtype=np.int64)
+    game_records = []
+    lane_quotas = np.full(
+        batch_size, game_quota // batch_size, dtype=np.int64)
+    lane_quotas[:game_quota % batch_size] += 1
     timings = defaultdict(float)
     counters = defaultdict(int)
     while not stop_event.is_set():
@@ -302,7 +378,28 @@ def _worker_main(
           post_step_frame_out=post_step_frame,
       )
       step_done = time.perf_counter()
-      _record_done_stats(post_step_frame, needs_reset, terminal, stats)
+      recorded_reset = np.logical_and(needs_reset, lane_quotas > 0)
+      _record_done_stats(
+          post_step_frame,
+          recorded_reset,
+          terminal,
+          stats,
+          num_players,
+          current_characters,
+          current_frame_seeds,
+          episode_indices,
+          worker_id,
+          offset,
+          game_records,
+      )
+      lane_quotas[recorded_reset] -= 1
+      for env_id in np.flatnonzero(needs_reset):
+        current_characters[env_id] = [
+            int(character.value)
+            for character in env._character_assignments[env_id]
+        ]
+        current_frame_seeds[env_id] = env._frame_seeds[env_id]
+      episode_indices[needs_reset] += 1
       game_batch.fill_slice(
           env.buffers.gamestate_view[env.cursor],
           needs_reset,
@@ -311,9 +408,10 @@ def _worker_main(
           controller_slice=slice(None),
       )
       fill_done = time.perf_counter()
-      done_count = int(needs_reset.sum())
-      stockout_count = int(terminal['stockout'].sum())
-      timeout_count = int(terminal['max_frame_reached'].sum())
+      done_count = int(recorded_reset.sum())
+      stockout_count = int(terminal['stockout'][recorded_reset].sum())
+      timeout_count = int(
+          terminal['max_frame_reached'][recorded_reset].sum())
       multiprocess_env.write_step_counters(
           step_counters,
           worker_id,
@@ -337,7 +435,8 @@ def _worker_main(
         'batch_size': batch_size,
         'timings_sec': dict(timings),
         'counters': dict(counters),
-        'stats': _jsonable_port_stats(stats),
+        'stats': _jsonable_team_stats(stats),
+        'game_records': game_records,
     })
   except BaseException:
     result_queue.put({
@@ -400,20 +499,34 @@ def _reset_action_delay_queue(
   )
 
 
-def _model_slices(a_port: int, total_batch: int) -> tuple[slice, slice]:
-  port1 = slice(0, total_batch)
-  port2 = slice(total_batch, 2 * total_batch)
-  return (port1, port2) if a_port == 1 else (port2, port1)
+def _model_slices(
+    a_team: int,
+    total_batch: int,
+    num_players: int,
+) -> tuple[np.ndarray, np.ndarray]:
+  team_sources = ((0,), (1,)) if num_players == 2 else ((0, 3), (1, 2))
+
+  def indices(team: int) -> np.ndarray:
+    return np.concatenate([
+        np.arange(source * total_batch, (source + 1) * total_batch)
+        for source in team_sources[team]
+    ])
+
+  return indices(a_team), indices(1 - a_team)
 
 
-def _slice_tree(tree, item: slice):
+def _team_ids(num_players: int) -> tuple[int, ...]:
+  return (0, 1) if num_players == 2 else (0, 1, 1, 0)
+
+
+def _slice_tree(tree, item):
   return utils.map_single_structure(lambda x: np.asarray(x)[item], tree)
 
 
 def _copy_controller_slice(
     dst: Controller,
     src: Controller,
-    dst_slice: slice,
+    dst_slice,
     spacing: tuple[int, int],
 ) -> int:
   invalid = 0
@@ -433,22 +546,21 @@ def _copy_controller_slice(
   return invalid
 
 
-def _empty_port_stats() -> dict:
+def _empty_team_stats() -> dict:
   return {
       'games': 0,
-      'port1_wins': 0,
-      'port2_wins': 0,
+      'team0_wins': 0,
+      'team1_wins': 0,
       'ties': 0,
-      'zero_zero_ties': 0,
-      'equal_nonzero_ties': 0,
-      'timeout_ties': 0,
-      'port1_percent_sum': 0.0,
-      'port2_percent_sum': 0.0,
+      'stock_decisions': 0,
+      'percent_decisions': 0,
+      'team0_percent_sum': 0.0,
+      'team1_percent_sum': 0.0,
       'frame_sum': 0.0,
       'stage_counts': Counter(),
-      'character_pair_counts': Counter(),
+      'character_matchups': defaultdict(Counter),
       'terminal_alive_counts': Counter(),
-      'terminal_stock_counts': Counter(),
+      'terminal_team_stock_counts': Counter(),
   }
 
 
@@ -457,38 +569,138 @@ def _record_done_stats(
     needs_reset: np.ndarray,
     terminal: np.ndarray,
     stats: dict,
+    num_players: int,
+    characters: np.ndarray,
+    frame_seeds: np.ndarray,
+    episode_indices: np.ndarray,
+    worker_id: int,
+    offset: int,
+    game_records: list[dict],
 ):
   done_ids = np.flatnonzero(needs_reset)
   if done_ids.size == 0:
     return
-  p1 = _source_slot(post_step_frame, 0)
-  p2 = _source_slot(post_step_frame, 1)
-  p1_stocks = p1['stocks'][done_ids]
-  p2_stocks = p2['stocks'][done_ids]
-  p1_percent = p1['percent'][done_ids]
-  p2_percent = p2['percent'][done_ids]
+  players = [
+      _source_slot(post_step_frame, source)
+      for source in range(num_players)
+  ]
+  team_sources = ((0,), (1,)) if num_players == 2 else ((0, 3), (1, 2))
+  team_stocks = [
+      sum((players[source]['stocks'][done_ids] for source in sources),
+          start=np.zeros(done_ids.size, dtype=np.uint8))
+      for sources in team_sources
+  ]
+  team_percents = [
+      sum((players[source]['percent'][done_ids] for source in sources),
+          start=np.zeros(done_ids.size, dtype=np.float32))
+      for sources in team_sources
+  ]
   terminal_done = terminal[done_ids]
-  ties = p1_stocks == p2_stocks
-  zero_zero_ties = np.logical_and(ties, p1_stocks == 0)
-  timeout_ties = np.logical_and(ties, terminal_done['max_frame_reached'] != 0)
+  team0_stock_win = team_stocks[0] > team_stocks[1]
+  team1_stock_win = team_stocks[1] > team_stocks[0]
+  equal_stocks = team_stocks[0] == team_stocks[1]
+  team0_percent_win = np.logical_and(
+      equal_stocks, team_percents[0] < team_percents[1])
+  team1_percent_win = np.logical_and(
+      equal_stocks, team_percents[1] < team_percents[0])
+  team0_wins = np.logical_or(team0_stock_win, team0_percent_win)
+  team1_wins = np.logical_or(team1_stock_win, team1_percent_win)
+  ties = np.logical_not(np.logical_or(team0_wins, team1_wins))
   stats['games'] += int(done_ids.size)
-  stats['port1_wins'] += int((p1_stocks > p2_stocks).sum())
-  stats['port2_wins'] += int((p2_stocks > p1_stocks).sum())
+  stats['team0_wins'] += int(team0_wins.sum())
+  stats['team1_wins'] += int(team1_wins.sum())
   stats['ties'] += int(ties.sum())
-  stats['zero_zero_ties'] += int(zero_zero_ties.sum())
-  stats['equal_nonzero_ties'] += int(
-      np.logical_and(ties, p1_stocks != 0).sum())
-  stats['timeout_ties'] += int(timeout_ties.sum())
-  stats['port1_percent_sum'] += float(np.sum(p1_percent))
-  stats['port2_percent_sum'] += float(np.sum(p2_percent))
-  stats['frame_sum'] += float(np.sum(terminal['frame_id'][done_ids]))
+  stats['stock_decisions'] += int(np.logical_not(equal_stocks).sum())
+  stats['percent_decisions'] += int(
+      np.logical_or(team0_percent_win, team1_percent_win).sum())
+  stats['team0_percent_sum'] += float(np.sum(team_percents[0]))
+  stats['team1_percent_sum'] += float(np.sum(team_percents[1]))
+  stats['frame_sum'] += float(
+      np.sum(terminal['frame_id'][done_ids] + 123))
   stats['stage_counts'].update(map(int, post_step_frame['stage_id'][done_ids]))
-  stats['character_pair_counts'].update(
-      (int(a), int(b))
-      for a, b in zip(p1['char_id'][done_ids], p2['char_id'][done_ids]))
+  for result_index, done_id in enumerate(done_ids):
+    matchup = tuple(
+        tuple(sorted(int(characters[done_id, source]) for source in sources))
+        for sources in team_sources
+    )
+    outcomes = stats['character_matchups'][matchup]
+    outcomes['games'] += 1
+    if team0_wins[result_index]:
+      outcomes['team0_wins'] += 1
+    elif team1_wins[result_index]:
+      outcomes['team1_wins'] += 1
+    else:
+      outcomes['ties'] += 1
+    initial_character_ids = [
+        int(characters[done_id, source]) for source in range(num_players)
+    ]
+    initial_characters = [
+        _character_name(character_id)
+        for character_id in initial_character_ids
+    ]
+    final_stocks = [
+        int(players[source]['stocks'][done_id])
+        for source in range(num_players)
+    ]
+    final_percents = [
+        float(players[source]['percent'][done_id])
+        for source in range(num_players)
+    ]
+    terminal_row = terminal_done[result_index]
+    winner_team = (
+        0 if team0_wins[result_index]
+        else 1 if team1_wins[result_index]
+        else None
+    )
+    decision = (
+        'stocks' if not equal_stocks[result_index]
+        else 'percent' if not ties[result_index]
+        else 'tie'
+    )
+    finish_reason = (
+        'timeout' if terminal_row['max_frame_reached']
+        else 'stockout' if terminal_row['stockout']
+        else 'match_end' if terminal_row['match_ended']
+        else 'other'
+    )
+    game_records.append({
+        'pair_id': f'{worker_id}:{offset + int(done_id)}:'
+                   f'{int(episode_indices[done_id])}',
+        'worker_id': worker_id,
+        'lane_id': offset + int(done_id),
+        'episode': int(episode_indices[done_id]),
+        'frame_pre_random_seed': int(frame_seeds[done_id]),
+        'stage_id': int(post_step_frame['stage_id'][done_id]),
+        'stage': _stage_name(post_step_frame['stage_id'][done_id]),
+        'initial_character_ids': initial_character_ids,
+        'initial_characters': initial_characters,
+        'team0_characters': [
+            initial_characters[source] for source in team_sources[0]
+        ],
+        'team1_characters': [
+            initial_characters[source] for source in team_sources[1]
+        ],
+        'winner_team': winner_team,
+        'decision': decision,
+        'finish_reason': finish_reason,
+        'game_length_frames': int(terminal_row['frame_id']) + 123,
+        'terminal_frame_id': int(terminal_row['frame_id']),
+        'final_stocks': final_stocks,
+        'final_percents': final_percents,
+        'team_final_stocks': [
+            int(team_stocks[0][result_index]),
+            int(team_stocks[1][result_index]),
+        ],
+        'team_final_percents': [
+            float(team_percents[0][result_index]),
+            float(team_percents[1][result_index]),
+        ],
+        'alive_count': int(terminal_row['alive_count']),
+        'alive_team_count': int(terminal_row['alive_team_count']),
+    })
   stats['terminal_alive_counts'].update(map(int, terminal_done['alive_count']))
-  stats['terminal_stock_counts'].update(
-      (int(a), int(b)) for a, b in zip(p1_stocks, p2_stocks))
+  stats['terminal_team_stock_counts'].update(
+      (int(a), int(b)) for a, b in zip(*team_stocks))
 
 
 def _source_slot(frame: np.ndarray, source_player: int) -> np.ndarray:
@@ -500,85 +712,117 @@ def _source_slot(frame: np.ndarray, source_player: int) -> np.ndarray:
   raise RuntimeError(f'missing source player {source_player}')
 
 
-def _jsonable_port_stats(stats: dict) -> dict:
+def _character_name(character_id: int) -> str:
+  try:
+    return melee.Character(int(character_id)).name.lower()
+  except ValueError:
+    return f'unknown_{int(character_id)}'
+
+
+def _stage_name(stage_id: int) -> str:
+  try:
+    return melee_sim.Stage(int(stage_id)).name.lower()
+  except ValueError:
+    return f'unknown_{int(stage_id)}'
+
+
+def _jsonable_team_stats(stats: dict) -> dict:
   games = max(1, int(stats['games']))
   return {
       'games': int(stats['games']),
-      'port1_wins': int(stats['port1_wins']),
-      'port2_wins': int(stats['port2_wins']),
+      'team0_wins': int(stats['team0_wins']),
+      'team1_wins': int(stats['team1_wins']),
       'ties': int(stats['ties']),
-      'zero_zero_ties': int(stats['zero_zero_ties']),
-      'equal_nonzero_ties': int(stats['equal_nonzero_ties']),
-      'timeout_ties': int(stats['timeout_ties']),
-      'port1_avg_end_percent': stats['port1_percent_sum'] / games,
-      'port2_avg_end_percent': stats['port2_percent_sum'] / games,
+      'stock_decisions': int(stats['stock_decisions']),
+      'percent_decisions': int(stats['percent_decisions']),
+      'team0_avg_end_percent': stats['team0_percent_sum'] / games,
+      'team1_avg_end_percent': stats['team1_percent_sum'] / games,
       'avg_game_length_frames': stats['frame_sum'] / games,
       'stage_counts': {str(k): int(v) for k, v in stats['stage_counts'].items()},
-      'character_pair_counts': {
-          f'{k[0]}:{k[1]}': int(v)
-          for k, v in stats['character_pair_counts'].items()
+      'character_matchups': {
+          f'{"+".join(map(str, matchup[0]))}|'
+          f'{"+".join(map(str, matchup[1]))}': {
+              name: int(outcomes[name])
+              for name in ('games', 'team0_wins', 'team1_wins', 'ties')
+          }
+          for matchup, outcomes in stats['character_matchups'].items()
       },
       'terminal_alive_counts': {
           str(k): int(v) for k, v in stats['terminal_alive_counts'].items()
       },
-      'terminal_stock_counts': {
+      'terminal_team_stock_counts': {
           f'{k[0]}:{k[1]}': int(v)
-          for k, v in stats['terminal_stock_counts'].items()
+          for k, v in stats['terminal_team_stock_counts'].items()
       },
   }
 
 
 def _combine_worker_stats(worker_results: list[dict]) -> dict:
-  combined = _empty_port_stats()
+  combined = _empty_team_stats()
   for result in worker_results:
     if 'error' in result:
       raise RuntimeError(result['error'])
     stats = result['stats']
     combined['games'] += stats['games']
-    combined['port1_wins'] += stats['port1_wins']
-    combined['port2_wins'] += stats['port2_wins']
+    combined['team0_wins'] += stats['team0_wins']
+    combined['team1_wins'] += stats['team1_wins']
     combined['ties'] += stats['ties']
-    combined['zero_zero_ties'] += stats.get('zero_zero_ties', 0)
-    combined['equal_nonzero_ties'] += stats.get('equal_nonzero_ties', 0)
-    combined['timeout_ties'] += stats.get('timeout_ties', 0)
-    combined['port1_percent_sum'] += stats['port1_avg_end_percent'] * max(1, stats['games'])
-    combined['port2_percent_sum'] += stats['port2_avg_end_percent'] * max(1, stats['games'])
+    combined['stock_decisions'] += stats['stock_decisions']
+    combined['percent_decisions'] += stats['percent_decisions']
+    combined['team0_percent_sum'] += (
+        stats['team0_avg_end_percent'] * max(1, stats['games']))
+    combined['team1_percent_sum'] += (
+        stats['team1_avg_end_percent'] * max(1, stats['games']))
     combined['frame_sum'] += stats['avg_game_length_frames'] * max(1, stats['games'])
     combined['stage_counts'].update({int(k): v for k, v in stats['stage_counts'].items()})
-    for key, value in stats['character_pair_counts'].items():
-      a, b = key.split(':')
-      combined['character_pair_counts'][(int(a), int(b))] += value
+    for key, outcomes in stats['character_matchups'].items():
+      team0, team1 = key.split('|')
+      matchup = (
+          tuple(map(int, team0.split('+'))),
+          tuple(map(int, team1.split('+'))),
+      )
+      combined['character_matchups'][matchup].update(outcomes)
     combined['terminal_alive_counts'].update({
         int(k): v for k, v in stats.get('terminal_alive_counts', {}).items()})
-    for key, value in stats.get('terminal_stock_counts', {}).items():
+    for key, value in stats.get('terminal_team_stock_counts', {}).items():
       a, b = key.split(':')
-      combined['terminal_stock_counts'][(int(a), int(b))] += value
-  return _jsonable_port_stats(combined)
+      combined['terminal_team_stock_counts'][(int(a), int(b))] += value
+  return _jsonable_team_stats(combined)
 
 
-def _map_port_stats_to_models(port_stats: dict, a_port: int) -> dict:
-  if a_port == 1:
-    a_wins = port_stats['port1_wins']
-    b_wins = port_stats['port2_wins']
-    a_percent = port_stats['port1_avg_end_percent']
-    b_percent = port_stats['port2_avg_end_percent']
+def _map_team_stats_to_models(team_stats: dict, a_team: int) -> dict:
+  if a_team == 0:
+    a_wins = team_stats['team0_wins']
+    b_wins = team_stats['team1_wins']
+    a_percent = team_stats['team0_avg_end_percent']
+    b_percent = team_stats['team1_avg_end_percent']
   else:
-    a_wins = port_stats['port2_wins']
-    b_wins = port_stats['port1_wins']
-    a_percent = port_stats['port2_avg_end_percent']
-    b_percent = port_stats['port1_avg_end_percent']
-  games = max(1, port_stats['games'])
+    a_wins = team_stats['team1_wins']
+    b_wins = team_stats['team0_wins']
+    a_percent = team_stats['team1_avg_end_percent']
+    b_percent = team_stats['team0_avg_end_percent']
+  games = max(1, team_stats['games'])
+  character_matchups = {}
+  for matchup, outcomes in team_stats['character_matchups'].items():
+    team0, team1 = matchup.split('|')
+    model_matchup = matchup if a_team == 0 else f'{team1}|{team0}'
+    character_matchups[model_matchup] = {
+        'games': outcomes['games'],
+        'model_a_wins': outcomes[f'team{a_team}_wins'],
+        'model_b_wins': outcomes[f'team{1 - a_team}_wins'],
+        'ties': outcomes['ties'],
+    }
   return {
       'model_a_wins': a_wins,
       'model_b_wins': b_wins,
-      'ties': port_stats['ties'],
-      'zero_zero_ties': port_stats['zero_zero_ties'],
-      'equal_nonzero_ties': port_stats['equal_nonzero_ties'],
-      'timeout_ties': port_stats['timeout_ties'],
+      'ties': team_stats['ties'],
+      'stock_decisions': team_stats['stock_decisions'],
+      'percent_decisions': team_stats['percent_decisions'],
       'model_a_winrate': a_wins / games,
       'model_b_winrate': b_wins / games,
       'model_a_avg_end_percent': a_percent,
       'model_b_avg_end_percent': b_percent,
+      'character_matchups': character_matchups,
   }
 
 
@@ -587,32 +831,39 @@ def _aggregate_rounds(rounds: list[dict]) -> dict:
   a_wins = 0
   b_wins = 0
   ties = 0
-  zero_zero_ties = 0
-  equal_nonzero_ties = 0
-  timeout_ties = 0
+  stock_decisions = 0
+  percent_decisions = 0
   timeouts = 0
+  character_matchups = defaultdict(Counter)
   for item in rounds:
     stats = item['model_stats']
-    games += item['port_stats']['games']
+    games += item['team_stats']['games']
     a_wins += stats['model_a_wins']
     b_wins += stats['model_b_wins']
     ties += stats['ties']
-    zero_zero_ties += stats['zero_zero_ties']
-    equal_nonzero_ties += stats['equal_nonzero_ties']
-    timeout_ties += stats['timeout_ties']
+    stock_decisions += stats['stock_decisions']
+    percent_decisions += stats['percent_decisions']
     timeouts += item['main_counters']['timeout']
+    for matchup, outcomes in stats['character_matchups'].items():
+      character_matchups[matchup].update(outcomes)
   denom = max(1, games)
   return {
       'games': games,
       'model_a_wins': a_wins,
       'model_b_wins': b_wins,
       'ties': ties,
-      'zero_zero_ties': zero_zero_ties,
-      'equal_nonzero_ties': equal_nonzero_ties,
-      'timeout_ties': timeout_ties,
+      'stock_decisions': stock_decisions,
+      'percent_decisions': percent_decisions,
       'timeouts': timeouts,
       'model_a_winrate': a_wins / denom,
       'model_b_winrate': b_wins / denom,
+      'character_matchups': {
+          matchup: {
+              name: int(outcomes[name])
+              for name in ('games', 'model_a_wins', 'model_b_wins', 'ties')
+          }
+          for matchup, outcomes in character_matchups.items()
+      },
   }
 
 
