@@ -564,6 +564,8 @@ class JaxDelayedAgent:
     self._batch_steps = batch_steps
     self._map_fn = jax_utils.fast_map
     self._input_buffers = None
+    self._forced_buffers = None
+    self._forced_compiled = False
     self._input_index = 0
     self._agent = jax_agents.BasicAgent(
         policy=policy,
@@ -644,7 +646,9 @@ class JaxDelayedAgent:
     self.pop = self._output_queue.get
     self.peek_n = self._output_queue.peek_n
 
-  def push(self, game: embed.Game, needs_reset: np.ndarray):
+  def push(self, game: embed.Game, needs_reset: np.ndarray, forced=None):
+    if forced is not None and self._batch_steps == 0:
+      raise ValueError("Forced replay inputs require batched JAX inference")
     if self._batch_steps == 0:
       with self.step_profiler:
         sampled_controller = self._agent.step(game, needs_reset)
@@ -658,10 +662,27 @@ class JaxDelayedAgent:
     self._map_fn(
         lambda dst, src: np.copyto(dst[self._input_index], src),
         self._input_buffers, inputs)
+    if forced is not None:
+      if self._forced_buffers is None:
+        self._forced_buffers = self._map_fn(
+            lambda x: np.zeros((self._batch_steps, *x.shape), x.dtype), forced)
+      self._forced_buffers[1][self._input_index] = forced[1]
+      if np.any(forced[1]):
+        self._map_fn(lambda dst, src: np.copyto(dst[self._input_index], src),
+                     self._forced_buffers[0], forced[0])
+    elif self._forced_buffers is not None:
+      self._forced_buffers[1][self._input_index] = False
     self._input_index += 1
     if self._input_index == self._batch_steps:
+      inputs = self._input_buffers
+      if self._forced_buffers is not None and (
+          not self._forced_compiled or np.any(self._forced_buffers[1])):
+        # Compile recorded inference once at startup, then use ordinary
+        # inference for batches with no recorded actions.
+        inputs += self._forced_buffers
+        self._forced_compiled = True
       with self.step_profiler:
-        sample_outputs = self._agent.multi_step_encoded(self._input_buffers)
+        sample_outputs = self._agent.multi_step_encoded(inputs)
       for output in sample_outputs:
         self._output_queue.put(output)
       self._input_index = 0

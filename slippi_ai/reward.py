@@ -198,15 +198,10 @@ class RewardConfig:
   weight_deaths_by_percent: bool = True
 
 
-def _player_has_presence(player: Player) -> bool:
-  stocks = np.asarray(player.stocks_left)
-  percents = np.asarray(player.percent)
-  return bool(np.any(stocks > 0) or np.any(percents > 0))
-
-
-def _count_active_players(players: Sequence[Player]) -> int:
-  count = sum(1 for player in players if _player_has_presence(player))
-  return max(count, 1)
+def _count_active_players(players: Sequence[Player]) -> np.ndarray:
+  # Count before each transition so the eliminating hit still belongs to the
+  # original team. Never reduce over time or unrelated batch lanes.
+  return np.maximum(sum(np.asarray(p.stocks_left)[:-1] > 0 for p in players), 1)
 
 
 def _add(total: np.ndarray | None, value: np.ndarray) -> np.ndarray:
@@ -279,9 +274,8 @@ def _team_reward(
     raise ValueError('Team must include at least one player.')
 
   # Normalize by the number of meaningful teammates if requested.
-  normalization = (float(_count_active_players(team))
+  normalization = (_count_active_players(team)
                    if config.team_size_normalization else float(len(team)))
-  normalization = normalization or 1.0
 
   penalty = np.zeros_like(deaths, dtype=np.float32)
   penalty += deaths

@@ -16,7 +16,8 @@ from slippi_ai import eval_lib
 from slippi_ai import reward
 from slippi_ai import sim_env
 from slippi_ai import utils
-from slippi_ai.sim_env.observations import build_trajectory_buffer
+from slippi_ai.sim_env.observations import build_trajectory_buffer, trajectory_buffer_from_struct
+from slippi_ai.sim_env.layout import Layout, loss_weights
 from slippi_ai.controller_heads import SampleOutputs
 from slippi_ai.evaluators import Port, Timings, Trajectory
 from slippi_ai.jax.jax_utils import fast_map, slice_map, jit
@@ -39,6 +40,12 @@ def jax_stack(list_of_trees: list[T]) -> T:
   """Stack a list of pytrees into a single pytree with an extra leading axis."""
   return utils.map_nt(lambda *xs: jnp.stack(xs, axis=0), *list_of_trees)
 
+@jit
+def physical_actions(sampled, recorded, mask):
+  return jax.tree.map(lambda proposed, actual: jnp.where(mask, actual, proposed),
+                      sampled, recorded)
+
+
 class JaxSimRolloutWorker:
   """RolloutWorker-compatible adapter for JAX policies on one sim batch."""
 
@@ -59,12 +66,16 @@ class JaxSimRolloutWorker:
       keep_agent_outputs_on_device: bool = True,
       seed: int = 0,
       max_game_frames: int = 28800,
+      agent_indices: tp.Mapping[int, np.ndarray] | None = None,
+      stocks: int | tp.Sequence[int] = 4,
+      endgame_capacity: int = 0,
+      endgame_warmup: int = 128,
   ):
     self._num_envs = num_envs
     initial_kwargs = dolphin_kwargs if isinstance(dolphin_kwargs, dict) else dolphin_kwargs[0]
     self.ports = tuple(sorted(initial_kwargs['players']))
-    if self.ports not in ((1, 2), (1, 2, 3, 4)):
-      raise ValueError('Sim rollout requires two or four player ports.')
+    if self.ports not in ((1, 2), (1, 2, 3), (1, 2, 3, 4)):
+      raise ValueError('Sim rollout requires two, three, or four player ports.')
     self._num_players = self._num_envs * len(self.ports)
     self._rollout_length = rollout_length
     self._per_agent_outputs = per_agent_outputs
@@ -84,6 +95,19 @@ class JaxSimRolloutWorker:
     else:
       dolphin_kwargs = list(dolphin_kwargs)
 
+
+    self.layout = Layout([kwargs['players'] for kwargs in dolphin_kwargs])
+    self._num_players = self.layout.num_players
+    self._flat_actions = agent_indices is not None
+    if len(self.layout.groups) > 1 and (not self._flat_actions or not async_envs):
+      raise ValueError('Mixed sim groups require explicit agent_indices and async_envs=True')
+    if self._flat_actions and not per_agent_outputs:
+      raise ValueError('Explicit agent_indices require per_agent_outputs=True')
+    self._flat_controllers = sim_env.neutral_controllers(self._num_players)
+    if self._flat_actions:
+      all_indices = np.concatenate(list(agent_indices.values()))
+      if not np.array_equal(np.sort(all_indices), np.arange(self._num_players)):
+        raise ValueError('agent_indices must partition the complete player batch')
 
     self._agents: list[AgentInfo] = []
     self._port_to_agent: dict[Port, Agent] = {}
@@ -107,7 +131,8 @@ class JaxSimRolloutWorker:
       # TODO: check that agent's character matches the env
       agent = eval_lib.build_delayed_agent(
           console_delay=0,
-          batch_size=len(ports) * self._num_envs,
+          batch_size=(len(agent_indices[ports[0]]) if self._flat_actions
+                    else len(ports) * self._num_envs),
           **kwargs)
       self._port_to_agent[ports[0]] = agent
       if rollout_length % agent.batch_steps != 0:
@@ -129,6 +154,13 @@ class JaxSimRolloutWorker:
           for i in range(len(ports))
       )
 
+      if self._flat_actions:
+        indices = np.asarray(agent_indices[ports[0]], dtype=np.int64)
+        env_slice = (slice(int(indices[0]), int(indices[-1]) + 1)
+                     if np.all(np.diff(indices) == 1) else indices)
+        env_to_port_slices = (env_slice,)
+        agent_to_port_slices = (slice(0, len(indices)),)
+
       self._agents.append(AgentInfo(
           agent=agent,
           ports=ports,
@@ -137,7 +169,7 @@ class JaxSimRolloutWorker:
           agent_to_port_slices=agent_to_port_slices,
       ))
 
-    if given_ports != set(self.ports):
+    if not self._flat_actions and given_ports != set(self.ports):
       raise ValueError(f'Got agent kwargs for ports {given_ports}, expected {self.ports}')
 
     # Initialize prev_agent_outputs queues with a single dummy action
@@ -194,8 +226,28 @@ class JaxSimRolloutWorker:
         frame_buffer_length=max(16, self._env_runahead + 2),
         runahead=self._env_runahead,
         seed_offset=seed,
+        stocks=stocks,
     )
 
+    self._replay_history = None
+    if endgame_capacity:
+      if not async_envs or use_fake_envs or not per_agent_outputs:
+        raise ValueError('Endgame replay requires real async sim envs and per-agent outputs')
+      if any(info.agent._batch_steps == 0 for info in self._agents):
+        raise ValueError('Endgame replay requires batched JAX inference')
+      delays = {info.agent.delay for info in self._agents}
+      if len(delays) != 1:
+        raise ValueError('Endgame agents must have the same action delay')
+      delay = delays.pop()
+      if endgame_warmup <= delay:
+        raise ValueError('Endgame warmup must exceed action delay')
+      self._env_kwargs.update(endgame_capacity=endgame_capacity,
+                              endgame_warmup=endgame_warmup, action_delay=delay)
+      from slippi_ai.sim_env.endgames import REPLAY_DTYPE, replay_inputs
+      self._replay_raw = np.empty((rollout_length + 1, self._num_players), REPLAY_DTYPE)
+      self._replay_history = trajectory_buffer_from_struct(replay_inputs(self._replay_raw))
+      self._forced_buffers = [info.agent.embed_controller.dummy((len(info.agent.name_code),))
+                              for info in self._agents]
     self._build_env()
     self._needs_reset = np.ones(self._num_envs, dtype=np.bool_)
     # TODO: consider per-agent buffers to avoid some extra slicing
@@ -241,7 +293,7 @@ class JaxSimRolloutWorker:
   def _push_actions(self, timings: tp.Optional[dict] = None):
     """Pop actions from the agents and push them to the environment."""
     agent_outputs: list[SampleOutputs] = []
-    controllers: sim_env.Controllers = {}
+    controllers = self._flat_controllers if self._flat_actions else {}
 
     for agent_info in self._agents:
       agent = agent_info.agent
@@ -261,8 +313,16 @@ class JaxSimRolloutWorker:
         controller = jax.device_get(controller)
       decoded_controllers = agent.embed_controller.decode(controller)
       # TODO: send actions to the environment without slicing by port
-      for port, port_slice in zip(agent_info.ports, agent_info.agent_to_port_slices):
-        controllers[port] = slice_map(port_slice, decoded_controllers)
+      if self._flat_actions:
+        if len(self._agents) == 1:
+          controllers = decoded_controllers
+        else:
+          def copy_controller(dst, src):
+            dst[agent_info.env_slice] = src
+          fast_map(copy_controller, controllers, decoded_controllers)
+      else:
+        for port, port_slice in zip(agent_info.ports, agent_info.agent_to_port_slices):
+          controllers[port] = slice_map(port_slice, decoded_controllers)
 
       if timings:
         elapsed = time.perf_counter() - pop_start
@@ -316,6 +376,8 @@ class JaxSimRolloutWorker:
       copy_start = time.perf_counter()
 
       fast_map(np.copyto, state_buffer.slots[t], game_batch)
+      if self._replay_history is not None:
+        np.copyto(self._replay_raw[t].view(np.uint8), self._env.replay_frame.view(np.uint8))
 
       for buffer, output in zip(action_buffers, prev_agent_outputs):
         buffer.append(output)
@@ -329,7 +391,7 @@ class JaxSimRolloutWorker:
       record_state(game_batch, self._prev_agent_outputs.popleft(), t)
       timings['env_pop'] += time.perf_counter() - env_pop_start
 
-      for agent_info in self._agents:
+      for agent_index, agent_info in enumerate(self._agents):
         agent = agent_info.agent
 
         if len(self._agents) == 1:
@@ -342,7 +404,15 @@ class JaxSimRolloutWorker:
         # into its own internal state if it needs to reference them later, e.g.
         # if it batches steps across time.
         push_start = time.perf_counter()
-        agent.push(agent_inputs.game, agent_inputs.needs_reset)
+        if self._replay_history is None:
+          agent.push(agent_inputs.game, agent_inputs.needs_reset)
+        else:
+          replay = slice_map(agent_info.env_slice, self._env.replay_inputs)
+          from slippi_ai.sim_env.endgames import encode_selected
+          recorded = encode_selected(agent.embed_controller, replay.future, replay.forced,
+                                     self._forced_buffers[agent_index])
+          agent.push(agent_inputs.game, agent_inputs.needs_reset,
+                     forced=(recorded, replay.forced))
 
         elapsed = time.perf_counter() - push_start
         elapsed_per_port = elapsed / len(agent_info.ports)
@@ -388,17 +458,31 @@ class JaxSimRolloutWorker:
         else:
           slice_trajectory = lambda x: x[:, env_slice]
         states = fast_map(slice_trajectory, state_buffer.time_major)
-        trajectories[agent_info.ports[0]] = Trajectory(
+        trajectory = Trajectory(
             states=encode_game(states.game),
             name=np.broadcast_to(
                 agent.name_code,
-                [num_steps + 1, len(agent_info.ports) * self._num_envs]),
+                [num_steps + 1, len(agent.name_code)]),
             actions=actions,
             rewards=rewards[:, env_slice].astype(np.float32),
             is_resetting=states.needs_reset,
             initial_state=initial_state,
             delayed_actions=delayed_actions,
         )
+        warmup = None
+        if self._replay_history is not None:
+          replay = slice_map((slice(None), env_slice), self._replay_history.time_major)
+          warmup = replay.warmup
+          trajectory = trajectory._replace(value_actions=actions.controller_state)
+          if np.any(replay.previous_forced):
+            from slippi_ai.sim_env.endgames import encode_selected
+            recorded = encode_selected(agent.embed_controller, replay.previous, replay.previous_forced)
+            trajectory = trajectory._replace(value_actions=physical_actions(
+                actions.controller_state, recorded, replay.previous_forced))
+        if self._flat_actions or self._replay_history is not None:
+          trajectory = trajectory._replace(loss_weights=loss_weights(
+              trajectory, self.layout, env_slice, agent.delay, warmup))
+        trajectories[agent_info.ports[0]] = trajectory
       else:
         for port, env_to_port_slice, agent_to_port_slice in zip(
             agent_info.ports, agent_info.env_to_port_slices, agent_info.agent_to_port_slices):
@@ -426,9 +510,25 @@ class JaxSimRolloutWorker:
     timings['trajectory_build'] = time.perf_counter() - build_start
     timing = jax.tree.map(lambda x: x / num_steps, timings)
 
+    mode_stats = {}
+    warm_frames = 0
+    for group in self.layout.groups:
+      warm = (0 if self._replay_history is None else
+              int(self._replay_history.time_major.warmup[:num_steps,
+                  group.player_start:group.player_start + group.num_envs].sum()))
+      warm_frames += warm
+      mode_stats[{2: '1v1', 3: '2v1', 4: '2v2'}[group.num_players]] = dict(
+          envs=group.num_envs, inference_players=group.num_envs * group.num_players,
+          warmup_fraction=warm / (num_steps * group.num_envs))
+    bank = getattr(self._env, 'endgame_bank', None)
     return trajectories, {
+        'modes': mode_stats,
+        'endgames': {} if bank is None else bank.stats(),
+        'live_env_fraction': 1 - warm_frames / (num_steps * self._num_envs),
         'timing': timing,
-        'unexpected_reset': state_buffer.time_major.needs_reset[1:, :self._num_envs].copy(),
+        'unexpected_reset': np.concatenate([
+            state_buffer.time_major.needs_reset[1:, g.player_start:g.player_start + g.num_envs]
+            for g in self.layout.groups], axis=1),
         'completed_games': self._env.pop_completed_games(),
     }
 

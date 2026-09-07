@@ -4,6 +4,7 @@ import numpy as np
 
 from melee import Character
 
+from slippi_ai import dolphin
 from slippi_ai.envs import FakeBatchedEnvironment
 from slippi_ai.rl.character_scheduler import CharacterScheduler, SlotSpec, AssignmentStatus
 
@@ -39,8 +40,10 @@ class MixedSchedulerTest(unittest.TestCase):
     scheduler.report_outcome(0, assignment.assignment_id, AssignmentStatus.COMPLETE)
 
   def test_fake_env_sets_is_teams_from_player_count(self):
-    doubles = FakeBatchedEnvironment(num_envs=3, players=(1, 2, 3, 4)).current_state()
-    singles = FakeBatchedEnvironment(num_envs=3, players=(1, 2)).current_state()
+    doubles = FakeBatchedEnvironment(
+        num_envs=3, players={p: dolphin.AI() for p in (1, 2, 3, 4)}).current_state()
+    singles = FakeBatchedEnvironment(
+        num_envs=3, players={p: dolphin.AI() for p in (1, 2)}).current_state()
 
     self.assertTrue(np.all(doubles.gamestates[1].is_teams))
     self.assertTrue(np.all(doubles.gamestates[4].is_teams))
@@ -50,4 +53,3 @@ class MixedSchedulerTest(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main(failfast=True)
-

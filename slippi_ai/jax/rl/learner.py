@@ -81,7 +81,8 @@ def get_frames(trajectory: Trajectory) -> data.Frames:
   """Gives time-major frames with actions taken."""
   state_action = data.StateAction(
       state=trajectory.states,
-      action=trajectory.actions.controller_state,
+      action=(trajectory.actions.controller_state if isinstance(trajectory.value_actions, tuple)
+              and not trajectory.value_actions else trajectory.value_actions),
       name=trajectory.name,
   )
   return data.Frames(state_action, trajectory.is_resetting, trajectory.rewards)
@@ -324,7 +325,12 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     # b16 metrics are annoying to log and print
     metrics = utils.map_single_structure(
         lambda x: jnp.astype(x, jnp.float32), outputs.metrics)
-    return outputs.loss, metrics, final_state, outputs.advantages
+    loss = outputs.loss
+    if trajectory.loss_weights:
+      weight = trajectory.loss_weights.value[:-1]
+      loss = jnp.where(weight > 0, loss, 0) * weight
+      metrics = jax.tree.map(lambda x: jnp.where(weight > 0, x, 0), metrics)
+    return loss, metrics, final_state, outputs.advantages
 
   def unroll(
       self,
@@ -398,8 +404,14 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     reverse_teacher_kl = self._compute_kl(teacher_logits, new_logits)
     entropy = self._compute_entropy(new_logits)
 
-    # PPO clipped objective.
-    log_rhos = new_log_probs - actor_log_probs
+    valid = valid_policy_step_mask(trajectory.is_resetting, delay)
+    weight = None
+    if trajectory.loss_weights:
+      weight = trajectory.loss_weights.policy[delay:-1]
+      valid &= weight > 0
+    # Invalid/recorded actions can have tiny actor probabilities: mask before
+    # exp so excluded samples cannot create 0*inf gradients.
+    log_rhos = jnp.where(valid, new_log_probs - actor_log_probs, 0)
     rhos = jnp.exp(log_rhos)
 
     eps = self._config.ppo.epsilon
@@ -424,8 +436,9 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         actor_kl=actor_kl,
         reverse_teacher_kl=reverse_teacher_kl,
     )
-    valid = valid_policy_step_mask(trajectory.is_resetting, delay)
     loss = jnp.where(valid, loss, 0)
+    if weight is not None:
+      loss *= weight
     metrics = jax.tree.map(lambda x: jnp.where(valid, x, 0), metrics)
     metrics['valid_fraction'] = valid.astype(jnp.float32)
     return loss, metrics
@@ -492,8 +505,10 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       (metrics,) = run_ppo(self.policy, batched_advantages, batched_logits, batched_trajectories)
 
     actor_kl = metrics['actor_kl']
+    kl_weight = (batched_trajectories.loss_weights.policy[self.policy.delay:-1]
+                 if batched_trajectories.loss_weights else jnp.ones_like(actor_kl))
     metrics['actor_kl'] = dict(
-        mean=jnp.mean(actor_kl),
+        mean=jnp.sum(actor_kl * kl_weight) / jnp.maximum(jnp.sum(kl_weight), 1),
         max=jnp.max(actor_kl),
     )
     return metrics
@@ -626,6 +641,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     final_metrics = metrics['post_update']
 
     # Abort before publishing a policy that moved too far from the actor.
+    if not np.isfinite(float(final_metrics['actor_kl']['mean'])):
+      raise FloatingPointError('Nonfinite actor KL after PPO update')
     if final_metrics['actor_kl']['mean'] > self._config.ppo.max_mean_actor_kl:
       raise ValueError(f"Mean actor KL after PPO update is too high: {final_metrics['actor_kl']['mean']}")
 

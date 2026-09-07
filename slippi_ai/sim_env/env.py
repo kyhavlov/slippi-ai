@@ -36,7 +36,7 @@ from slippi_ai.types import Buttons, Controller, Stick, reify_tuple_type
 Port = int
 Controllers = tp.Mapping[Port, Controller]
 
-_SUPPORTED_PORT_SETS = ((1, 2), (1, 2, 3, 4))
+_SUPPORTED_PORT_SETS = ((1, 2), (1, 2, 3), (1, 2, 3, 4))
 _MELEE_TO_SIM_STAGE = {
     melee.Stage.FOUNTAIN_OF_DREAMS: melee_sim.Stage.FOUNTAIN_OF_DREAMS,
     melee.Stage.POKEMON_STADIUM: melee_sim.Stage.POKEMON_STADIUM,
@@ -82,6 +82,9 @@ class SimBatchedEnvironment:
       data_dir: str | None = None,
       fake: bool = False,
       seed_offset: int = 0,
+      stocks: int = 4,
+      endgame_bank=None,
+      action_delay: int = 0,
   ):
     self._num_envs = num_envs
     self._frame_buffer_length = frame_buffer_length
@@ -104,7 +107,7 @@ class SimBatchedEnvironment:
     self._players = self._players_by_env[0]
     self._ports = tuple(sorted(self._players))
     if self._ports not in _SUPPORTED_PORT_SETS:
-      raise ValueError('Sim environments support ports (1, 2) or (1, 2, 3, 4).')
+      raise ValueError('Sim environments support 2, 3, or 4 consecutive ports starting at 1.')
     self._num_players = len(self._ports)
     if any(tuple(sorted(players)) != self._ports for players in self._players_by_env):
       raise ValueError('Every environment must have the same player ports.')
@@ -162,9 +165,10 @@ class SimBatchedEnvironment:
             players=tuple(
                 melee_sim.PlayerConfig(character=int(character.value), team_id=team)
                 for character, team in zip(char_pair, TEAM_IDS[self._num_players])),
-            is_teams=self._num_players == 4,
-            friendly_fire=self._num_players == 4,
+            is_teams=self._num_players != 2,
+            friendly_fire=self._num_players != 2,
             max_frame=self._max_frame_id,
+            stocks=stocks,
             seed=seed_offset + i,
         )
         for i, (stage, char_pair) in enumerate(
@@ -181,7 +185,11 @@ class SimBatchedEnvironment:
         data_dir=data_dir,
     )
     self._env.configure_matches(match_configs)
+    self._percent_rngs = ([np.random.default_rng(seed_offset + i)
+                          for i in range(num_envs)] if self._num_players == 3 else [])
+    self._prepare_start_percents(np.arange(num_envs))
     self._env.reset_all()
+    self._prepare_start_percents(np.arange(num_envs))
 
     # Previous-controller observations are policy-visible, so they live beside
     # the native env and are reset for lanes as games finish.
@@ -194,6 +202,7 @@ class SimBatchedEnvironment:
         step_t=-1,
     )
     self._episode_ids = np.zeros(self._num_envs, dtype=np.int64)
+    self._episode_frames = np.zeros(self._num_envs, dtype=np.int64)
     self._completed_games: list[dict[str, tp.Any]] = []
 
     # Reusable policy-facing observation tree for the high-throughput path.
@@ -203,6 +212,35 @@ class SimBatchedEnvironment:
         reify_tuple_type(GameBatch),
     )
     self._game_batch_buffer = GameBatchBuffer(game_batch, self._num_players)
+    self._recorder = self._receiver = None
+    if endgame_bank is not None:
+      from melee_sim import dtypes
+      from slippi_ai.sim_env.endgames import Recorder, Receiver
+      if self._num_players == 4:
+        self._recorder = Recorder(self._env, endgame_bank)
+        self._recorded_input = np.empty(num_envs, dtypes.controller_input_dtype())
+      elif self._num_players == 3:
+        self._receiver = Receiver(self._env, endgame_bank, action_delay, seed_offset)
+        self._last_controllers[4] = neutral_controllers(num_envs)
+        self._logical_action = np.zeros(num_envs, dtypes.controller_input_dtype())
+        for field in ('main_stick_x', 'main_stick_y', 'c_stick_x', 'c_stick_y'):
+          self._logical_action['players'][field] = .5
+        self._receiver.reset(self._env, np.arange(num_envs))
+    self._observation_frame = self._env.current_frame
+    self._refresh_observation()
+
+  def _refresh_observation(self):
+    self._observation_frame = self._env.current_frame
+    if self._receiver is not None:
+      self._observation_frame = self._receiver.observe(self._observation_frame, self._last_controllers)
+      starting = np.flatnonzero(self._receiver.age == 0)
+      for lane in starting:
+        self._stage_by_env[lane] = next(stage for stage, native in _MELEE_TO_SIM_STAGE.items()
+                                       if int(native) == int(self._observation_frame[lane]['stage_id']))
+
+  def write_replay_inputs(self, output, env_slice=None):
+    if self._receiver is not None:
+      self._receiver.write_inputs(output, self._last_controllers, env_slice)
 
   def stop(self):
     self._env.close()
@@ -212,7 +250,7 @@ class SimBatchedEnvironment:
     return EnvOutput(
         gamestates={
             port: game_for_port(
-                self._env.current_frame, port, self._last_controllers)
+                self._observation_frame, port, self._last_controllers, num_players=self._num_players)
             for port in self._ports
         },
         needs_reset=np.asarray(needs_reset, dtype=np.bool_),
@@ -234,7 +272,7 @@ class SimBatchedEnvironment:
     if env_slice is None:
       env_slice = slice(0, self._num_envs)
     game_batch.fill_slice(
-        self._env.current_frame,
+        self._observation_frame,
         needs_reset,
         env_slice,
         self._last_controllers,
@@ -246,6 +284,9 @@ class SimBatchedEnvironment:
       raise ValueError('env_ids contains an out-of-range env index')
     self._env.reset_matches(ids)
     self._finish_reset(ids)
+    if self._receiver is not None:
+      self._receiver.reset(self._env, ids)
+    self._refresh_observation()
     needs_reset = np.zeros(self._num_envs, dtype=np.bool_)
     needs_reset[ids] = True
     return needs_reset
@@ -253,11 +294,21 @@ class SimBatchedEnvironment:
   def _finish_reset(self, ids: np.ndarray):
     """Episode bookkeeping for envs whose matches were just reset."""
     self._episode_ids[ids] += 1
+    self._episode_frames[ids] = 0
+    self._prepare_start_percents(ids)
     if ids.size:
       neutral = neutral_controllers(ids.size)
-      for port in self._ports:
+      for port in self._last_controllers:
         _copy_controller_slice(
             self._last_controllers[port], neutral, ids)
+
+  def _prepare_start_percents(self, ids):
+    # Prepare the next fresh reset; the native reset owner consumes these
+    # before creating fighters. Restoring an endgame ignores fresh config.
+    if self._percent_rngs:
+      for lane in ids:
+        self._env.match_config_view['players']['start_percent'][lane, :3] = (
+            self._percent_rngs[lane].integers(0, 101, size=3))
 
   @property
   def buffers(self):
@@ -296,7 +347,12 @@ class SimBatchedEnvironment:
     ]
 
   def advance(self, controllers: Controllers):
-    action = self._env.current_action_frame
+    if isinstance(controllers, Controller):
+      controllers = {port: utils.map_nt(lambda x, i=i: x[i*self._num_envs:(i+1)*self._num_envs],
+                                        controllers)
+                     for i, port in enumerate(self._ports)}
+    native_action = self._env.current_action_frame
+    action = self._logical_action if self._receiver is not None else native_action
     for player_index, port in enumerate(self._ports):
       controller = controllers[port]
       player = action['players'][:, int(player_index)]
@@ -319,13 +375,31 @@ class SimBatchedEnvironment:
     # Resets are deferred by one step: a finishing lane publishes its terminal
     # frame (with the game-ending reward intact), then resets on the next
     # advance, publishing the new episode's entry frame flagged is_resetting.
-    is_resetting, terminal = self._env.step_and_reset()
+    if self._receiver is not None:
+      from slippi_ai.sim_env.endgames import copy_controller
+      copy_controller(self._last_controllers[4], action['players'][:, 3])
+      native_action['players'][np.arange(self._num_envs)[:, None], self._receiver.sources] = action['players']
+      hold = self._receiver.warmup
+      self._receiver.age += 1
+    else:
+      hold = None
+    if self._recorder is not None:
+      np.copyto(self._recorded_input.view(np.uint8), native_action.view(np.uint8))
+    is_resetting, terminal = self._env.step_and_reset(
+        None if hold is None or not np.any(hold) else ~hold)
     terminal = terminal.copy()
+    self._episode_frames += (~is_resetting if hold is None else ~is_resetting & ~hold)
     self._last_step_info = SimStepInfo(terminal=terminal, step_t=self._env.t - 1)
-    self._record_completed_games(terminal, self._env.current_frame)
+    self._refresh_observation()
+    self._record_completed_games(terminal, self._observation_frame)
     ids = np.flatnonzero(is_resetting)
     if ids.size:
       self._finish_reset(ids)
+      if self._receiver is not None:
+        self._receiver.reset(self._env, ids)
+      self._refresh_observation()
+    if self._recorder is not None:
+      self._recorder.update(self._env, self._recorded_input, is_resetting, terminal)
     return is_resetting
 
   def _record_completed_games(self, terminal: np.ndarray, frame: np.ndarray):
@@ -356,7 +430,9 @@ class SimBatchedEnvironment:
           'stage': stage.name,
           'stage_id': int(stage.value),
           'frame_id': int(terminal_row['frame_id']),
-          'frames': max(0, int(terminal_row['frame_id']) + 123),
+          'frames': int(self._episode_frames[env_id]),
+          'mode': {2: '1v1', 3: '2v1', 4: '2v2'}[self._num_players],
+          'natural_start': bool(self._receiver is not None and self._receiver.restored[env_id]),
           'winner_port': winner_port,
           'winner_team': winner_team,
           'team_stocks': team_stocks,
@@ -445,6 +521,9 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
       data_dir: str | None = None,
       fake: bool = False,
       seed_offset: int = 0,
+      stocks: int = 4,
+      endgame_bank=None,
+      action_delay: int = 0,
       runahead: int = 0,  # number of extra actions that can be pushed
   ):
     super().__init__(
@@ -457,6 +536,9 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
         data_dir=data_dir,
         fake=fake,
         seed_offset=seed_offset,
+        stocks=stocks,
+        endgame_bank=endgame_bank,
+        action_delay=action_delay,
     )
 
     self._needs_reset = np.ones(self._num_envs, dtype=np.bool_)

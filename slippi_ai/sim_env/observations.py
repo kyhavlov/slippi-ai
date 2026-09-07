@@ -23,17 +23,17 @@ from slippi_ai.types import (
 )
 
 
-TEAM_IDS = {2: (0, 1), 4: (0, 1, 1, 0)}
+TEAM_IDS = {2: (0, 1), 3: (0, 1, 1), 4: (0, 1, 1, 0)}
 
 
 def perspective_sources(source: int, num_players: int):
   if num_players == 2:
     return (source, None, 1 - source, None)
   teams = TEAM_IDS[num_players]
-  teammate = next(i for i in range(num_players)
-                  if i != source and teams[i] == teams[source])
+  teammate = next((i for i in range(num_players)
+                   if i != source and teams[i] == teams[source]), None)
   opponents = tuple(i for i in range(num_players) if teams[i] != teams[source])
-  return (source, teammate, *opponents)
+  return (source, teammate, *opponents, *([None] * (2 - len(opponents))))
 
 
 _SIM_TO_MELEE_STAGE = {
@@ -81,15 +81,19 @@ def game_for_port(
     frame: FrameView,
     port: int,
     controllers: tp.Mapping[int, Controller],
+    num_players: int | None = None,
 ) -> Game:
   """Build the ordinary port-keyed Game view used by EnvOutput."""
-  num_players = len(controllers)
+  num_players = len(controllers) if num_players is None else num_players
   slots_by_source = _slots_by_source(frame['slots'], num_players)
   batch_size = frame.shape[0]
+  sources = perspective_sources(port - 1, num_players)
+  if num_players == 3:
+    sources = tuple(3 if source is None else source for source in sources)
   players = [
       _empty_player(batch_size) if source is None
-      else player_from_slot(slots_by_source[source], controllers[source + 1])
-      for source in perspective_sources(port - 1, num_players)
+      else player_from_slot(slots_by_source[source], controllers.get(source + 1, neutral_controller([batch_size])))
+      for source in sources
   ]
   stage = np.zeros(frame['stage_id'].shape, dtype=np.uint8)
   for sim_stage, melee_stage in _SIM_TO_MELEE_STAGE.items():
@@ -164,7 +168,15 @@ def _slots_by_source(slots: SlotsView, num_players: int = 2) -> dict[int, Player
     source = slots[:, i]['source_player']
     if np.all(source == source[0]):
       result[int(source[0])] = slots[:, i]
-  if set(result) != set(range(num_players)):
+  if num_players == 3:
+    # The fourth slot is absent in fresh 2v1 and is the original teammate in
+    # a restored endgame (including its live pre-elimination warmup history).
+    if 3 not in result:
+      missing = np.zeros(slots.shape[0], slots.dtype)
+      missing['shield_hp'] = 60
+      missing['facing'] = missing['on_ground'] = 1
+      result[3] = missing
+  if set(result) != set(range(4 if num_players == 3 else num_players)):
     raise RuntimeError(f'Expected {num_players} source players, got {tuple(result)}')
   return result
 
@@ -265,7 +277,7 @@ class GameBatchBuffer:
     self._item_arrays = self.game.items
 
     if num_players not in TEAM_IDS:
-      raise ValueError('num_players must be 2 or 4')
+      raise ValueError('num_players must be 2, 3, or 4')
     self.num_players = total_players
     self.players_per_env = num_players
     self.num_envs, remainder = divmod(total_players, num_players)
@@ -276,10 +288,9 @@ class GameBatchBuffer:
     for player in self._players:
       for leaf in jax.tree.leaves(player.nana):
         leaf[:] = 0
-    if num_players == 2:
-      empty = _empty_player(total_players)
-      for player in (self.game.p1, self.game.p3):
-        utils.map_nt(np.copyto, player, empty)
+    empty = _empty_player(total_players)
+    for player in self._players:
+      utils.map_nt(np.copyto, player, empty)
 
   def fill(
       self,
@@ -305,10 +316,13 @@ class GameBatchBuffer:
       for player, observed_source in zip(
           self._players, perspective_sources(source, self.players_per_env)):
         if observed_source is None:
-          continue
+          if self.players_per_env != 3:
+            continue
+          observed_source = 3
         self._fill_player(player, target, slots[observed_source])
         if controllers is not None:
-          copy_controller_slice(player.controller, controllers[observed_source + 1], target)
+          if observed_source + 1 in controllers:
+            copy_controller_slice(player.controller, controllers[observed_source + 1], target)
       self._fill_stage_like(frame, target)
       self._fill_items(items, target)
 

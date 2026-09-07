@@ -23,6 +23,7 @@ exec python scripts/with_discord_priority.py \
   --config.actor.use_sim_envs=True \
   --config.dolphin.infinite_time=False \
   --config.actor.num_players=4 \
+  --config.actor.sim_env_mix="${SIM_ENV_MIX:-}" \
   --config.actor.sim_character_pool=fox,peach \
   --config.actor.num_envs="${NUM_ENVS:-2048}" \
   --config.actor.rollout_length=80 \

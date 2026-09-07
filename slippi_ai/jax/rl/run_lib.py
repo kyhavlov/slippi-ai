@@ -64,8 +64,17 @@ class ActorConfig:
   use_sim_envs: bool = False
   num_players: int = 2
   sim_character_pool: str = 'fox,falco'
+  sim_env_mix: str = ''  # e.g. 1v1:2,2v1:1,2v2:2
+  sim_2v1_stocks: int = 1
+  sim_endgame_capacity: int = 32
+  sim_endgame_warmup_frames: int = 128
   sim_max_game_frames: int = 28800
   seed: int = 0
+
+  def sim_counts(self):
+    from slippi_ai.sim_env.layout import mix_counts
+    return mix_counts(self.sim_env_mix, self.num_envs,
+                      self.inner_batch_size if self.async_envs else 1, self.num_players)
 
 @dataclasses.dataclass
 class JaxAgentConfig:
@@ -195,10 +204,12 @@ class LearnerManager:
     self._agent_dtype = config.agent.jax.dtype.dtype
     self._learner_dtype = jnp.float32
 
-    players_per_env = config.actor.num_players if config.actor.use_sim_envs else 2
-    batch_size = config.actor.num_envs * (players_per_env // 2)
-    if config.opponent.should_train():
-      batch_size *= 2
+    if config.actor.use_sim_envs:
+      from slippi_ai.sim_env.observations import TEAM_IDS
+      batch_size = sum(n * (p if config.opponent.should_train() else TEAM_IDS[p].count(0))
+                       for p, n in config.actor.sim_counts())
+    else:
+      batch_size = config.actor.num_envs * (2 if config.opponent.should_train() else 1)
     self._hidden_state = learner.initial_state(batch_size)
 
     self.update_profiler = utils.Profiler(burnin=0)
@@ -317,6 +328,23 @@ def reset_optimizer_steps(imitation_state: dict):
 
 
 def run(config: Config):
+  if config.actor.sim_env_mix and not config.actor.use_sim_envs:
+    raise ValueError('sim_env_mix requires use_sim_envs=True')
+  if config.actor.use_sim_envs:
+    from slippi_ai.sim_env.observations import TEAM_IDS
+    counts = config.actor.sim_counts()
+    trained = sum(n * (p if config.opponent.should_train() else TEAM_IDS[p].count(0))
+                  for p, n in counts)
+    for name, size, batch in (
+        ('microbatch_size', config.learner.microbatch_size, trained * config.learner.ppo.num_batches),
+        ('teacher_mbs', config.learner.teacher_mbs or config.learner.microbatch_size, trained),
+        ('value_mbs', config.learner.value_mbs or config.learner.microbatch_size, trained)):
+      if size < 0 or (size and batch % size):
+        raise ValueError(f'learner.{name}={size} must divide the mixed training player batch {batch}')
+    if not 1 <= config.actor.sim_2v1_stocks <= 255:
+      raise ValueError('sim_2v1_stocks must be in 1..255')
+    if config.actor.sim_endgame_capacity < 0:
+      raise ValueError('sim_endgame_capacity cannot be negative')
   tag = config.runtime.tag or train_lib.get_experiment_tag()
   expt_dir = config.runtime.expt_dir
   if expt_dir is None:
@@ -538,11 +566,10 @@ def run(config: Config):
     from slippi_ai.sim_env import jax_rollout
     from slippi_ai.sim_env.observations import TEAM_IDS
 
-    num_players = config.actor.num_players
-    if num_players not in TEAM_IDS:
-      raise ValueError('actor.num_players must be 2 or 4')
-    ports = tuple(range(1, num_players + 1))
-    teams = TEAM_IDS[num_players]
+    from slippi_ai.sim_env.layout import Layout
+    counts = config.actor.sim_counts()
+    if len(counts) > 1 and not config.actor.async_envs:
+      raise ValueError('Mixed sim training requires actor.async_envs=True')
     pool = tuple(melee.Character[name.strip().upper()]
                  for name in config.actor.sim_character_pool.split(','))
     if not pool or any(character not in sim_env.SUPPORTED_CHARACTERS for character in pool):
@@ -551,30 +578,37 @@ def run(config: Config):
     if allowed is not None and any(character not in allowed for character in pool):
       raise ValueError('sim_character_pool is outside the policy character domain')
     rng = np.random.default_rng(config.actor.seed)
-    assignments = rng.integers(len(pool), size=(batch_size, num_players))
-    for kwargs, assignment in zip(dolphin_kwargs, assignments):
-      kwargs['players'] = {
-          port: dolphin_lib.AI(pool[index]) for port, index in zip(ports, assignment)
-      }
-    names_by_port = {
-        port: list(main_agent_names if team == 0 else opp_names)
-        for port, team in zip(ports, teams)
-    }
+    stocks = []
+    offset = 0
+    for num_players, num_envs in counts:
+      assignments = rng.integers(len(pool), size=(num_envs, num_players))
+      for kwargs, assignment in zip(dolphin_kwargs[offset:offset + num_envs], assignments):
+        kwargs['players'] = {
+            port: dolphin_lib.AI(pool[index]) for port, index in enumerate(assignment, 1)
+        }
+      stocks.extend([config.actor.sim_2v1_stocks if num_players == 3 else 4] * num_envs)
+      offset += num_envs
+    sim_layout = Layout([kwargs['players'] for kwargs in dolphin_kwargs])
+    row_names = np.where(sim_layout.teams == 0,
+                         np.asarray(main_agent_names)[sim_layout.env_indices],
+                         np.asarray(opp_names)[sim_layout.env_indices])
     if config.opponent.should_train():
-      merged_kwargs = agent_kwargs[PORT].copy()
-      merged_kwargs['name'] = sum((names_by_port[port] for port in ports), [])
-      rollout_agent_kwargs = {ports: merged_kwargs}
+      indices = {PORT: np.arange(sim_layout.num_players)}
     else:
-      rollout_agent_kwargs = {}
-      for team, key in ((0, PORT), (1, ENEMY_PORT)):
-        team_ports = tuple(port for port, t in zip(ports, teams) if t == team)
-        kwargs = agent_kwargs[key].copy()
-        kwargs['name'] = sum((names_by_port[port] for port in team_ports), [])
-        rollout_agent_kwargs[team_ports] = kwargs
+      indices = {key: np.flatnonzero(sim_layout.teams == team)
+                 for team, key in ((0, PORT), (1, ENEMY_PORT))}
+    rollout_agent_kwargs = {}
+    for key, rows in indices.items():
+      kwargs = agent_kwargs[key].copy()
+      kwargs['name'] = row_names[rows].tolist()
+      rollout_agent_kwargs[key] = kwargs
+    logging.info('Sim environment counts (players, environments): %s; policy batch: %d',
+                 counts, sim_layout.num_players)
 
     def build_actor():
       return jax_rollout.JaxSimRolloutWorker(
           agent_kwargs=rollout_agent_kwargs,
+          agent_indices=indices,
           dolphin_kwargs=dolphin_kwargs,
           num_envs=config.actor.num_envs,
           rollout_length=config.actor.rollout_length,
@@ -584,6 +618,10 @@ def run(config: Config):
           copy_data=config.learner.ppo.num_batches > 1,
           keep_agent_outputs_on_device=True,
           seed=config.actor.seed,
+          stocks=stocks if config.actor.async_envs else stocks[0],
+          endgame_capacity=(config.actor.sim_endgame_capacity
+                            if {3, 4}.issubset(dict(counts)) else 0),
+          endgame_warmup=config.actor.sim_endgame_warmup_frames,
           max_game_frames=config.actor.sim_max_game_frames,
       )
 
@@ -641,9 +679,11 @@ def run(config: Config):
     sps = 1 / step_time
     frames_per_rollout = config.actor.num_envs * config.actor.rollout_length
     fps = len(trajectories) * frames_per_rollout * sps
-    trained_players = (config.actor.num_players if config.actor.use_sim_envs else 2)
-    if not config.opponent.should_train():
-      trained_players //= 2
+    if config.actor.use_sim_envs:
+      fps *= metrics['actor']['live_env_fraction']
+    trained_players = (len(indices[PORT]) / config.actor.num_envs
+                       if config.actor.use_sim_envs else
+                       (2 if config.opponent.should_train() else 1))
     mps = fps / (60 * 60)
 
     timings = dict(
@@ -675,7 +715,7 @@ def run(config: Config):
         states.p0, states.p2, states.stage,
         stalling_threshold=config.learner.reward.stalling_threshold)
 
-    if config.opponent.type == OpponentType.SELF:
+    if config.opponent.type == OpponentType.SELF and not config.actor.sim_env_mix:
       deduplicated_states = utils.map_single_structure(
           lambda x: x[:, :, :batch_size], states)
       metrics['by_name'] = get_name_matchup_stats(deduplicated_states)

@@ -45,6 +45,8 @@
 
 ## Core Workflows
 ### Workload host and Discord priority
+- Launch long-running workloads in named tmux sessions. Provide the session
+  attach command and log path when reporting that a run has started.
 - Run training, evaluation, conversion, and performance workloads on `training-host`
   in `~/git/slippi-ai`, using its `.venv` environment. Do not run these workloads
   on the local workstation.
@@ -140,7 +142,7 @@
   - look into optimizing its performance (some work done in upstream for this i think, should review that and potentially apply gains)
   - add a 'Zelda penalty' for existing as zelda per-frame to incentivize it to switch back to sheik quickly. 
   - Normalize reward between singles/doubles games somehow, not sure exactly how this should work.
-- Once reward audit/cleanup is done, can start thinking about adding proper support for mixed singles+doubles envs during RL. Partially implemented but not done well, and not working. Some planning outlined in docs/rl_mixed_envs_plan.md
+- Native JAX RL now supports mixed 1v1/2v1/2v2 groups and natural endgame starts; see [mixed simulator training](docs/mixed_sim_training.md). The older Dolphin mixed-env plan remains in docs/rl_mixed_envs_plan.md.
 
 ## Quick Reference
 - Launch imitation: `./scripts/imitation_doubles.sh --config.dataset.meta_path=data/meta.json`

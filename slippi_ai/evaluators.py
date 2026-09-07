@@ -24,6 +24,11 @@ Port = int
 Timings = dict
 Params = tp.Sequence[np.ndarray]
 
+class LossWeights(tp.NamedTuple):
+  policy: np.ndarray  # [T+1, B], physical action times
+  value: np.ndarray   # [T+1, B], observation times
+
+
 # Mimics data.Batch
 class Trajectory(tp.NamedTuple):
   # The [T+1, ...] arrays overlap in time by 1.
@@ -34,6 +39,8 @@ class Trajectory(tp.NamedTuple):
   is_resetting: bool  # [T+1, B]
   initial_state: policies.RecurrentState  # [B]
   delayed_actions: list[SampleOutputs]  # [D, B]
+  loss_weights: LossWeights | tuple = ()
+  value_actions: tp.Any = ()  # Actual previous inputs during recorded warmup
 
   @classmethod
   def batch(cls, trajectories: list['Trajectory']) -> 'Trajectory':
@@ -52,6 +59,8 @@ class Trajectory(tp.NamedTuple):
         is_resetting=1,
         initial_state=0,
         delayed_actions=0,
+        loss_weights=1,
+        value_actions=1,
     )
 
 

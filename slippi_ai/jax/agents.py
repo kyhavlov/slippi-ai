@@ -73,14 +73,20 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
         prev_state: policies.RecurrentState,
     ) -> tuple[SampleOutputs[ControllerType], policies.RecurrentState]:
       # Note: sample outputs are discretized by the controller_head.
-      game, needs_reset = state_and_reset
+      game, needs_reset, *forced = state_and_reset
       state_action = StateAction(
           state=game,
           action=prev_action,
           name=name_code,
       )
-      return policy.sample(
+      output, hidden = policy.sample(
           rngs, state_action, prev_state, needs_reset, **sample_kwargs)
+      if forced:
+        controller, mask = forced
+        output = output._replace(controller_state=jax.tree.map(
+            lambda chosen, recorded: jnp.where(mask, recorded, chosen),
+            output.controller_state, controller))
+      return output, hidden
 
     if isinstance(dtype, str):
       dtype = DType(dtype)
@@ -120,10 +126,9 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
           state_and_reset: tuple[Game, jax.Array],
           prev_action_and_state: tuple[ControllerType, policies.RecurrentState],
       ) -> tuple[SampleOutputs[ControllerType], tuple[ControllerType, policies.RecurrentState]]:
-        gamestate, needs_reset = state_and_reset
         prev_action, prev_state = prev_action_and_state
         sample_outputs, new_state = sample(
-            policy, rngs, (gamestate, needs_reset), name_code, prev_action, prev_state)
+            policy, rngs, state_and_reset, name_code, prev_action, prev_state)
         return sample_outputs, (sample_outputs.controller_state, new_state)
 
       length = states_and_resets[1].shape[0]
@@ -155,6 +160,14 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
 
       self._jitted_multi_sample = jax_utils.cached_partial(
           jitted_multi_sample, policy, rngs)
+
+    self._jitted_recorded_sample = self._jitted_multi_sample
+    if pack_args and not functionalize:
+      # ArgPacker fixes its input layout on first use; recorded actions add
+      # leaves, so they need their own packer while sharing policy/RNG state.
+      self._jitted_recorded_sample = jax_utils.cached_partial(
+          jax_utils.packed_nnx_jit(
+              multi_sample, donate_argnums=(1, 5), pack_argnums=(2,)), policy, rngs)
 
     self._hidden_state = self._policy.initial_state(batch_size, rngs)
     if dtype is not DType.FP32:
@@ -231,6 +244,8 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
   ) -> list[SampleOutputs[ControllerType]]:
     # Keep hidden state and _prev_controller on device.
     multi_sample_fn = self._jitted_multi_sample if self._compile else self._multi_sample
+    if self._compile and len(states_and_resets) == 4:
+      multi_sample_fn = self._jitted_recorded_sample
     sample_outputs, self._hidden_state = multi_sample_fn(
         states_and_resets, self._name_code, self._prev_controller, self._hidden_state)
 

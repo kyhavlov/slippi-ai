@@ -21,6 +21,7 @@ import numpy as np
 
 from slippi_ai import utils
 from slippi_ai.sim_env import env as sim_env
+from slippi_ai.sim_env.layout import Layout, Group
 from slippi_ai.sim_env.observations import (
     GameBatchBuffer,
     GameBatch,
@@ -180,6 +181,10 @@ class MultiprocessSimEnvironment:
       data_dir: str | None = None,
       fake: bool = False,
       seed_offset: int = 0,
+      stocks: int | tp.Sequence[int] = 4,
+      endgame_capacity: int = 0,
+      endgame_warmup: int = 128,
+      action_delay: int = 0,
   ):
     self._num_envs = num_envs
     self._inner_batch_size = inner_batch_size
@@ -196,8 +201,16 @@ class MultiprocessSimEnvironment:
     # GameBatch without gathering per-worker Python objects every frame.
 
     self._env_runahead = runahead + 1
+    self.layout = Layout(players)
+    if self.layout.num_envs != num_envs:
+      raise ValueError('players must contain one configuration per environment')
+    if any(g.num_envs % inner_batch_size for g in self.layout.groups):
+      raise ValueError('Each player-count group must contain whole workers')
+    stocks = [stocks] * num_envs if isinstance(stocks, int) else list(stocks)
+    if len(stocks) != num_envs:
+      raise ValueError('stocks must contain one value per environment')
     self._ports = tuple(sorted(players[0]))
-    num_players = self._num_envs * len(self._ports)
+    num_players = self.layout.num_players
     self._player_slices = {
         port: slice(i * num_envs, (i + 1) * num_envs)
         for i, port in enumerate(self._ports)
@@ -221,6 +234,16 @@ class MultiprocessSimEnvironment:
 
     # Each ring slot has events for publishing actions and completed observations.
     self._context = mp.get_context('spawn')
+    self.endgame_bank = None
+    self._replay_raw = None
+    self.replay_inputs = None
+    if endgame_capacity < 0:
+      raise ValueError('Endgame capacity cannot be negative')
+    if endgame_capacity:
+      from slippi_ai.sim_env.endgames import EndgameBank, REPLAY_DTYPE, replay_inputs
+      self.endgame_bank = EndgameBank(self._context, endgame_capacity, endgame_warmup)
+      self._replay_raw = self._misc_owner.array((self._env_runahead, num_players), REPLAY_DTYPE)
+      self._replay_buffer = trajectory_buffer_from_struct(replay_inputs(self._replay_raw))
     self._obs_written_events = [
         [self._context.Event() for _ in range(self._num_workers)]
         for _ in range(self._env_runahead)
@@ -239,6 +262,9 @@ class MultiprocessSimEnvironment:
     for worker_id in range(self._num_workers):
       start = worker_id * self._inner_batch_size
       stop = start + self._inner_batch_size
+      group = next(g for g in self.layout.groups if g.start <= start < g.stop)
+      if len(set(stocks[start:stop])) != 1:
+        raise ValueError('Starting stock count must be constant within each worker')
 
       obs_events = [event[worker_id] for event in self._obs_written_events]
       action_events = [event[worker_id] for event in self._action_written_events]
@@ -252,6 +278,10 @@ class MultiprocessSimEnvironment:
               seed_offset=seed_offset + start,
               batch_size=self._inner_batch_size,
               total_envs=self._num_envs,
+              group=group,
+              stocks=stocks[start],
+              endgame_bank=self.endgame_bank,
+              action_delay=action_delay,
               players=players[start:stop],
               stages=stage[start:stop],
               frame_buffer_length=frame_buffer_length,
@@ -316,6 +346,9 @@ class MultiprocessSimEnvironment:
     self._wait_obs_written(self._obs_index, clear=True)
 
     game_batch = self._obs_buffer.slots[self._obs_index]
+    if self._replay_raw is not None:
+      self.replay_inputs = self._replay_buffer.slots[self._obs_index]
+      self.replay_frame = self._replay_raw[self._obs_index]
     self._obs_index = (self._obs_index + 1) % self._env_runahead
     return game_batch
 
@@ -326,11 +359,16 @@ class MultiprocessSimEnvironment:
     if self._pushed_minus_popped > self._env_runahead:
       raise RuntimeError('too many actions pushed')
 
-    for port, controller in controllers.items():
-      player_slice = self._player_slices[port]
-      fast_map(
-          lambda src, dst: _copy_into_slice(src, dst, player_slice),
-          controller, self._action_buffer.slots[self._action_index])
+    if isinstance(controllers, Controller):
+      fast_map(np.copyto, self._action_buffer.slots[self._action_index], controllers)
+    else:
+      if len(self.layout.groups) != 1:
+        raise ValueError('Mixed environments require a flat controller batch')
+      for port, controller in controllers.items():
+        player_slice = self._player_slices[port]
+        fast_map(
+            lambda src, dst: _copy_into_slice(src, dst, player_slice),
+            controller, self._action_buffer.slots[self._action_index])
 
     for event in self._action_written_events[self._action_index]:
       event.set()
@@ -342,6 +380,9 @@ class MultiprocessSimEnvironment:
       raise RuntimeError('no observations available')
     # Don't clear the events so that a subsequent pop() also completes.
     self._wait_obs_written(self._obs_index, clear=False)
+    if self._replay_raw is not None:
+      self.replay_inputs = self._replay_buffer.slots[self._obs_index]
+      self.replay_frame = self._replay_raw[self._obs_index]
     return self._obs_buffer.slots[self._obs_index]
 
   def active_games(self) -> list[dict[str, int | str]]:
@@ -381,6 +422,10 @@ def _worker_main(
     seed_offset: int,
     batch_size: int,
     total_envs: int,
+    group: Group,
+    stocks: int,
+    endgame_bank,
+    action_delay: int,
     players: tp.Sequence[sim_env.PlayerConfigs],
     stages: tp.Sequence[melee.Stage],
     frame_buffer_length: int,
@@ -407,13 +452,19 @@ def _worker_main(
     assert len(obs_written_events) == env_runahead
 
     game_batch_buffers = [
-        GameBatchBuffer(game_batch, len(players[0])) for game_batch in obs_buffer.slots]
+        GameBatchBuffer(slice_map(group.player_slice, game_batch), group.num_players)
+        for game_batch in obs_buffer.slots]
 
     action_buffer = trajectory_buffer_from_struct(action_alloc.arrays)
     assert len(action_buffer) == env_runahead
     assert len(action_written_events) == env_runahead
 
     episode_ids = misc_attacher.array((total_envs,), np.int64)
+    replay_slots = None
+    if endgame_bank is not None:
+      from slippi_ai.sim_env.endgames import REPLAY_DTYPE, replay_inputs
+      raw = misc_attacher.array((env_runahead, obs_buffer.slots[0].needs_reset.size), REPLAY_DTYPE)
+      replay_slots = trajectory_buffer_from_struct(replay_inputs(raw[:, group.player_slice])).slots
     env = sim_env.SimBatchedEnvironment(
         num_envs=batch_size,
         players=players,
@@ -424,11 +475,15 @@ def _worker_main(
         fake=fake,
         # Seed matches by global env index so sharding doesn't change games.
         seed_offset=seed_offset,
+        stocks=stocks,
+        endgame_bank=endgame_bank,
+        action_delay=action_delay,
     )
     del frame_buffer_length  # don't confuse with env runahead
     env_slice = slice(offset, offset + batch_size)
     port_slices = {
-        port: slice(i * total_envs + offset, i * total_envs + offset + batch_size)
+        port: slice(group.player_start + i * group.num_envs + offset - group.start,
+                    group.player_start + i * group.num_envs + offset - group.start + batch_size)
         for i, port in enumerate(sorted(players[0]))
     }
 
@@ -445,8 +500,11 @@ def _worker_main(
       env.write_current_game(
           game_batch_buffers[index],
           local_reset,
-          env_slice=env_slice,
+          env_slice=slice(offset - group.start, offset - group.start + batch_size),
       )
+      if replay_slots is not None:
+        env.write_replay_inputs(replay_slots[index],
+                                slice(offset - group.start, offset - group.start + batch_size))
       # Notify the parent env that obs have been written
       obs_written_events[index].set()
 
