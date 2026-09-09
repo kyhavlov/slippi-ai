@@ -232,7 +232,7 @@ compiled simulator libraries, or generated experiment data are added to Git.
 
 ## Reproduce the measured high-throughput configuration
 
-On training-host, from `~/git/slippi-ai` with `.venv` activated:
+On training-host, from `/mnt/nvme-data/slippi-ai` with `.venv` activated:
 
 ```bash
 TAG=throughput_repro NUM_ENVS=4096 MICROBATCH_SIZE=4096 \

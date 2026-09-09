@@ -45,14 +45,18 @@
 
 ## Core Workflows
 ### Workload host and Discord priority
+- A verified initial NVMe copy is staged at `/mnt/nvme-data/slippi-ai` on
+  training-host, with the original install retained. Read
+  [migration status and runtime setup](docs/nvme_migration.md) before selecting
+  launch paths or retiring the original directory.
 - Use `/mnt/nvme0/projects/melee-sim-light` for simulator development, sharing
   that checkout with character work instead of creating separate worktrees.
   Its server checkout is `~/git/melee-sim-light-decomp`.
 - Launch long-running workloads in named tmux sessions. Provide the session
   attach command and log path when reporting that a run has started.
 - Run training, evaluation, conversion, and performance workloads on `training-host`
-  in `~/git/slippi-ai`, using its `.venv` environment. Do not run these workloads
-  on the local workstation, except the explicitly authorized local checkpoint
+  in `/mnt/nvme-data/slippi-ai`, using its `.venv` environment. Do not run these
+  workloads on the local workstation, except the explicitly authorized local checkpoint
   league on the 4090s; see `docs/checkpoint_league.md`.
 - Launch workloads through `python scripts/with_discord_priority.py -- COMMAND`.
   It polls `http://127.0.0.1:8765/activity` and pauses the workload process group
@@ -107,6 +111,24 @@
   4. Verify with `python -m pip show peppi-py` (should report 0.8.2).
 
 ## Contribution Practices for LLMs
+### Experiment journal
+- Read [docs/experiment_journal.md](docs/experiment_journal.md) before planning,
+  launching, changing, or interpreting experiments. Keep it updated proactively
+  during relevant work, without waiting for the user to request an entry.
+- Record launches, material configuration changes, results, stops, and decisions
+  in the same work session. Include the hypothesis, baseline, run/checkpoint IDs,
+  important settings, evidence/artifact paths, throughput and Discord pauses when
+  measured, limitations, and the next unresolved question. Date observations;
+  distinguish proposed, implemented, running, completed, and rejected work.
+- Keep measured outcomes, interpretations, and user gameplay observations
+  distinct. Ask targeted questions when the user's gameplay perspective would
+  change a conclusion; do not infer playing strength or variety from loss, KL,
+  entropy, or prediction accuracy alone. Mark missing feedback as unassessed.
+- Preserve negative results and superseded interpretations with dated corrections.
+  Link detailed reports instead of copying raw logs or checkpoints into the journal.
+  Updating this journal does not authorize new runs or training changes.
+
+### General practices
 1. **Start with reconnaissance** – use `find`, `rg`, `python -m compileall` to confirm context before editing.
 2. **Prefer ripgrep** – use `rg` for repo-wide searches; avoid raw `grep -R` so traversals stay fast.
 3. **Favor minimal, well-scoped diffs** – touch smallest module slice; update comments/docstrings sparingly.
@@ -149,6 +171,9 @@
   - add a 'Zelda penalty' for existing as zelda per-frame to incentivize it to switch back to sheik quickly. 
   - Normalize reward between singles/doubles games somehow, not sure exactly how this should work.
 - Native JAX RL now supports mixed 1v1/2v1/2v2 groups and natural endgame starts; see [mixed simulator training](docs/mixed_sim_training.md). The older Dolphin mixed-env plan remains in docs/rl_mixed_envs_plan.md.
+- Native JAX RL can graft a team-win predictor onto existing checkpoints; see
+  [win-probability training](docs/win_probability.md) for actor auxiliary
+  gradients, multi-rollout targets, opening calibration, and optional win advantages.
 
 ## Quick Reference
 - Launch imitation: `./scripts/imitation_doubles.sh --config.dataset.meta_path=data/meta.json`

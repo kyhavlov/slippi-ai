@@ -58,7 +58,7 @@ the local development environment.
 
 ```bash
 ssh training-host
-cd ~/git/slippi-ai
+cd /mnt/nvme-data/slippi-ai
 source .venv/bin/activate
 export PYTHONPATH=.:$HOME/git/melee-sim-light-decomp
 export MSL_DATA_DIR=$HOME/git/melee-sim-light-decomp/data
