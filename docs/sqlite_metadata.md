@@ -148,19 +148,27 @@ sample outputs loaded through the production reader. Replay splitting produced
 On training-host, activate `/mnt/nvme-data/slippi-ai/.venv` and run:
 
 ```bash
-python slippi_db/scripts/summarize_dataset.py \
-  --db data/pretraining_pilot_20260909/metadata.sqlite --top 30
+python -m slippi_db.scripts.summarize_dataset \
+  --db data/pretraining_20260909/metadata.sqlite --top 30 --top-characters 3
 ```
 
 This read-only command prints catalog totals, singles/doubles and outcome counts,
-character coverage, and player-code coverage. Use `--scope eligible` to restrict
+separate singles/doubles character and player-name tables. Player names use
+`nametags.normalize_name(nametags.name_from_metadata(...))`, matching the older
+JSON reports: known aliases merge, unrecognized codes remain codes, and names
+without codes retain the existing netplay-name/offline-tag fallbacks. Use
+`--scope eligible` to restrict
 breakdowns to training-eligible games or `--scope selected` for dataset selection
 and its allowed player indices. Selected coverage precedes the training loader's
-additional global name bans. `--top 0` prints every player code. Catalog totals
+additional global name bans. `--top 0` prints every player name in each mode.
+`--top-characters N` controls the per-player character columns (default 3, 0
+hides them). Each cell shows `CHARACTER (appearances)`. Catalog totals
 always describe the whole database so failures and selection coverage stay visible.
 
-“Replays” counts each game once within a character/code group. “Player
+“Replays” counts each game once within a character/player-name group, after
+combining aliases. “Player
 appearances” counts the matching player slots; two Fox players in one game
 therefore contribute one replay and two appearances to Fox. Groups overlap,
-so their replay counts should not be summed to get the dataset size. Blank codes
-share a `(no code)` row, and fullwidth `＃` is displayed/grouped as `#`.
+so their replay counts should not be summed to get the dataset size. Unidentified
+players share an `(unknown)` row; ranked labels such as “Master Player” remain
+aggregate labels. Fullwidth `＃` is normalized to `#` by the existing naming code.
