@@ -133,7 +133,7 @@
 - Hold Start for exactly one frame during a stock-steal request and force a neutral release on the following frame.
 - Never leave Start held when a stock steal revives the bot immediately.
 - Model gameplay, postgame draining, menu matchmaking, and next-game reset as explicit bounded lifecycle states shared by normal endings, timeouts, sudden death, LRAS, failed matchmaking, and disconnects.
-- Drain lagging old-game frames while holding peers in postgame, advance ready menu workers independently and fairly, and treat transient old-game frames after menu events as postgame data.
+- Consume early menu responses even while gameplay peers are pending. Drain lagging old-game frames while advancing ready menu workers independently; hold only next-game reset frames and treat transient old-game frames after menu events as postgame data.
 - Hold reset frames behind an all-Dolphin barrier, continue menu-timeout accounting while waiting, and resume strict gameplay lockstep only after every Dolphin reaches the new game.
 - Discard old inference at game boundaries, use safe initial controls before fresh inference, and never run policy inference or gameplay actions in menus.
 - Track and expose session liveness, game and menu state, frame progress, lifecycle phase, per-worker waits, and the last actionable error.

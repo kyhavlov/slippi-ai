@@ -712,7 +712,9 @@ class SessionRuntime:
         ready, _ = ray.wait(
             refs, num_returns=len(refs) if wait_for_all else 1, timeout=0.5)
         if wait_for_all:
-            return ready if len(ready) == len(refs) else []
+            # Inspect partial results after the wait expires: an early menu
+            # event must be consumed even if another Dolphin has not returned.
+            return ready
         if ready:
             ready, _ = ray.wait(refs, num_returns=len(refs), timeout=0)
         return ready

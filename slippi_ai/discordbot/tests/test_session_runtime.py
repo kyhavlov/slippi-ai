@@ -114,6 +114,7 @@ class _FakeDolphinWorker:
         self.stopped = False
         self.disconnected = False
         self.menu_only = False
+        self._postgame_peer = None
         self.rematch = threading.Event()
         countdown = tuple(
             DolphinFrame(
@@ -169,6 +170,9 @@ class _FakeDolphinWorker:
         if self.stopped:
             return DolphinFrame(
                 self.bot_slot, True, -10000, False, disconnected=True)
+        if self._postgame_peer is not None and self.index > len(self.first_game):
+            self._postgame_peer.begin_rematch.remote()
+            self._postgame_peer = None
         if self.index >= len(self.first_game):
             while not self.rematch.wait(0.01):
                 if self.stopped or self.disconnected:
@@ -193,6 +197,9 @@ class _FakeDolphinWorker:
     def begin_rematch(self, stay_in_menu=False):
         self.menu_only = stay_in_menu
         self.rematch.set()
+
+    def release_peer_after_menu(self, peer):
+        self._postgame_peer = peer
 
     def disconnect(self):
         self.disconnected = True
@@ -401,6 +408,36 @@ class SessionRuntimeIntegrationTest(unittest.TestCase):
 
     def test_disconnect_with_a_blocked_peer_restarts_the_lobby(self):
         self._assert_recovers('disconnect')
+
+    def test_early_menu_worker_advances_while_peer_finishes_game(self):
+        host = _FakeModelHost.remote()
+        specs = tuple(
+            BotSpec(slot, 'FOX', slot - 1, PlaystyleIntent.default(), 'Cody',
+                    f'/tmp/bot{slot}', 55020 + slot)
+            for slot in (1, 2))
+        model = ModelDescriptor(
+            'model', 'model', '/tmp/model', 1, 21, ('FOX',), ('Cody',), 'Cody')
+        runtime = SessionRuntime(
+            'early-menu-test', 'TEST127',
+            DolphinSettings(Path('/tmp/dolphin'), Path('/tmp/iso'),
+                            (Path('/tmp/bot1'), Path('/tmp/bot2')), Path('/tmp/replays')),
+            specs, model, host, worker_actor_class=_FakeDolphinWorker)
+        try:
+            runtime.start()
+            self._wait_until(lambda: runtime.status()['gameplay_frame'] == 2,
+                             'first game did not reach hold frame')
+            workers = dict(runtime._workers)
+            # The peer cannot finish until the early menu bot consumes its next
+            # frame, just as a short Slippstream menu event precedes input flush.
+            ray.get(workers[1].release_peer_after_menu.remote(workers[2]))
+            ray.get(workers[1].begin_rematch.remote())
+            self._wait_until(lambda: runtime.status()['game_epoch'] == 2,
+                             'early menu event blocked the next game')
+            self.assertIsNone(runtime.status()['last_error'])
+            self.assertEqual(runtime._workers, workers)
+        finally:
+            runtime.stop('test_complete')
+            ray.kill(host)
 
     def test_abandoned_reset_barrier_restarts_even_with_live_menu_frames(self):
         self._assert_recovers('reset_barrier')

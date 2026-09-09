@@ -174,7 +174,7 @@ class MatchCoordinatorTest(unittest.TestCase):
         self.assertEqual(coordinator.game_epoch, 1)
         self.assertEqual(set(transition.gameplay_frames), {1, 2, 3})
 
-    def test_postgame_drains_only_workers_still_in_game(self):
+    def test_postgame_keeps_menu_workers_advancing(self):
         coordinator = MatchCoordinator((1, 2))
         coordinator.accept({
             1: self.frame(1, reset=True, frame=-123),
@@ -185,7 +185,43 @@ class MatchCoordinatorTest(unittest.TestCase):
             2: self.frame(2, frame=100),
         })
         self.assertEqual(coordinator.phase, MatchPhase.POSTGAME_DRAIN)
-        self.assertEqual(transition.advance_slots, (2,))
+        self.assertEqual(transition.advance_slots, (1, 2))
+
+    def test_partial_gameplay_is_held_until_the_batch_is_complete(self):
+        coordinator = MatchCoordinator((1, 2))
+        coordinator.accept({slot: self.frame(slot, reset=True, frame=-123)
+                            for slot in (1, 2)})
+        first = self.frame(1, frame=100)
+        transition = coordinator.accept({1: first})
+        self.assertIsNone(transition.gameplay_frames)
+        self.assertEqual(transition.advance_slots, ())
+        second = self.frame(2, frame=100)
+        transition = coordinator.accept({2: second})
+        self.assertEqual(transition.gameplay_frames, {1: first, 2: second})
+
+    def test_early_menu_drains_old_frames_and_holds_the_next_reset(self):
+        coordinator = MatchCoordinator((1, 2, 3))
+        coordinator.accept({slot: self.frame(slot, reset=True, frame=-123)
+                            for slot in (1, 2, 3)})
+        coordinator.accept({2: self.frame(2, frame=100)})
+        transition = coordinator.accept({1: self.frame(1, menu=True)})
+        self.assertEqual(set(transition.advance_slots), {1, 2})
+        self.assertEqual(coordinator.phase, MatchPhase.POSTGAME_DRAIN)
+        self.assertIsNone(transition.gameplay_frames)
+        reset = self.frame(1, reset=True, frame=-123)
+        transition = coordinator.accept({1: reset})
+        self.assertEqual(transition.advance_slots, ())
+        self.assertEqual(coordinator.phase, MatchPhase.RESET_BARRIER)
+        transition = coordinator.accept({2: self.frame(2, menu=True),
+                                         3: self.frame(3, frame=100)})
+        self.assertEqual(transition.advance_slots, (2, 3))
+        transition = coordinator.accept({2: self.frame(2, reset=True, frame=-123),
+                                         3: self.frame(3, menu=True)})
+        self.assertEqual(transition.advance_slots, (3,))
+        transition = coordinator.accept({3: self.frame(3, reset=True, frame=-123)})
+        self.assertEqual(coordinator.game_epoch, 2)
+        self.assertEqual(set(transition.gameplay_frames), {1, 2, 3})
+        self.assertIs(transition.gameplay_frames[1], reset)
 
 
 class PlaystyleResolutionTest(unittest.TestCase):

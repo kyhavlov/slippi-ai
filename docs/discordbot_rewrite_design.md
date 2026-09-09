@@ -94,7 +94,7 @@ their first action. Menu and game boundaries clear delayed and rollback state.
 | Menu | Advance ready workers independently |
 | Reset barrier | Hold workers at frame -123 until every bot reaches the new game |
 | Gameplay | Collect one frame from every bot and enforce equal finalized frames |
-| Postgame drain | Hold peers already in menus while lagging workers finish the old game |
+| Postgame drain | Advance menu peers while lagging workers finish the old game; hold only next-game reset frames |
 
 Transient old-game frames in menus are drained without inference. A new game
 increments the epoch and starts with safe initial controls. Stock stealing

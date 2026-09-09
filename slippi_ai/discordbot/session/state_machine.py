@@ -38,6 +38,7 @@ class MatchCoordinator:
         self._menu_frames = {slot: 0 for slot in self.bot_slots}
         self._menu_reached: set[int] = set()
         self._reset_frames: dict[int, DolphinFrame] = {}
+        self._gameplay_frames: dict[int, DolphinFrame] = {}
 
     @property
     def wait_for_all(self) -> bool:
@@ -61,48 +62,40 @@ class MatchCoordinator:
             raise ValueError(f'Unknown bot slots: {sorted(unknown)}')
 
         if self.phase == MatchPhase.GAMEPLAY:
-            if set(frames) != set(self.bot_slots):
-                raise ValueError('Gameplay requires one frame from every bot.')
+            if self._gameplay_frames.keys() & frames.keys():
+                raise ValueError('A gameplay-held bot advanced unexpectedly.')
+            self._gameplay_frames.update(frames)
             menu_slots = tuple(
-                slot for slot in self.bot_slots if frames[slot].menu)
+                slot for slot, frame in self._gameplay_frames.items() if frame.menu)
             if not menu_slots:
-                return MatchTransition(gameplay_frames=dict(frames))
+                if len(self._gameplay_frames) != len(self.bot_slots):
+                    return MatchTransition()
+                gameplay = self._gameplay_frames
+                self._gameplay_frames = {}
+                return MatchTransition(gameplay_frames=gameplay)
 
             self.phase = MatchPhase.POSTGAME_DRAIN
             self._menu_reached = set(menu_slots)
             self._menu_frames = {
                 slot: int(slot in self._menu_reached) for slot in self.bot_slots
             }
-            advance = tuple(
-                slot for slot in self.bot_slots if slot not in self._menu_reached)
+            # A menu response can precede the input flush needed for peers to
+            # finish. Keep menu bots moving; hold only the next game's reset.
+            advance = tuple(self._gameplay_frames)
+            self._gameplay_frames.clear()
             if len(self._menu_reached) == len(self.bot_slots):
                 self.phase = MatchPhase.MENU
-                advance = self.bot_slots
             return MatchTransition(
                 advance_slots=advance,
                 entered_menu_slots=menu_slots,
             )
-
-        if self.phase == MatchPhase.POSTGAME_DRAIN:
-            advance = []
-            for slot, frame in frames.items():
-                if slot in self._menu_reached:
-                    raise ValueError(f'Held menu bot {slot} advanced unexpectedly.')
-                if frame.menu:
-                    self._menu_reached.add(slot)
-                    self._menu_frames[slot] += 1
-                else:
-                    advance.append(slot)
-            if len(self._menu_reached) == len(self.bot_slots):
-                self.phase = MatchPhase.MENU
-                advance = list(self.bot_slots)
-            return MatchTransition(advance_slots=tuple(advance))
 
         advance = []
         for slot, frame in frames.items():
             if slot in self._reset_frames:
                 raise ValueError(f'Reset-held bot {slot} advanced unexpectedly.')
             if frame.menu:
+                self._menu_reached.add(slot)
                 self._menu_frames[slot] += 1
                 advance.append(slot)
             elif frame.needs_reset:
@@ -110,6 +103,12 @@ class MatchCoordinator:
                 self.phase = MatchPhase.RESET_BARRIER
             else:
                 advance.append(slot)
+
+        if (
+            self.phase == MatchPhase.POSTGAME_DRAIN
+            and len(self._menu_reached) == len(self.bot_slots)
+        ):
+            self.phase = MatchPhase.MENU
 
         if len(self._reset_frames) != len(self.bot_slots):
             return MatchTransition(advance_slots=tuple(advance))
