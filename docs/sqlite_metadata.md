@@ -142,3 +142,25 @@ The real-replay pilot produced 908 eligible Parquet files (204.1 MB), of which
 907 games retain usable perspectives after existing name filters. Twelve
 sample outputs loaded through the production reader. Replay splitting produced
 817 training games and 90 held-out games with no shared replay hashes.
+
+## Summary command
+
+On training-host, activate `/mnt/nvme-data/slippi-ai/.venv` and run:
+
+```bash
+python slippi_db/scripts/summarize_dataset.py \
+  --db data/pretraining_pilot_20260909/metadata.sqlite --top 30
+```
+
+This read-only command prints catalog totals, singles/doubles and outcome counts,
+character coverage, and player-code coverage. Use `--scope eligible` to restrict
+breakdowns to training-eligible games or `--scope selected` for dataset selection
+and its allowed player indices. Selected coverage precedes the training loader's
+additional global name bans. `--top 0` prints every player code. Catalog totals
+always describe the whole database so failures and selection coverage stay visible.
+
+“Replays” counts each game once within a character/code group. “Player
+appearances” counts the matching player slots; two Fox players in one game
+therefore contribute one replay and two appearances to Fox. Groups overlap,
+so their replay counts should not be summed to get the dataset size. Blank codes
+share a `(no code)` row, and fullwidth `＃` is displayed/grouped as `#`.
