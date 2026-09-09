@@ -97,10 +97,50 @@ output root `data/pretraining_pilot_20260909`. The full run will use
 on pilot compatibility, measured disk projection, and completed raw transfer.
 No IL or RL training is authorized by this preprocessing stage.
 
-Validation: 11 focused metadata/splitting tests pass both locally and in the
-NVMe server environment. They cover transaction rollback, interrupted archive
-resume, content deduplication, indexed player queries, legacy import equivalence,
-selection, and leakage prevention. No tests were skipped. Pilot manifest
-preparation succeeded with exactly 1,000 members. The workload itself has not
-started: Discord's activity endpoint remains unavailable after the reboot, so
-the required wrapper cannot launch it without an explicit offline exception.
+## Pilot completion
+
+The user authorized the CPU-only pilot with Discord offline. The same 1,000
+sampled replay members were retained throughout diagnosis and retry; no new
+replays were added. The first attempt exposed a pre-existing Parquet conversion
+failure: the optional, unset `fod_platforms=()` field was treated as a populated
+named tuple. Serialization now omits empty optional fields, preserving the
+existing replay schema; populated fields still round-trip.
+
+The corrected pass parsed 992 of 1,000 source members. Eight failures comprised
+four unsupported three-player recordings, three truncated/unreadable files,
+and one replay rejected by peppi's frame-order assertion. There were 908
+training-eligible outputs; existing player-name filtering leaves 907 games
+with usable perspectives. Compressed Parquet totals 204,108,345 bytes.
+Twelve sampled files passed the production reader, including singles empty-slot
+checks. The whole-replay split contains 817 training and 90 held-out games.
+
+Outcome checking found that already-eliminated doubles ports stop emitting
+frames. The stricter winner rule now accepts a previously observed zero stock
+count before that disappearance; unexplained missing stocks still yield no
+label. Updating only the affected metadata recovered 377 winners without
+rewriting Parquet. Of the 907 usable games, 806 have resolved outcomes. The
+remaining 101 remain eligible for action imitation with outcome loss masked.
+
+The corrected parsing/selection/sample-validation section took 9.06 seconds
+(excluding interpreter startup and ZIP manifest preparation). The outcome-only
+refresh took another 1.88 seconds. These small-pilot timings are not a measured
+full-dataset throughput claim. No Discord pauses occurred during the explicitly
+authorized offline CPU work.
+
+Fourteen focused schema, outcome, metadata, recovery, selection, and splitting
+tests pass locally and on training-host. The separate metadata-only scaling check
+verified equivalent final contents and measured 128-record updates at 100,000
+rows: pickle rewrite median 265.71 ms; SQLite transaction median 3.33 ms.
+See [metadata storage and measured costs](sqlite_metadata.md).
+
+ZIP directory inventory contains 1,885,396 replay members across 205 archives.
+Applying the sampled compressed-output/input ratios gives a rough Parquet
+planning range of 280–445 GB versus 2.20 TB free. This is not a confidence
+interval: player collections differ, and the sample covers four source strata.
+
+The pilot is complete. Full preprocessing has not been launched; the latest
+user request was to run the pilot and explain the SQLite rework. Prepared full
+launchers and the source snapshot remain available for that next step.
+Local results: `reports/triage/pretraining_readiness_20260909/pilot_result.json`,
+`metadata_scaling_result.json`, and `pilot_metadata.sqlite`. Server originals
+remain in the paths above.

@@ -103,10 +103,19 @@ def compute_winner(game: peppi_py.Game) -> Optional[int]:
     return None
   player_stocks = []
   for port in ports:
-    stocks = port.leader.post.stocks.to_numpy(zero_copy_only=False)
-    if not len(stocks) or stocks[-1] is None or not np.isfinite(stocks[-1]):
+    stock_array = port.leader.post.stocks
+    stocks = stock_array.to_numpy(zero_copy_only=False)
+    if not len(stocks):
       return None
-    player_stocks.append(stocks[-1])
+    last_stock = stocks[-1]
+    if last_stock is None or not np.isfinite(last_stock):
+      # Eliminated ports stop emitting frames. Require an observed zero before
+      # that disappearance; an absent final frame alone is not an elimination.
+      observed = stock_array.drop_null()
+      if not len(observed) or observed[-1].as_py() != 0:
+        return None
+      last_stock = 0
+    player_stocks.append(last_stock)
 
   if game.start.is_teams:
     if len(players) != 4 or any(player.team is None for player in players):

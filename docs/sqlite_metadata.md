@@ -110,12 +110,35 @@ FROM replays WHERE is_training = 0 GROUP BY reason;
 
 The `players.won` value is null when no winner is known. Singles winners are
 indices into the original player array, not controller ports. Doubles winners
-are team colors, which need not be 0 and 1. The parser now requires a normal
-resolved game end and finite final stocks: missing end events, quits, timeouts,
-missing stocks, simultaneous elimination, and invalid team layouts remain
-unresolved. Timeouts are intentionally not adjudicated from percent here.
+are team colors, which need not be 0 and 1. The parser requires a normal resolved game end. Final stocks must be
+known; a port that stops emitting after an observed zero is accepted as
+eliminated. Unexplained missing stocks, missing end events, quits, timeouts,
+simultaneous elimination, and invalid team layouts remain unresolved. Timeouts are intentionally not adjudicated from percent here.
 
 Train/test splitting groups all main-player perspectives and opponent
 permutations by replay MD5. A single game cannot populate both partitions.
 The seeded split is deterministic for a fixed filtered replay set; adding games
 can change membership. `test_ratio=0` explicitly disables the test partition.
+
+
+## Measured update cost
+
+The September 9 metadata-only check updated 128 records in catalogs derived from
+the pilot metadata, without parsing more replays. Five updates per size used
+pickle flush/fsync and SQLite WAL with full synchronization; final metadata
+contents were compared exactly outside the timed section.
+
+| Catalog size | Rewrite pickle, median | Update SQLite, median |
+| --- | ---: | ---: |
+| 1,000 rows | 5.37 ms | 4.29 ms |
+| 100,000 rows | 265.71 ms | 3.33 ms |
+
+The larger test measured about 80× lower update time for this bookkeeping
+operation. Initialization/import and training throughput were not measured by
+that comparison. SQLite still decodes JSON for fields outside its indexes and
+for the player view; flexible SQL does not make every query an indexed lookup.
+
+The real-replay pilot produced 908 eligible Parquet files (204.1 MB), of which
+907 games retain usable perspectives after existing name filters. Twelve
+sample outputs loaded through the production reader. Replay splitting produced
+817 training games and 90 held-out games with no shared replay hashes.

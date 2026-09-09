@@ -172,7 +172,8 @@ class WinnerMetadataTest(unittest.TestCase):
             players=[SimpleNamespace(team=None if teams is None else SimpleNamespace(color=teams[i]))
                      for i in range(len(stocks))]),
         frames=SimpleNamespace(ports=[SimpleNamespace(leader=SimpleNamespace(
-            post=SimpleNamespace(stocks=pa.array([stock])))) for stock in stocks]))
+            post=SimpleNamespace(stocks=pa.array(stock if isinstance(stock, list) else [stock]))))
+            for stock in stocks]))
 
   def test_singles_index_and_doubles_team_color(self):
     self.assertEqual(preprocessing.compute_winner(self.game([0, 2])), 1)
@@ -186,6 +187,12 @@ class WinnerMetadataTest(unittest.TestCase):
                  self.game([1, 0, 0, 0], [0, 0, 0, 1])]:
       with self.subTest(game=game):
         self.assertIsNone(preprocessing.compute_winner(game))
+
+  def test_eliminated_doubles_port_may_stop_emitting_frames(self):
+    self.assertEqual(preprocessing.compute_winner(
+        self.game([[0, None], [0, 0], [1, 1], [0, None]], [0, 0, 2, 2])), 2)
+    self.assertIsNone(preprocessing.compute_winner(
+        self.game([[1, None], [0, 0], [1, 1], [0, None]], [0, 0, 2, 2])))
 
 
 if __name__ == '__main__':

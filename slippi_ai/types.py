@@ -201,9 +201,13 @@ def array_from_nest(val: Nest[np.ndarray]) -> pa.StructArray:
     return val
 
 def array_from_nt(val: Union[tuple, np.ndarray]) -> pa.StructArray:
+  """Serialize present fields; empty tuples mark omitted optional observations."""
   if isinstance(val, tuple):
-    values = [array_from_nt(v) for v in val]
-    return pa.StructArray.from_arrays(values, names=val._fields)
+    fields = [(name, value) for name, value in zip(val._fields, val)
+              if not (isinstance(value, tuple) and not value)]
+    return pa.StructArray.from_arrays(
+        [array_from_nt(value) for _, value in fields],
+        names=[name for name, _ in fields])
   else:
     return val
 

@@ -725,3 +725,35 @@ covered bounded NVMe migration checks; this new pilot/full preprocessing needs
 either a working activity endpoint or a user-authorized offline exception.
 Throughput, disk projection, and real-replay compatibility remain unmeasured
 until the pilot runs; no metadata or training speedup is claimed yet.
+
+
+**Pilot completion update:** the user approved running the CPU pilot with
+Discord offline and requested an explanation of the SQLite design afterward.
+The pilot retained exactly the same 1,000 source members through the retry.
+It exposed and fixed an unset-optional-field Parquet serialization failure,
+then produced 992 successful source parses and 908 eligible files. Existing
+player filters leave 907 usable games, with an 817/90 whole-game split and
+806 resolved outcomes. A follow-up metadata-only correction recognizes ports
+that disappeared after an observed zero stocks, recovering 377 doubles wins
+without rewriting frame files. Fourteen focused tests pass on both machines.
+
+Compressed Parquet occupies 204.1 MB. The corrected parsing/selection/reader
+checks took 9.06 seconds, and the outcome refresh took 1.88 seconds; startup,
+manifest preparation, diagnosis, and the failed initial attempt are excluded
+from those timings. No Discord pauses occurred during the authorized offline
+CPU work. Twelve sample Parquet files passed the production reader.
+
+A separate metadata-only test used synthetic 1,000/100,000-row catalogs derived
+from the sampled metadata; it parsed no additional replays. At 100,000 rows,
+updating 128 records took median 265.71 ms for a durable pickle rewrite versus
+3.33 ms for SQLite (five updates, exact final-content equivalence checked).
+This roughly 80× improvement applies to incremental metadata bookkeeping,
+not the full parser or training. The pilot's initial tiny-store timing included
+different work in each path and should not be used as a comparative benchmark.
+
+The archive directory inventory reports 1,885,396 replay members. A rough disk
+projection is 280–445 GB for compressed Parquet, with 2.20 TB currently free.
+Source heterogeneity limits that estimate. Full preprocessing remains prepared
+but unlaunched at the user's requested pilot/explanation milestone.
+See [the completed readiness audit](pretraining_readiness.md) and
+[SQLite storage and measured costs](sqlite_metadata.md) for details and artifacts.
