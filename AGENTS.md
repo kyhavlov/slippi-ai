@@ -78,6 +78,8 @@
 
 ### 4. Evaluation & Deployment
 - `scripts/eval_doubles.py:1` pits agents vs each other/humans using `DOLPHIN_PATH`/`ISO_PATH`.
+- Evaluation defaults to `platform=auto`, selecting TensorFlow or JAX from the
+  checkpoint's policy parameters. Explicit backend overrides remain available.
 - `scripts/netplay_doubles.py:1` drives live online matches; needs `teams_connect_code` and Slippi user JSON.
 - Match results post to dashboard via `slippi_ai/match_reporting.py:38`; ensure Flask app running (`dashboard/dashboard.py:19`).
 

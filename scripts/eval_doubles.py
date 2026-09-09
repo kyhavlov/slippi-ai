@@ -130,9 +130,10 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
     agent_config.pop('name_change_mode', None)
 
     requested_async_inference = agent_config.pop('async_inference', False)
-    threaded_inference = (
-        str(agent_config.get('platform', 'tf')).lower() == 'tf'
-    )
+    state = eval_lib.load_state(path=path, tag=tag)
+    agent_config['platform'] = eval_lib.resolve_platform(
+        state, agent_config.get('platform', 'auto'))
+    threaded_inference = agent_config['platform'] == 'tf'
     if requested_async_inference:
       logging.info(
           'Fused local eval uses one shared delayed inference worker; '
@@ -142,7 +143,6 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
         PLAYERS[port].value['ai']['name']
         for port in group_ports
     ]
-    state = eval_lib.load_state(path=path, tag=tag)
     agent = eval_lib.build_delayed_agent(
         state=state,
         batch_size=len(group_ports),
@@ -205,8 +205,11 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
 
         with step_timer:
           sample_outputs = agent.step(batched_game, needs_reset)
+        # Decode and select ports on the host before sending scalars to Dolphin.
+        controller_state = utils.map_single_structure(
+            np.asarray, sample_outputs.controller_state)
         decoded = agent.embed_controller.decode(
-            sample_outputs.controller_state)
+            controller_state)
 
         for index, port in enumerate(group_ports):
           controller = dolphin.controllers[port]

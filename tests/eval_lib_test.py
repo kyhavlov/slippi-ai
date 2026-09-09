@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -6,6 +7,38 @@ from slippi_ai import eval_lib
 
 
 class EvalLibTest(unittest.TestCase):
+
+  def test_backend_detection_uses_parameters_not_config_version(self):
+    for version in (1, 2, 5):
+      for params, expected in (({}, 'jax'), ([], 'tf'), ((), 'tf')):
+        with self.subTest(version=version, platform=expected):
+          state = dict(config=dict(version=version, embed={}), state=dict(policy=params))
+          self.assertEqual(eval_lib.resolve_platform(state), expected)
+
+  def test_auto_backend_dispatches_to_matching_agent(self):
+    for params, class_name in (({}, 'JaxDelayedAgent'), ([], 'DelayedAgent')):
+      with self.subTest(class_name=class_name), mock.patch.object(eval_lib, class_name) as agent:
+        result = eval_lib.build_delayed_agent(
+            state=dict(state=dict(policy=params)), console_delay=0, batch_size=1)
+        self.assertIs(result, agent.return_value)
+        agent.assert_called_once()
+
+  def test_explicit_jax_can_still_load_tensorflow_checkpoint(self):
+    with mock.patch.object(eval_lib, 'JaxDelayedAgent') as agent:
+      eval_lib.build_delayed_agent(
+          state=dict(state=dict(policy=[])), console_delay=0, platform='jax')
+      agent.assert_called_once()
+
+  def test_explicit_tensorflow_rejects_jax_before_config_upgrade(self):
+    with self.assertRaisesRegex(ValueError, 'JAX checkpoint requires'):
+      eval_lib.build_delayed_agent(
+          state=dict(state=dict(policy={})), console_delay=0, platform='tf')
+
+  def test_auto_tensorflow_preserves_threaded_worker(self):
+    with mock.patch.object(eval_lib, 'ThreadedDelayedAgent') as agent:
+      eval_lib.build_delayed_agent(
+          state=dict(state=dict(policy=[])), console_delay=0, threaded_inference=True)
+      agent.assert_called_once()
 
   def test_get_name_code_empty_map_defaults_to_zero(self):
     state = dict(name_map={})

@@ -880,6 +880,19 @@ def get_name_from_rl_state(state: dict) -> Optional[list[str]]:
   return names or None
 
 
+def resolve_platform(state: dict, platform: str = 'auto') -> str:
+  platform = str(platform).lower()
+  if platform not in ('auto', 'tf', 'jax'):
+    raise ValueError(f'Unknown inference platform: {platform}')
+  # Matches jax.tf_checkpoint: JAX saves a parameter dict, TF a variable sequence.
+  checkpoint_platform = 'jax' if isinstance(state['state']['policy'], dict) else 'tf'
+  if platform == 'auto':
+    return checkpoint_platform
+  if platform == 'tf' and checkpoint_platform == 'jax':
+    raise ValueError('A JAX checkpoint requires platform="auto" or "jax", not "tf"')
+  return platform
+
+
 def build_delayed_agent(
     state: dict,
     console_delay: int,
@@ -887,7 +900,7 @@ def build_delayed_agent(
     async_inference: bool = False,
     threaded_inference: bool = False,
     sample_temperature: float = 1.0,
-    platform: str = 'tf',
+    platform: str = 'auto',
     jax_param_dtype: str = 'float32',
     **agent_kwargs,
 ) -> tp.Union[
@@ -941,7 +954,7 @@ def build_delayed_agent(
   else:
     name_code = [get_name_code(state, n) for n in name]
 
-  platform = str(platform).lower()
+  platform = resolve_platform(state, platform)
   if platform == 'jax':
     if async_inference or threaded_inference:
       raise ValueError(
@@ -1027,7 +1040,8 @@ class Agent:
       self.name_codes = [0]
     self.name_index = 0
 
-    if agent_kwargs.get('platform') == 'jax' and 'seed' not in agent_kwargs:
+    agent_kwargs['platform'] = resolve_platform(state, agent_kwargs.get('platform', 'auto'))
+    if agent_kwargs['platform'] == 'jax' and 'seed' not in agent_kwargs:
       # Keep same-policy Dolphin evals from sharing the exact sampling stream.
       agent_kwargs['seed'] = self._port - 1
 
@@ -1073,7 +1087,7 @@ class Agent:
     sample_outputs = self._agent.step(game, needs_reset)
     action = sample_outputs.controller_state
     # Note: x.item() can return the wrong dtype, e.g. int instead of uint8.
-    action = utils.map_nt(lambda x: x[0], action)
+    action = utils.map_nt(lambda x: np.asarray(x)[0], action)
     action = self._agent.embed_controller.decode(action)
 
     # Check if the game is over because one team ran out of stocks or timeout
@@ -1144,7 +1158,7 @@ BATCH_AGENT_FLAGS = dict(
         True,
         'Use legacy live-observation baselines for older checkpoints.'),
     name=ff.String(nametags.DEFAULT_NAME, 'Name of the agent.'),
-    platform=ff.Enum('tf', ('tf', 'jax'), 'Inference backend.'),
+    platform=ff.Enum('auto', ('auto', 'tf', 'jax'), 'Inference backend; auto detects the checkpoint format.'),
     jax_param_dtype=ff.Enum(
         'float32',
         ('float32', 'float16', 'bfloat16'),
