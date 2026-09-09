@@ -85,10 +85,10 @@
 - Before connecting to Discord, validate model metadata, GPU availability, Dolphin and ISO paths, bot-account files and connect-code uniqueness, UDP-port availability, and replay-directory writability.
 - Keep active sessions stable when the model catalog is reloaded.
 - Support the existing TensorFlow imitation and RL checkpoint formats, including their configuration-upgrade path.
-- Serve all Discordbot checkpoints through TensorFlow and reject incompatible checkpoint formats before launch.
+- Serve TensorFlow and native JAX checkpoints through their matching backend in the shared GPU host.
 - Serve every checkpoint from one shared GPU process with configurable memory limits and isolated recurrent state per session.
-- Keep TensorFlow and GPU ownership out of Discord and Dolphin processes and admit sessions according to bot identities, session count, and model availability.
-- Load and JIT-compile only the configured default checkpoint in the shared TensorFlow GPU process before Discord login, then load all other checkpoints lazily while the service is idle.
+- Keep TensorFlow, JAX, and GPU ownership out of Discord and Dolphin processes and admit sessions according to bot identities, session count, and model availability.
+- Load and JIT-compile only the configured default checkpoint in the shared GPU process before Discord login, then load all other checkpoints lazily while the service is idle.
 - Retain loaded checkpoints for reuse and permit active-session switching only to checkpoints already resident in the shared GPU process.
 - Never load or compile a cold checkpoint while another session is active because doing so can interrupt real-time inference.
 - Isolate recurrent state, previous actions, and playstyle identity across sessions and bots while rejecting duplicate registrations and exposing per-model batch counters.

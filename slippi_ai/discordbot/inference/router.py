@@ -10,8 +10,8 @@ import ray
 
 from slippi_ai.discordbot.config import ModelSettings
 from slippi_ai.discordbot.domain import ModelDescriptor
-from slippi_ai.discordbot.inference.tensorflow_host import (
-    RemoteTensorFlowModelHost,
+from slippi_ai.discordbot.inference.model_host import (
+    RemoteModelHost,
 )
 
 
@@ -97,9 +97,10 @@ class InferenceRouter:
         if self._host is not None:
             return self._host
         logging.info('discordbot.model_host_start backend=gpu')
-        self._host = RemoteTensorFlowModelHost.options(
+        self._host = RemoteModelHost.options(
             num_cpus=1,
             num_gpus=1,
+            runtime_env={'env_vars': {'JAX_PLATFORMS': 'cuda'}},
         ).remote(
             online_delay_frames=self.online_delay_frames,
             compile=self.settings.compile,

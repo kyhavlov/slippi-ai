@@ -32,12 +32,20 @@ availability, Dolphin and ISO paths, bot identities, UDP allocation, writable
 directories, and token presence. It does not start a model host, compile a
 model, log in to Discord, or begin Dolphin matchmaking.
 
-Normal startup creates one shared TensorFlow GPU process and loads/JIT-compiles
+Normal startup creates one shared GPU process and loads/JIT-compiles
 only the configured default checkpoint before logging in to Discord. Additional
 checkpoints are loaded into the same process only when requested and remain
 available for later sessions and game-boundary switches. Selecting a model with
 `/agent` also loads it immediately when the service is idle. Models are never
 run on CPU.
+
+The host selects TensorFlow or JAX from each checkpoint's saved policy parameters.
+Both backends share the session protocol and fixed maximum batch shape. Each JAX
+session owns its recurrent state, previous controller, and RNG key. JAX uses FP32
+and JIT when `models.compile` is enabled; `models.jit_compile` controls TensorFlow
+XLA compilation. `models.gpu_memory_limit_mb` caps each backend's allocator
+separately, so serving both can use twice that budget plus GPU context overhead.
+JAX preallocation is disabled before GPU initialization.
 
 A cold checkpoint is loaded only when no other session is active. This avoids
 blocking the shared GPU with compilation while an existing game needs real-time
@@ -116,7 +124,7 @@ python -m slippi_ai.discordbot.ctl preflight \
 - `session/frame_pipeline.py` owns finalization and rollback action identity.
 - `session/dolphin_worker.py` owns one Dolphin process and controller hot path.
 - `session/runtime.py` supervises one complete session.
-- `inference/tensorflow_host.py` owns loaded models and per-session recurrent states.
+- `inference/model_host.py` owns loaded models and per-session recurrent states.
 - `inference/shared_memory.py` transports observations and actions.
 - `discord_ui/` translates Discord interactions and renders snapshots.
 - `operations.py` and `ctl.py` provide the local machine-readable control path.

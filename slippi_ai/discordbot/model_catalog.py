@@ -25,7 +25,7 @@ from slippi_ai.discordbot.domain import (
 
 
 DEFAULT_PLAYSTYLE_SENTINEL = '__DEFAULT__'
-METADATA_CACHE_VERSION = 3
+METADATA_CACHE_VERSION = 4
 
 
 class ModelCatalogError(ValueError):
@@ -184,6 +184,8 @@ class _MetadataLoader:
             if isinstance(raw_name_map, Mapping) else {}
         )
         return {
+            'backend': ('jax' if isinstance(state.get('state', {}).get('policy'), dict)
+                        else 'tf'),
             'step': (
                 int(state['step']) if state.get('step') is not None else None
             ),

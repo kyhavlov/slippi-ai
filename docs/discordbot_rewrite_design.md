@@ -12,7 +12,7 @@ This describes the implementation in `slippi_ai/discordbot`. See the
 | Discord process / `ServiceCoordinator` | User preferences, model catalog, account leases, launch tasks, cached status |
 | `SessionRuntime` Ray actor | One lobby's frame loop, game boundaries, model switches, Dolphin recovery |
 | `DolphinWorker` Ray actor, one per bot | Dolphin I/O, menuing, finalized observations, controller output |
-| `TensorFlowModelHost` Ray actor | All resident GPU checkpoints, compiled runners, isolated policy state per session |
+| `ModelHost` Ray actor | All resident GPU checkpoints, compiled runners, isolated policy state per session |
 | Temporary metadata actor | Read checkpoint metadata without importing TensorFlow into Discord |
 
 Ray is the current transport and process manager. Each session has a supervisor
@@ -148,7 +148,7 @@ establish those properties.
 | Size | Location | Opportunity and required evidence |
 | --- | --- | --- |
 | Medium | `inference/router.py` | Resident-model bookkeeping survives GPU actor death. Subsequent launches can reuse a dead handle. Add explicit host invalidation/recreation, with a two-session actor-death test proving a healthy host is never killed for an ordinary session error. |
-| Medium | `inference/tensorflow_host.py` | Every session is padded to the maximum bot count. Benchmark warming exact batch sizes while idle, then serving each session's actual size. Include concurrent 1+2-bot sessions, compilation time, memory, and sampling correctness. No throughput improvement has been measured here. |
+| Medium | `inference/model_host.py` | Every session is padded to the maximum bot count. Benchmark warming exact batch sizes while idle, then serving each session's actual size. Include concurrent 1+2-bot sessions, compilation time, memory, and sampling correctness. No throughput improvement has been measured here. |
 | Medium | `session/runtime.py` | Several policy registration/unregistration calls still wait synchronously, and retired registration references accumulate until teardown. Bound these calls and reap completed retirements, testing cancellation during a model switch and a hung GPU host. |
 | Large | Ray actors and Dolphin construction | A Dolphin can start before its constructor returns readiness. The supervisor cannot yet identify that process if construction then wedges. Establish process ownership before launch, or use per-session OS process containment; test death at each construction stage before relying on forced cleanup. |
 | Large | `session/runtime.py`, `inference/*` | Ray coordinates several RPCs per frame on one machine. A local process/pipe transport could reduce scheduling cost and process count, but must retain independent Dolphin readers, shared GPU inference, bounded slots, and the current overlap. Profile first; replacing Ray without measured headroom and fault-injection coverage would add risk. |

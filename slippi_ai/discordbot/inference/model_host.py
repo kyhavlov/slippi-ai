@@ -1,12 +1,14 @@
-"""TensorFlow model process with per-session recurrent state."""
+"""GPU model process with per-session recurrent state."""
 
 from __future__ import annotations
 
 import dataclasses
 import gc
+import hashlib
 import logging
 import os
 from pathlib import Path
+import subprocess
 import time
 from typing import Any, Optional
 
@@ -28,8 +30,7 @@ class _PolicyState:
     exchange: SharedExchange
     model_key: tuple[Any, ...]
     runner: Any
-    hidden_state: Any
-    previous_controller: Any
+    runtime_state: Any
     name_code: np.ndarray
     actual_batch_size: int
 
@@ -38,9 +39,9 @@ class _PolicyState:
 class _LoadedModel:
     descriptor: ModelDescriptor
     delay_plan: DelayPlan
-    policy: Any
     state: dict[str, Any]
-    runner: Any = None
+    runner: Any
+    warmed: bool = False
     registered_sessions: int = 0
 
 
@@ -60,7 +61,7 @@ def _validate_checkpoint_identity(descriptor: ModelDescriptor) -> None:
             'reload the model catalog before using it.')
 
 
-class TensorFlowModelHost:
+class ModelHost:
     """Owns lazily loaded GPU models and per-session recurrent state."""
 
     def __init__(
@@ -88,10 +89,19 @@ class TensorFlowModelHost:
         self._configure_gpu_limit(gpu_memory_limit_mb)
 
     def _configure_gpu_limit(self, memory_limit_mb: Optional[int]) -> None:
+        os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'false'
         if memory_limit_mb is None:
             return
         if memory_limit_mb <= 0:
             raise ValueError('gpu_memory_limit_mb must be positive.')
+        # Configure JAX before either framework can initialize its GPU client.
+        gpu_id = os.environ.get('CUDA_VISIBLE_DEVICES', '0').split(',')[0]
+        total_mb = float(subprocess.check_output([
+            'nvidia-smi', f'--id={gpu_id}', '--query-gpu=memory.total',
+            '--format=csv,noheader,nounits'], text=True).strip())
+        os.environ['XLA_PYTHON_CLIENT_ALLOCATOR'] = 'bfc'
+        os.environ.pop('XLA_PYTHON_CLIENT_MEM_FRACTION', None)
+        os.environ['XLA_CLIENT_MEM_FRACTION'] = str(memory_limit_mb / total_mb)
         import tensorflow as tf
 
         gpus = tf.config.list_physical_devices('GPU')
@@ -104,7 +114,8 @@ class TensorFlowModelHost:
             tf.config.set_logical_device_configuration(gpu, config)
 
     def load_model(self, descriptor: ModelDescriptor) -> dict[str, Any]:
-        from slippi_ai import eval_lib, saving
+        from slippi_ai import eval_lib
+        from slippi_ai.discordbot.inference.backends import JaxRunner, TensorFlowRunner
 
         if self._closed:
             raise RuntimeError('Model host is closed.')
@@ -117,7 +128,10 @@ class TensorFlowModelHost:
         _validate_checkpoint_identity(descriptor)
         loaded_state = eval_lib.load_state(path=descriptor.path)
         _validate_checkpoint_identity(descriptor)
-        policy = saving.load_policy_from_state(loaded_state)
+        runner_type = (JaxRunner if isinstance(loaded_state['state']['policy'], dict)
+                       else TensorFlowRunner)
+        runner = runner_type(loaded_state, self._maximum_batch_size,
+                             self._sample_temperature, self._compile, self._jit_compile)
         state = {
             key: loaded_state[key]
             for key in ('config', 'name_map', 'rl_config', 'agent_config')
@@ -129,7 +143,7 @@ class TensorFlowModelHost:
             pipeline_frames=1,
         )
         delay_plan.validate()
-        model = _LoadedModel(descriptor, delay_plan, policy, state)
+        model = _LoadedModel(descriptor, delay_plan, state, runner)
         self._models[key] = model
         del loaded_state
         gc.collect()
@@ -147,7 +161,7 @@ class TensorFlowModelHost:
         if model is None:
             self.load_model(descriptor)
             model = self._models[descriptor.checkpoint_key]
-        if model.runner is None:
+        if not model.warmed:
             self._warm_runner(model)
         return self._model_stats(model)
 
@@ -176,21 +190,17 @@ class TensorFlowModelHost:
         if not 1 <= actual_batch_size <= runner_batch_size:
             raise ValueError(
                 f'Batch size {actual_batch_size} is outside 1..{runner_batch_size}.')
-        if model.runner is None:
+        if not model.warmed:
             raise RuntimeError(
                 f'GPU model {request.model.model_id} batch {runner_batch_size} '
                 'was not warmed before use.')
         exchange = SharedExchange.attach(request.exchange)
         try:
-            initial = eval_lib.dummy_sample_outputs(
-                model.policy.controller_embedding,
-                [runner_batch_size],
-            )
+            seed = int.from_bytes(hashlib.sha256(
+                request.policy_session_id.encode()).digest()[:4], 'little')
+            initial = model.runner.initial_state(seed)
             initial_action = self._slice_batch(
-                model.policy.controller_embedding.decode(
-                    initial.controller_state),
-                actual_batch_size,
-            )
+                model.runner.decode(initial), actual_batch_size)
         except BaseException:
             exchange.close()
             raise
@@ -199,8 +209,7 @@ class TensorFlowModelHost:
             exchange=exchange,
             model_key=request.model.checkpoint_key,
             runner=model.runner,
-            hidden_state=model.policy.initial_state(runner_batch_size),
-            previous_controller=initial.controller_state,
+            runtime_state=initial,
             name_code=self._pad_name_codes(
                 name_codes,
                 runner_batch_size,
@@ -218,8 +227,6 @@ class TensorFlowModelHost:
         )
 
     def infer(self, request: InferenceRequest) -> InferenceResult:
-        from slippi_ai import embed, utils
-
         if self._closed:
             raise RuntimeError('Model host is closed.')
         session = self._sessions.get(request.policy_session_id)
@@ -238,8 +245,7 @@ class TensorFlowModelHost:
                 f'batch {session.actual_batch_size}.')
 
         started = time.perf_counter()
-        model = self._models[session.model_key]
-        game = model.policy.embed_game.from_state(observation.value)
+        game = observation.value
         runner_batch_size = len(session.name_code)
         game = self._pad_batch(game, session.actual_batch_size, runner_batch_size)
         if session.actual_batch_size < runner_batch_size:
@@ -250,22 +256,10 @@ class TensorFlowModelHost:
                     dtype=np.bool_,
                 ),
             ))
-        state_action = embed.StateAction(
-            state=game,
-            action=session.previous_controller,
-            name=session.name_code,
-        )
-        outputs, session.hidden_state = session.runner(
-            state_action,
-            session.hidden_state,
-            needs_reset,
-        )
-        session.previous_controller = outputs.controller_state
-        outputs = utils.map_single_structure(lambda value: value.numpy(), outputs)
+        session.runtime_state = session.runner.step(
+            game, session.runtime_state, session.name_code, needs_reset)
         decoded = self._slice_batch(
-            model.policy.controller_embedding.decode(outputs.controller_state),
-            session.actual_batch_size,
-        )
+            session.runner.decode(session.runtime_state), session.actual_batch_size)
         action = session.exchange.action_slots[request.action_slot]
         action.write(decoded)
         action.mark(
@@ -316,30 +310,18 @@ class TensorFlowModelHost:
     def _model_stats(self, model: _LoadedModel) -> dict[str, Any]:
         return {
             'model_id': model.descriptor.model_id,
+            'backend': model.runner.backend,
             'policy_delay_frames': model.descriptor.policy_delay_frames,
             'registered_sessions': model.registered_sessions,
             'compiled_batch_sizes': (
-                [self._maximum_batch_size] if model.runner is not None else []),
+                [self._maximum_batch_size] if model.warmed else []),
         }
 
     def _warm_runner(self, model: _LoadedModel) -> None:
-        from slippi_ai import eval_lib
-
         batch_size = self._maximum_batch_size
-        name_codes = [eval_lib.get_name_code(
-            model.state, model.descriptor.default_playstyle)] * batch_size
-        compile_agent = eval_lib.BasicAgent(
-            policy=model.policy,
-            batch_size=batch_size,
-            name_code=name_codes,
-            sample_kwargs={'temperature': self._sample_temperature},
-            compile=self._compile,
-            jit_compile=self._jit_compile,
-            run_on_cpu=False,
-        )
         started = time.perf_counter()
-        compile_agent.warmup()
-        model.runner = compile_agent._sample
+        model.runner.warmup()
+        model.warmed = True
         logging.info(
             'discordbot.model_compiled model=%s batch=%s seconds=%.3f',
             model.descriptor.model_id,
@@ -368,7 +350,7 @@ class TensorFlowModelHost:
             array = np.asarray(array)
             if array.shape[0] != actual:
                 raise ValueError(
-                    f'Embedded batch leaf has shape {array.shape}; expected '
+                    f'Observation batch leaf has shape {array.shape}; expected '
                     f'leading dimension {actual}.')
             padding = [(0, target - actual), *([(0, 0)] * (array.ndim - 1))]
             return np.pad(array, padding)
@@ -383,7 +365,7 @@ class TensorFlowModelHost:
             lambda array: np.asarray(array)[:batch_size], value)
 
 
-RemoteTensorFlowModelHost = ray.remote(
+RemoteModelHost = ray.remote(
     num_cpus=1,
     max_concurrency=1,
-)(TensorFlowModelHost)
+)(ModelHost)

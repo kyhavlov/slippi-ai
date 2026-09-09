@@ -234,6 +234,12 @@ class PlaystyleResolutionTest(unittest.TestCase):
             supported_playstyles(_MetadataLoader._extract_metadata(metadata)),
             ('Cody', 'Darkatma'))
 
+    def test_metadata_detects_backend_from_parameters(self):
+        for parameters, expected in (((), 'tf'), ({'network': {}}, 'jax')):
+            metadata = _MetadataLoader._extract_metadata(
+                {'state': {'policy': parameters}})
+            self.assertEqual(metadata['backend'], expected)
+
     def test_normalized_metadata_preserves_checkpoint_formats(self):
         for extra, names in (
             ({'name_map': {'Alias': 1, 'Legacy': 0, 'SameCode': 1}},

@@ -19,6 +19,7 @@ def _model_summary(descriptor) -> dict[str, Any]:
         'display_name': descriptor.display_name,
         'path': descriptor.path,
         'checkpoint_step': descriptor.checkpoint_step,
+        'backend': descriptor.metadata.get('backend'),
         'policy_delay_frames': descriptor.policy_delay_frames,
         'supported_characters': descriptor.supported_characters,
         'playstyles': descriptor.playstyles,
