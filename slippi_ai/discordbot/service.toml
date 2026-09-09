@@ -23,13 +23,23 @@ log_types = ["SLIPPI_ONLINE"]
 
 [models]
 directory = "discordbot/models"
-default_model_id = "rl_doubles_d21_v4_latest"
+default_model_id = "rl_doubles_d21_v5_4500"
 gpu_memory_limit_mb = 4096
 compile = true
 jit_compile = true
 sample_temperature = 1.0
 
 [models.character_defaults.rl_doubles_d21_v4_latest]
+MARTH = "Dragunov"
+FOX = "Cody"
+SHEIK = "Darkatma"
+FALCO = "Ralph"
+CPTFALCON = "Amsa"
+PEACH = "Darkatma"
+JIGGLYPUFF = "Darkatma"
+YOSHI = "Amsa"
+
+[models.character_defaults.rl_doubles_d21_v5_4500]
 MARTH = "Dragunov"
 FOX = "Cody"
 SHEIK = "Darkatma"
