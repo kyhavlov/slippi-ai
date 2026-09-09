@@ -39,6 +39,7 @@ if __name__ == '__main__':
         config=CONFIG.value,
         **wandb_kwargs,
     )
+    wandb.config.update(CONFIG.value, allow_val_change=True)
 
     run_lib.run(config)
 

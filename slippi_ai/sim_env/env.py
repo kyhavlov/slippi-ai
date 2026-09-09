@@ -29,7 +29,8 @@ from slippi_ai import dolphin, utils
 from slippi_ai.envs import EnvOutput
 from slippi_ai.sim_env.observations import (
     GameBatchBuffer, copy_controller_slice as _copy_controller_slice,
-    game_for_port, GameBatch, build_trajectory_buffer, TEAM_IDS, write_reward_frames
+    game_for_port, GameBatch, build_trajectory_buffer, TEAM_IDS, write_reward_frames,
+    OUTCOME_DTYPE, write_outcomes,
 )
 from slippi_ai.types import Buttons, Controller, Stick, reify_tuple_type
 
@@ -257,6 +258,12 @@ class SimBatchedEnvironment:
 
   def stop(self):
     self._env.close()
+
+  def write_outcomes(self, output, needs_reset, env_slice=None):
+    if env_slice is None:
+      env_slice = slice(0, self._num_envs)
+    write_outcomes(self._observation_frame, self._last_step_info.terminal,
+                   needs_reset, output, self._num_players, env_slice)
 
   def current_state(self, needs_reset: np.ndarray | None = None) -> EnvOutput:
     needs_reset = np.zeros(self._num_envs, dtype=np.bool_) if needs_reset is None else needs_reset
@@ -579,9 +586,12 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     ]
     self._reward_buffer = np.empty((self._capacity, num_envs * self._num_players),
                                    native_reward.FRAME_DTYPE)
+    self._outcome_buffer = np.empty((self._capacity, num_envs * self._num_players),
+                                    OUTCOME_DTYPE)
     self.write_current_game(
         self._game_batch_buffers[self._write_index], self._needs_reset)
     self.write_reward_data(self._reward_buffer[self._write_index], self._needs_reset)
+    self.write_outcomes(self._outcome_buffer[self._write_index], self._needs_reset)
 
   def pop(self) -> GameBatch:
     self._pushed_minus_popped -= 1
@@ -590,6 +600,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
 
     obs = self._trajectory_buffer.slots[self._read_index]
     self.reward_data = self._reward_buffer[self._read_index]
+    self.outcome = self._outcome_buffer[self._read_index]
     self._read_index = (self._read_index + 1) % self._capacity
     return obs
 
@@ -603,11 +614,13 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     self.write_current_game(
         self._game_batch_buffers[self._write_index], self._needs_reset)
     self.write_reward_data(self._reward_buffer[self._write_index], self._needs_reset)
+    self.write_outcomes(self._outcome_buffer[self._write_index], self._needs_reset)
 
   def peek(self) -> GameBatch:
     if not (self._pushed_minus_popped > 0):
       raise RuntimeError('no observations available')
     self.reward_data = self._reward_buffer[self._read_index]
+    self.outcome = self._outcome_buffer[self._read_index]
     return self._trajectory_buffer.slots[self._read_index]
 
 

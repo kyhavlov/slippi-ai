@@ -17,10 +17,10 @@ from slippi_ai import eval_lib
 from slippi_ai import reward
 from slippi_ai import sim_env
 from slippi_ai import utils
-from slippi_ai.sim_env.observations import build_trajectory_buffer, trajectory_buffer_from_struct
+from slippi_ai.sim_env.observations import OUTCOME_DTYPE, build_trajectory_buffer, trajectory_buffer_from_struct
 from slippi_ai.sim_env.layout import Layout, loss_weights
 from slippi_ai.controller_heads import SampleOutputs
-from slippi_ai.evaluators import Port, Timings, Trajectory
+from slippi_ai.evaluators import GameOutcome, Port, Timings, Trajectory
 from slippi_ai.jax.jax_utils import fast_map, slice_map, jit
 from slippi_ai.policies import Platform
 
@@ -260,6 +260,8 @@ class JaxSimRolloutWorker:
         rollout_length=self._rollout_length + 1)
     self._reward_data = np.empty((self._rollout_length + 1, self._num_players),
                                  native_reward.FRAME_DTYPE)
+    self._outcomes = np.empty((self._rollout_length + 1, self._num_players),
+                              OUTCOME_DTYPE)
 
     # Start env runahead
     for _ in range(self._env_runahead):
@@ -382,6 +384,7 @@ class JaxSimRolloutWorker:
 
       fast_map(np.copyto, state_buffer.slots[t], game_batch)
       np.copyto(self._reward_data[t], self._env.reward_data)
+      np.copyto(self._outcomes[t], self._env.outcome)
       if self._replay_history is not None:
         np.copyto(self._replay_raw[t].view(np.uint8), self._env.replay_frame.view(np.uint8))
 
@@ -475,6 +478,8 @@ class JaxSimRolloutWorker:
             initial_state=initial_state,
             delayed_actions=delayed_actions,
             reward_data=slice_trajectory(self._reward_data),
+            outcome=GameOutcome(*(slice_trajectory(self._outcomes[name])
+                                  for name in GameOutcome._fields)),
         )
         warmup = None
         if self._replay_history is not None:
@@ -513,6 +518,8 @@ class JaxSimRolloutWorker:
               initial_state=slice_map(agent_to_port_slice, initial_state),
               delayed_actions=slice_map(agent_to_port_slice, delayed_actions),
               reward_data=slice_trajectory(self._reward_data),
+              outcome=GameOutcome(*(slice_trajectory(self._outcomes[name])
+                                    for name in GameOutcome._fields)),
           )
 
     timings['trajectory_build'] = time.perf_counter() - build_start

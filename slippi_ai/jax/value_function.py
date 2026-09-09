@@ -3,11 +3,13 @@ import typing as tp
 import jax
 import jax.numpy as jnp
 from flax import nnx
+import optax
 
 from melee.enums import Action
 
 from slippi_ai import data, types, utils
 from slippi_ai.jax import embed, networks, jax_utils, opponent_pooling, rl_lib
+from slippi_ai.jax import win_probability as win_lib
 from slippi_ai.jax.networks import RecurrentState
 
 Array = jax.Array
@@ -36,6 +38,7 @@ class ValueFunction(nnx.Module):
       num_names: int,
       embed_config: embed.EmbedConfig,
       opponent_pooling_config: opponent_pooling.OpponentPoolingConfig | None = None,
+      win_probability: bool = False,
   ):
     self.network = networks.build_embed_network(
         rngs=rngs,
@@ -45,6 +48,11 @@ class ValueFunction(nnx.Module):
         opponent_pooling=opponent_pooling_config,
     )
     self.value_head = nnx.Linear(self.network.output_size, 1, rngs=rngs)
+    if win_probability:
+      self.win_head = nnx.Sequential(
+          nnx.Linear(self.network.output_size, 128, rngs=rngs),
+          jax.nn.relu,
+          nnx.Linear(128, 1, kernel_init=nnx.initializers.zeros_init(), rngs=rngs))
 
   def initial_state(self, batch_size: int, rngs: nnx.Rngs) -> RecurrentState:
     return self.network.initial_state(batch_size, rngs)
@@ -55,6 +63,8 @@ class ValueFunction(nnx.Module):
       initial_state: RecurrentState,
       discount: float,
       discount_on_death: tp.Optional[float] = None,
+      outcome=(),
+      win_config: win_lib.Config | None = None,
   ) -> tp.Tuple[ValueOutputs, RecurrentState]:
     """Computes prediction loss on a batch of frames.
 
@@ -111,6 +121,30 @@ class ValueFunction(nnx.Module):
         'variance': jnp.full(value_loss.shape, value_variance),
         'uev': uev,  # unexplained variance
     }
+
+    if win_config is not None and win_config.enabled:
+      if not outcome:
+        raise ValueError('Win-probability training requires game outcome metadata')
+      features = jnp.concatenate([outputs, last_output[None]], axis=0)
+      stopped = jax.lax.stop_gradient(features)
+      features = stopped + win_config.trunk_gradient_scale * (features - stopped)
+      logits = self.win_head(jnp.asarray(features, jnp.float32)).squeeze(-1)
+      probabilities = jax.nn.sigmoid(logits)
+      labels, known, valid = win_lib.targets(probabilities, outcome, frames.is_resetting)
+      win_loss = optax.sigmoid_binary_cross_entropy(logits[:-1], labels)
+      win_advantages = jnp.where(valid, labels - probabilities[:-1], 0)
+      value_loss = value_loss + win_config.loss_weight * jnp.where(valid, win_loss, 0)
+      if win_config.advantage_weight:
+        advantages = advantages + win_config.advantage_weight * win_advantages
+      metrics['win_probability'] = dict(
+          loss=jnp.where(valid, win_loss, 0),
+          prediction=jnp.where(valid, probabilities[:-1], 0),
+          prediction_squared=jnp.where(valid, jnp.square(probabilities[:-1]), 0),
+          advantage=win_advantages,
+          advantage_squared=jnp.square(win_advantages),
+          valid_fraction=valid.astype(jnp.float32),
+          outcome_target_fraction=known.astype(jnp.float32))
+      metrics['_win_predictions'] = probabilities[:-1]
 
     value_outputs = ValueOutputs(
         returns=value_targets,

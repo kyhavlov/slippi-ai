@@ -36,6 +36,29 @@ def perspective_sources(source: int, num_players: int):
   return (source, teammate, *opponents, *([None] * (2 - len(opponents))))
 
 
+OUTCOME_DTYPE = np.dtype([
+    ('result', np.float32), ('terminal', np.bool_), ('truncated', np.bool_)])
+
+
+def write_outcomes(frame, terminal, needs_reset, output, num_players, env_slice):
+  needs_reset = np.asarray(needs_reset, np.bool_)
+  rows = output.reshape(num_players, -1)[:, env_slice]
+  rows.fill(0)
+  slots = _slots_by_source(frame['slots'], num_players)
+  alive = np.stack([
+      np.logical_or.reduce([slots[source]['stocks'] > 0
+                            for source, team in enumerate(TEAM_IDS[num_players])
+                            if team == target])
+      for target in (0, 1)])
+  # Native max-frame limits are training cutoffs, not observed match results.
+  resolved = terminal['match_ended'].astype(bool) & (alive[0] != alive[1]) & ~needs_reset
+  truncated = terminal['done'].astype(bool) & ~resolved & ~needs_reset
+  for source, row in enumerate(rows):
+    row['result'] = alive[TEAM_IDS[num_players][source]]
+    row['terminal'] = resolved
+    row['truncated'] = truncated
+
+
 def write_reward_frames(frame, handoffs, needs_reset, output, num_players, env_slice):
   """Pack native reward inputs without quantizing percent into model features."""
   rows = output.reshape(num_players, -1)[:, env_slice]

@@ -174,6 +174,7 @@ class ValueFunctionConfig:
   network: dict = _field(networks.default_network_config)
   opponent_pooling: opponent_pooling_lib.OpponentPoolingConfig = _field(
       opponent_pooling_lib.OpponentPoolingConfig)
+  win_probability: bool = False
 
 
 @dataclasses.dataclass
@@ -205,6 +206,7 @@ def value_function_from_config(
       num_names=config.max_names,
       embed_config=config.embed,
       opponent_pooling_config=vf_config.opponent_pooling,
+      win_probability=vf_config.win_probability,
   )
 
 

@@ -13,6 +13,7 @@ from slippi_ai.jax.controller_heads import (
     ControllerType,
 )
 from slippi_ai.jax import embed, networks, jax_utils, opponent_pooling as opponent_pooling_lib
+from slippi_ai.jax import win_probability as win_lib
 from slippi_ai import data, types, utils, policies
 from slippi_ai.types import S
 
@@ -53,11 +54,15 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
       network: networks.StateActionNetwork[ControllerType],
       controller_head: ControllerHead[ControllerType],
       delay: int = 0,
+      win_probability: bool = False,
+      rngs: nnx.Rngs | None = None,
   ):
     self.network = network
     self._controller_head = controller_head
 
     self._delay = delay
+    if win_probability:
+      self.win_head = win_lib.make_head(network.output_size, rngs or nnx.Rngs(0))
 
   @property
   def delay(self) -> int:
@@ -265,5 +270,6 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
 class PolicyConfig:
   train_value_head: bool = True
   delay: int = 0
+  win_probability: bool = False
   opponent_pooling: opponent_pooling_lib.OpponentPoolingConfig = (
       utils.field(opponent_pooling_lib.OpponentPoolingConfig))

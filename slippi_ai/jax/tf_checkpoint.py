@@ -249,6 +249,8 @@ def policy_from_tf_config(
       network=network,
       controller_head=controller_head,
       delay=policy_config.delay,
+      win_probability=policy_config.win_probability,
+      rngs=rngs,
   )
 
 

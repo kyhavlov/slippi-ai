@@ -16,6 +16,7 @@ from slippi_ai import data, reward as reward_lib, utils
 from slippi_ai.evaluators import Trajectory
 from slippi_ai.jax import jax_utils, embed, rl_lib
 from slippi_ai.jax import value_function as vf_lib
+from slippi_ai.jax import win_probability as win_lib
 from slippi_ai.jax.policies import Policy, UnrollOutputs, ControllerType
 from slippi_ai.jax.networks import RecurrentState
 from slippi_ai.jax.agents import DType
@@ -44,6 +45,7 @@ class LearnerConfig:
   value_cost: float = 0.5
   reward_halflife: float = 4  # measured in seconds
   reward: reward_lib.RewardConfig = field(reward_lib.RewardConfig)
+  win_probability: win_lib.Config = field(win_lib.Config)
   ppo: PPOConfig = field(PPOConfig)
   fused: bool = False
 
@@ -182,6 +184,9 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     self.policy = policy
     self.teacher = teacher
     self.value_function = value_function
+    self._policy_win = config.win_probability.enabled and config.win_probability.source == 'policy'
+    if self._policy_win and config.ppo.num_batches % config.win_probability.target_batches:
+      raise ValueError('win_probability.target_batches must divide ppo.num_batches')
 
     self._controller_embedding = policy.controller_head.controller_embedding
 
@@ -248,6 +253,12 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         loss_scale=self._config.value_loss_scale,
         **value_mbkwargs,
     )
+
+    predict_win = jax_utils.microbatch_fn(
+        jax_utils.no_loss(jax_utils.with_compute_dtype(self._predict_win, config.policy_dtype.dtype)),
+        microbatch_size=mbs,
+        input_batch_dims=(_TRAJECTORY_AXES,), output_batch_dims=1)
+    self.predict_win = jax_utils.cached_partial(jax_utils.nnx_jit(predict_win), self.policy)
 
     jit_ppo_epoch = jax_utils.nnx_jit(
         Learner[ControllerType].ppo_epoch,
@@ -326,7 +337,9 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
   ) -> tuple[jax_utils.Loss, Metrics, RecurrentState, Advantage]:
     value_frames = get_frames(trajectory)
     outputs, final_state = value_function.loss(
-        value_frames, initial_state, self.discount)
+        value_frames, initial_state, self.discount,
+        outcome=trajectory.outcome,
+        win_config=None if self._policy_win else self._config.win_probability)
     # b16 metrics are annoying to log and print
     metrics = utils.map_single_structure(
         lambda x: jnp.astype(x, jnp.float32), outputs.metrics)
@@ -336,6 +349,14 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       loss = jnp.where(weight > 0, loss, 0) * weight
       metrics = jax.tree.map(lambda x: jnp.where(weight > 0, x, 0), metrics)
     return loss, metrics, final_state, outputs.advantages
+
+  def _predict_win(self, policy, trajectory):
+    frames = get_delayed_frames(trajectory)
+    initial = jax_utils.cast_floats_to_dtype(
+        trajectory.initial_state, jax_utils.module_dtype(policy))
+    outputs, _ = policy.network.unroll(frames.state_action, frames.is_resetting, initial)
+    predictions = jax.nn.sigmoid(win_lib.logits(policy.win_head, outputs))
+    return jnp.zeros_like(predictions), predictions
 
   def unroll(
       self,
@@ -352,6 +373,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       advantages: jax.Array,
       teacher_logits: ControllerType,
       trajectory: Trajectory,
+      win_targets=(),
   ) -> tp.Tuple[jax_utils.Loss, dict]:
     """Computes policy gradients for one PPO step.
 
@@ -397,9 +419,9 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     policy_dtype = jax_utils.module_dtype(policy)
     initial_state = jax_utils.cast_floats_to_dtype(
         trajectory.initial_state, policy_dtype)
-    policy_outputs = policy.unroll(policy_frames, initial_state)
+    policy_outputs = policy.unroll_with_outputs(policy_frames, initial_state)
     new_logits = policy_outputs.distances.logits
-    new_log_probs = policy_outputs.log_probs
+    new_log_probs = -policy_outputs.imitation_loss
 
     # KL divergences (computed over full output distribution, not just sampled action).
     # Forward KL to teacher: incentivizes refining human actions over covering all of them.
@@ -446,6 +468,21 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       loss *= weight
     metrics = jax.tree.map(lambda x: jnp.where(valid, x, 0), metrics)
     metrics['valid_fraction'] = valid.astype(jnp.float32)
+    if self._policy_win:
+      labels, known, win_valid = jax.tree.map(remove_last, win_targets)
+      if trajectory.loss_weights:
+        win_valid &= remove_last(trajectory.loss_weights.value[:-1]) > 0
+      config = self._config.win_probability
+      logits = win_lib.logits(policy.win_head, policy_outputs.outputs,
+                              config.trunk_gradient_scale)
+      win_loss = optax.sigmoid_binary_cross_entropy(logits, jax.lax.stop_gradient(labels))
+      win_loss = jnp.where(win_valid, win_loss, 0)
+      if trajectory.loss_weights:
+        win_loss *= remove_last(trajectory.loss_weights.value[:-1])
+      loss += config.loss_weight * win_loss
+      metrics['win_probability'] = dict(
+          loss=win_loss, valid_fraction=win_valid.astype(jnp.float32),
+          outcome_target_fraction=(known & win_valid).astype(jnp.float32))
     return loss, metrics
 
   def ppo_epoch(
@@ -453,6 +490,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       advantages: list[jax.Array],
       teacher_logits: list[ControllerType],
       trajectories: list[Trajectory],
+      win_targets=(),
       train: bool = True,
   ) -> dict:
     """One epoch of PPO: accumulate gradients over all trajectories."""
@@ -473,13 +511,15 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         lambda axis, *substructs: jax.tree.map(
             lambda *xs: jnp.concatenate(xs, axis), *substructs),
         _TRAJECTORY_AXES, *trajectories)
+    batched_win_targets = (jax.tree.map(lambda *xs: jnp.concatenate(xs, axis=1), *win_targets)
+                           if win_targets else ())
 
     ppo_loss = jax_utils.with_compute_dtype(
         self.ppo_loss, self._config.policy_dtype.dtype)
 
     mbkwargs = MBKwargs(
         microbatch_size=mbs,
-        input_batch_dims=(_ADVANTAGES_AXIS, _TEACHER_LOGITS_AXIS, _TRAJECTORY_AXES),
+        input_batch_dims=(_ADVANTAGES_AXIS, _TEACHER_LOGITS_AXIS, _TRAJECTORY_AXES, 1),
         output_batch_dims=1,  # metrics are time-major
     )
 
@@ -491,7 +531,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
           self.policy,
           batched_advantages,
           batched_logits,
-          batched_trajectories)
+          batched_trajectories,
+          batched_win_targets)
 
       grads_dict = nnx.to_pure_dict(grads)
       grad_norms = jax.tree.map(jnp.linalg.norm, grads_dict)
@@ -507,7 +548,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       run_ppo = jax_utils.microbatch_fn(
           jax_utils.no_loss(ppo_loss),
           **mbkwargs)
-      (metrics,) = run_ppo(self.policy, batched_advantages, batched_logits, batched_trajectories)
+      (metrics,) = run_ppo(self.policy, batched_advantages, batched_logits,
+                           batched_trajectories, batched_win_targets)
 
     actor_kl = metrics['actor_kl']
     kl_weight = (batched_trajectories.loss_weights.policy[self.policy.delay:-1]
@@ -557,16 +599,53 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     value_state = initial_state.value_function
     advantages: list[Advantage] = []
     value_metrics_list: list[Metrics] = []
+    win_predictions = []
     for trajectory in trajectories:
       metrics, value_state, advantage = train_vf(trajectory, value_state)
+      if self._config.win_probability.enabled and not self._policy_win:
+        win_predictions.append(metrics.pop('_win_predictions'))
       advantages.append(advantage)
       value_metrics_list.append(metrics)
 
     # Keep metrics on device while the policy update is being submitted.
     value_metrics = utils.map_nt(
         lambda *xs: jnp.stack(xs).mean(), *value_metrics_list)
+    if self._config.win_probability.enabled and not self._policy_win:
+      stats = value_metrics['win_probability']
+      valid_fraction = jnp.maximum(stats['valid_fraction'], 1e-8)
+      for key in ('loss', 'prediction', 'prediction_squared', 'advantage',
+                  'advantage_squared', 'outcome_target_fraction'):
+        stats[key] /= valid_fraction
+      stats['prediction_std'] = jnp.sqrt(jnp.maximum(
+          stats.pop('prediction_squared') - stats['prediction'] ** 2, 0))
+      stats['advantage_rms'] = jnp.sqrt(stats.pop('advantage_squared'))
 
     timings['vf'] = time.perf_counter() - start
+
+    win_targets = ()
+    if self._policy_win:
+      start = time.perf_counter()
+      if jit:
+        predictions = [self.predict_win(t)[0] for t in trajectories]
+      else:
+        predict = jax_utils.with_compute_dtype(self._predict_win, self._config.policy_dtype.dtype)
+        predictions = [predict(self.policy, t)[1] for t in trajectories]
+      win_predictions = [p[:-1] for p in predictions]
+      outcomes = [t.outcome for t in trajectories]
+      resets = [t.is_resetting for t in trajectories]
+      win_targets = win_lib.batch_targets(
+          predictions, outcomes, resets, self._config.win_probability.target_batches)
+      short_targets = win_lib.batch_targets(predictions, outcomes, resets, 1)
+      value_metrics['win_probability'] = dict(
+          outcome_target_fraction=jnp.stack([x[1] for x in win_targets]).mean(),
+          one_batch_outcome_target_fraction=jnp.stack([x[1] for x in short_targets]).mean(),
+          prediction=jnp.stack(win_predictions).mean(),
+          prediction_std=jnp.stack(win_predictions).std())
+      if self._config.win_probability.advantage_weight:
+        advantages = [a + self._config.win_probability.advantage_weight *
+                      jnp.where(v, label - p, 0)
+                      for a, p, (label, _, v) in zip(advantages, win_predictions, win_targets)]
+      timings['win_prediction'] = time.perf_counter() - start
 
     # Checkpoint policy state for potential reverting.
     # checkpoint = jax_utils.get_module_state(self.policy)
@@ -577,13 +656,13 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     per_epoch_metrics = []
     for i in range(num_epochs):
       start = time.perf_counter()
-      epoch_metrics = ppo_epoch(advantages, teacher_logits, trajectories, train=True)
+      epoch_metrics = ppo_epoch(advantages, teacher_logits, trajectories, win_targets, train=True)
       per_epoch_metrics.append(epoch_metrics)
       timings[f'ppo_{i}'] = time.perf_counter() - start
 
     # Final eval epoch (no gradient update) to measure post-update KL.
     start = time.perf_counter()
-    final_metrics = ppo_epoch(advantages, teacher_logits, trajectories, train=False)
+    final_metrics = ppo_epoch(advantages, teacher_logits, trajectories, win_targets, train=False)
     per_epoch_metrics.append(final_metrics)
     timings[f'ppo_eval'] = time.perf_counter() - start
 
@@ -592,6 +671,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         post_update=final_metrics,
         value=value_metrics,
     )
+    if self._config.win_probability.enabled:
+      metrics['_win_predictions'] = win_predictions
 
     if jit:
       metrics['timing'] = timings

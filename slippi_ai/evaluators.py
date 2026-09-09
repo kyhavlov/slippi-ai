@@ -29,6 +29,12 @@ class LossWeights(tp.NamedTuple):
   value: np.ndarray   # [T+1, B], observation times
 
 
+class GameOutcome(tp.NamedTuple):
+  result: np.ndarray  # [T+1, B], 1 for a team win, 0 for a loss
+  terminal: np.ndarray  # Actual resolved game ending at this observation
+  truncated: np.ndarray  # Artificial cutoff or unresolved ending
+
+
 # Mimics data.Batch
 class Trajectory(tp.NamedTuple):
   # The [T+1, ...] arrays overlap in time by 1.
@@ -42,6 +48,7 @@ class Trajectory(tp.NamedTuple):
   loss_weights: LossWeights | tuple = ()
   value_actions: tp.Any = ()  # Actual previous inputs during recorded warmup
   reward_data: np.ndarray | tuple = ()  # Native reward frames, before model quantization
+  outcome: GameOutcome | tuple = ()
 
   @classmethod
   def batch(cls, trajectories: list['Trajectory']) -> 'Trajectory':
@@ -63,6 +70,7 @@ class Trajectory(tp.NamedTuple):
         loss_weights=1,
         value_actions=1,
         reward_data=1,
+        outcome=1,
     )
 
 

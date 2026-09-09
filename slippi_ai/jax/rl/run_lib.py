@@ -1,6 +1,7 @@
 """JAX RL training loop — single-agent version."""
 
 import dataclasses
+import copy
 import enum
 import itertools
 import json
@@ -31,6 +32,7 @@ from slippi_ai.jax import jax_utils
 from slippi_ai.jax import train_vf
 from slippi_ai.jax import saving as jax_saving
 from slippi_ai.jax import train_lib
+from slippi_ai.jax import win_probability as win_lib
 from slippi_ai.jax.rl import learner as learner_lib
 from slippi_ai.types import Game
 
@@ -212,6 +214,8 @@ class LearnerManager:
     else:
       batch_size = config.actor.num_envs * (2 if config.opponent.should_train() else 1)
     self._hidden_state = learner.initial_state(batch_size)
+    self.win_calibration = (win_lib.Calibration(batch_size)
+                            if config.learner.win_probability.enabled else None)
 
     self.update_profiler = utils.Profiler(burnin=0)
     self.learner_profiler = utils.Profiler()
@@ -287,6 +291,14 @@ class LearnerManager:
 
       self._hidden_state, metrics = self._learner.ppo(
           trajectories, self._hidden_state, step=step)
+      if self.win_calibration is not None:
+        for trajectory, prediction in zip(trajectories, metrics.pop('_win_predictions')):
+          valid = ~trajectory.is_resetting[1:]
+          if trajectory.loss_weights:
+            valid &= trajectory.loss_weights.value[:-1] > 0
+          self.win_calibration.update(
+              prediction, trajectory.outcome, trajectory.is_resetting, valid,
+              games=trajectory.states)
 
     return trajectories, dict(learner=metrics, actor=actor_metrics)
 
@@ -439,6 +451,18 @@ def run(config: Config):
   # train_policy instead of train_lib but it works in practice.
   pretraining_config = flag_utils.dataclass_from_dict(
       train_lib.Config, rl_state['config'])
+  if pretraining_config.policy.win_probability:
+    config.learner.win_probability.enabled = True
+    config.learner.win_probability.source = 'policy'
+  policy_win = config.learner.win_probability.enabled and config.learner.win_probability.source == 'policy'
+  if config.learner.win_probability.enabled and not policy_win:
+    pretraining_config.value_function.win_probability = True
+  if pretraining_config.value_function.win_probability:
+    config.learner.win_probability.enabled = True
+    if not config.actor.use_sim_envs or config.actor.use_fake_envs:
+      raise ValueError('Win-probability training requires real native simulator outcomes')
+    if not policy_win and 'win_head' not in rl_state['state']['value_function']:
+      logging.info('Grafting a win-probability head; preserving existing parameters and optimizer state')
   value_function = train_lib.value_function_from_config(
       pretraining_config, rngs=nnx.Rngs(0))
 
@@ -447,6 +471,10 @@ def run(config: Config):
       state['config']['policy']['delay'] = config.override_delay
 
   teacher = jax_saving.load_policy_from_state(teacher_state)
+  if policy_win:
+    if not config.actor.use_sim_envs or config.actor.use_fake_envs:
+      raise ValueError('Win-probability training requires real native simulator outcomes')
+    rl_state['config']['policy']['win_probability'] = True
   policy = jax_saving.load_policy_from_state(rl_state)
 
   learner = learner_lib.Learner(
@@ -458,6 +486,9 @@ def run(config: Config):
 
   params = jax.tree.map(jnp.asarray, rl_state['state'])
   learner.restore_from_imitation(params)
+  checkpoint_config = copy.deepcopy(rl_state['config'])
+  checkpoint_config['value_function']['win_probability'] = pretraining_config.value_function.win_probability
+  checkpoint_config['policy']['delay'] = policy.delay
 
   PORT = 1
   ENEMY_PORT = 2
@@ -739,6 +770,12 @@ def run(config: Config):
     extras = dict(
         total_frames=total_frames,
     )
+    if learner_manager.win_calibration is not None:
+      calibration = learner_manager.win_calibration.flush()
+      extras['win_probability'] = calibration
+      with open(os.path.join(expt_dir, 'win_probability.jsonl'), 'a') as f:
+        f.write(json.dumps(dict(step=epoch, time=time.time(), **calibration),
+                           allow_nan=False) + '\n')
 
     metrics = logger.flush(total_steps, extras=extras)
     if metrics is None:
@@ -774,7 +811,7 @@ def run(config: Config):
   def save(step: int, policy_updates: int | None = None):
     combined_state = dict(
         state=learner.get_state(),
-        config=teacher_state['config'],
+        config=checkpoint_config,
         name_map=teacher_state['name_map'],
         step=step,
         rl_config=rl_config_dict,
