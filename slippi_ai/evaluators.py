@@ -41,6 +41,7 @@ class Trajectory(tp.NamedTuple):
   delayed_actions: list[SampleOutputs]  # [D, B]
   loss_weights: LossWeights | tuple = ()
   value_actions: tp.Any = ()  # Actual previous inputs during recorded warmup
+  reward_data: np.ndarray | tuple = ()  # Native reward frames, before model quantization
 
   @classmethod
   def batch(cls, trajectories: list['Trajectory']) -> 'Trajectory':
@@ -61,6 +62,7 @@ class Trajectory(tp.NamedTuple):
         delayed_actions=0,
         loss_weights=1,
         value_actions=1,
+        reward_data=1,
     )
 
 

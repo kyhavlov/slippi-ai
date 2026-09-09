@@ -99,9 +99,14 @@ def update_rewards(
     trajectory: Trajectory,
     reward_config: reward_lib.RewardConfig,
 ) -> Trajectory:
-  rewards = reward_lib.compute_rewards(
-      trajectory.states, **dataclasses.asdict(reward_config))
-  return trajectory._replace(rewards=rewards)
+  if isinstance(trajectory.reward_data, np.ndarray):
+    rewards = reward_lib.native_reward.compute(
+        trajectory.reward_data, **dataclasses.asdict(reward_config))
+  else:
+    rewards = reward_lib.compute_rewards(
+        trajectory.states, is_resetting=trajectory.is_resetting,
+        **dataclasses.asdict(reward_config))
+  return trajectory._replace(rewards=rewards, reward_data=())
 
 class Learner:
   """Implements A2C."""

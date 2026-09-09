@@ -124,10 +124,15 @@ def update_rewards(
     trajectory: Trajectory,
     reward_config: reward_lib.RewardConfig,
 ) -> Trajectory:
-  rewards = reward_lib.compute_rewards(
-      trajectory.states, **dataclasses.asdict(reward_config))
-  rewards = np.where(trajectory.is_resetting[1:], 0.0, rewards)
-  return trajectory._replace(rewards=rewards)
+  if isinstance(trajectory.reward_data, np.ndarray):
+    rewards = reward_lib.native_reward.compute(
+        trajectory.reward_data, **dataclasses.asdict(reward_config))
+  else:
+    rewards = reward_lib.compute_rewards(
+        trajectory.states, is_resetting=trajectory.is_resetting,
+        **dataclasses.asdict(reward_config))
+  # The packed C input is host-only; retain just the scalar rewards for JAX.
+  return trajectory._replace(rewards=rewards, reward_data=())
 
 
 def valid_policy_step_mask(is_resetting: Array, delay: int) -> Array:

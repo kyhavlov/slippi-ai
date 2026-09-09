@@ -22,13 +22,14 @@ import typing as tp
 
 import melee
 import melee_sim
+from melee_sim import reward as native_reward
 import numpy as np
 
 from slippi_ai import dolphin, utils
 from slippi_ai.envs import EnvOutput
 from slippi_ai.sim_env.observations import (
     GameBatchBuffer, copy_controller_slice as _copy_controller_slice,
-    game_for_port, GameBatch, build_trajectory_buffer, TEAM_IDS
+    game_for_port, GameBatch, build_trajectory_buffer, TEAM_IDS, write_reward_frames
 )
 from slippi_ai.types import Buttons, Controller, Stick, reify_tuple_type
 
@@ -241,6 +242,16 @@ class SimBatchedEnvironment:
   def write_replay_inputs(self, output, env_slice=None):
     if self._receiver is not None:
       self._receiver.write_inputs(output, self._last_controllers, env_slice)
+
+  def write_reward_data(self, output, needs_reset, env_slice=None):
+    if env_slice is None:
+      env_slice = slice(0, self._num_envs)
+    handoffs = self._env.buffers.handoff_damage[self._env.t - 1]
+    if self._receiver is not None:
+      handoffs = np.take_along_axis(handoffs, self._receiver.sources, axis=1)
+      handoffs[self._receiver.age <= self._receiver.bank.prefix] = 0
+    write_reward_frames(self._observation_frame, handoffs, needs_reset,
+                        output, self._num_players, env_slice)
 
   def stop(self):
     self._env.close()
@@ -557,8 +568,11 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
         GameBatchBuffer(game_batch, self._num_players)
         for game_batch in self._trajectory_buffer.slots
     ]
+    self._reward_buffer = np.empty((self._capacity, num_envs * self._num_players),
+                                   native_reward.FRAME_DTYPE)
     self.write_current_game(
         self._game_batch_buffers[self._write_index], self._needs_reset)
+    self.write_reward_data(self._reward_buffer[self._write_index], self._needs_reset)
 
   def pop(self) -> GameBatch:
     self._pushed_minus_popped -= 1
@@ -566,6 +580,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
       raise RuntimeError('not enough actions pushed')
 
     obs = self._trajectory_buffer.slots[self._read_index]
+    self.reward_data = self._reward_buffer[self._read_index]
     self._read_index = (self._read_index + 1) % self._capacity
     return obs
 
@@ -578,10 +593,12 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     self._write_index = (self._write_index + 1) % self._capacity
     self.write_current_game(
         self._game_batch_buffers[self._write_index], self._needs_reset)
+    self.write_reward_data(self._reward_buffer[self._write_index], self._needs_reset)
 
   def peek(self) -> GameBatch:
     if not (self._pushed_minus_popped > 0):
       raise RuntimeError('no observations available')
+    self.reward_data = self._reward_buffer[self._read_index]
     return self._trajectory_buffer.slots[self._read_index]
 
 

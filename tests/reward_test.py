@@ -17,13 +17,8 @@ from slippi_ai.types import (
     Player,
     Randall,
     Stick,
-    game_array_to_nt,
 )
 
-try:  # pragma: no cover - import guard mirrors other tests
-  from slippi_db import parse_peppi  # type: ignore
-except ImportError:  # pragma: no cover
-  parse_peppi = None
 
 
 def _zeros_bool(length: int) -> np.ndarray:
@@ -227,7 +222,7 @@ class RewardTest(unittest.TestCase):
     length = 3
     p0 = make_player(
         percent=[0, 0, 0],
-        action=[0, melee.Action.EDGE_CATCHING.value, melee.Action.EDGE_CATCHING.value],
+        action=[0xE, melee.Action.EDGE_CATCHING.value, melee.Action.EDGE_CATCHING.value],
         stocks_left=[4, 4, 4],
         x=[-10.0, -10.0, -10.0],
     )
@@ -556,82 +551,48 @@ class RewardTest(unittest.TestCase):
     self.assertAlmostEqual(unweighted[1], -1.0, places=5)
 
 
-@unittest.skipUnless(parse_peppi is not None, 'peppi_py is required for replay-based tests')
 class RewardReplayTest(unittest.TestCase):
+  """Final Slippi frames around 38 real damage/KO events, with NumPy goldens."""
 
   @classmethod
   def setUpClass(cls):
-    cls._replay_dir = pathlib.Path(__file__).parent / 'data' / 'replays'
+    path = pathlib.Path(__file__).parent / 'data' / 'reward_replay_frames.npz'
+    with np.load(path, allow_pickle=False) as fixture:
+      cls.frames = fixture['frames']
+      cls.expected = fixture['expected_base']
 
-  def _sum_reward_for(self, game: Game, order: tuple[int, int, int, int]) -> float:
-    reordered = Game(
-        p0=getattr(game, f'p{order[0]}'),
-        p1=getattr(game, f'p{order[1]}'),
-        p2=getattr(game, f'p{order[2]}'),
-        p3=getattr(game, f'p{order[3]}'),
-        stage=game.stage,
-        randall_phase=game.randall_phase,
-        randall=game.randall,
-        items=game.items,
-        is_teams=game.is_teams,
-    )
-    rewards = reward.compute_rewards(reordered)
-    return float(np.sum(rewards))
+  def test_real_replay_base_rewards(self):
+    actual = reward.native_reward.compute(self.frames)
+    np.testing.assert_allclose(actual, self.expected, atol=3e-7)
+    self.assertTrue(np.any(actual != 0))
+    np.testing.assert_allclose(
+        reward.native_reward.compute(self.frames, doubles_scale=.25), actual * .25)
 
-  def _load_game(self, filename: str) -> Game:
-    path = self._replay_dir / filename
-    game_struct = parse_peppi.get_slp(str(path))
-    return game_array_to_nt(game_struct)
+  def test_real_replay_team_symmetry_and_components(self):
+    options = dict(approaching_factor=.001, stalling_penalty=.1,
+                   stalling_threshold=50, ledge_grab_penalty=.02)
+    actual, components = reward.native_reward.compute(self.frames, components=True, **options)
+    swapped = self.frames.copy()
+    swapped['players']['team'] = 1 - swapped['players']['team']
+    opposite = reward.native_reward.compute(swapped, **options)
+    np.testing.assert_allclose(actual, -opposite, atol=3e-7)
+    np.testing.assert_allclose(sum(components.values()), actual, atol=3e-7)
+    np.testing.assert_array_equal(components['handoff'], 0)
 
-  def test_real_singles_replay_rewards(self):
-    game = self._load_game('test_singles_game.slp')
-    rewards = reward.compute_rewards(game)
-
-    self.assertEqual(rewards.shape[0], game.p0.percent.shape[0] - 1)
-    self.assertTrue(np.all(np.isfinite(rewards)))
-    self.assertTrue(np.any(rewards != 0))
-
-    scaled = reward.compute_rewards(game, singles_scale=2.0)
-    np.testing.assert_allclose(scaled, rewards * 2.0)
-
-    team_main = self._sum_reward_for(game, (0, 1, 2, 3))
-    team_placeholder = self._sum_reward_for(game, (1, 0, 2, 3))
-    opponent = self._sum_reward_for(game, (2, 3, 0, 1))
-    opponent_placeholder = self._sum_reward_for(game, (3, 2, 0, 1))
-
-    self.assertAlmostEqual(team_main, team_placeholder, places=5)
-    self.assertAlmostEqual(opponent, opponent_placeholder, places=5)
-    self.assertAlmostEqual(team_main, -opponent, places=5)
-    self.assertAlmostEqual(team_main, -4.254157066345215, places=5)
-    self.assertAlmostEqual(opponent, 4.254157066345215, places=5)
-
-  def test_real_doubles_replay_rewards(self):
-    game = self._load_game('test_doubles_game.slp')
-    rewards = reward.compute_rewards(game)
-
-    self.assertEqual(rewards.shape[0], game.p0.percent.shape[0] - 1)
-    self.assertTrue(np.all(np.isfinite(rewards)))
-    self.assertTrue(np.any(rewards != 0))
-
-    scaled = reward.compute_rewards(game, doubles_scale=0.25)
-    np.testing.assert_allclose(scaled, rewards * 0.25)
-
-    team_a = self._sum_reward_for(game, (0, 3, 1, 2))
-    team_a_teammate = self._sum_reward_for(game, (3, 0, 1, 2))
-    team_b = self._sum_reward_for(game, (1, 2, 0, 3))
-    team_b_teammate = self._sum_reward_for(game, (2, 1, 0, 3))
-
-    self.assertAlmostEqual(team_a, team_a_teammate, places=5)
-    self.assertAlmostEqual(team_b, team_b_teammate, places=5)
-    self.assertAlmostEqual(team_a, -team_b, places=5)
-    self.assertAlmostEqual(team_a, -8.381505966186523, places=5)
-    self.assertAlmostEqual(team_b, 8.381505966186523, places=5)
-
-    rewards_with_approach = reward.compute_rewards(
-        game, approaching_factor=0.001)
-    self.assertEqual(rewards_with_approach.shape, rewards.shape)
-    self.assertTrue(np.all(np.isfinite(rewards_with_approach)))
-    self.assertFalse(np.allclose(rewards_with_approach, rewards))
+  def test_preserved_live_shaping_matches_numpy_reference(self):
+    from tests import reward_reference
+    rng = np.random.default_rng(31)
+    length = 64
+    players = [make_player(
+        percent=rng.integers(0, 180, length).tolist(),
+        action=rng.choice([14, 252], length).tolist(), stocks_left=[4] * length,
+        x=rng.uniform(-120, 120, length).tolist(), y=rng.uniform(-60, 130, length).tolist(),
+        invulnerable=(rng.random(length) < .1).tolist()) for _ in range(4)]
+    game = make_game(tuple(players[:2]), tuple(players[2:]), is_teams=True)
+    options = dict(approaching_factor=.001, stalling_penalty=.1,
+                   stalling_threshold=50, ledge_grab_penalty=.02, zelda_penalty=.01)
+    np.testing.assert_allclose(reward.compute_rewards(game, **options),
+                               reward_reference.compute_rewards(game, **options), atol=4e-7)
 
 
 if __name__ == '__main__':

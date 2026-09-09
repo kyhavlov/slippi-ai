@@ -17,6 +17,7 @@ import traceback
 import typing as tp
 
 import melee
+from melee_sim import reward as native_reward
 import numpy as np
 
 from slippi_ai import utils
@@ -224,6 +225,8 @@ class MultiprocessSimEnvironment:
 
     self._misc_owner = SharedArrayOwner()
     self._episode_ids = self._misc_owner.array((self._num_envs,), np.int64)
+    self._reward_buffer = self._misc_owner.array(
+        (self._env_runahead, num_players), native_reward.FRAME_DTYPE)
 
     # Parent sets the target trajectory frame before releasing workers. Workers
     # fill their shard of that frame, then parent marks it current after the
@@ -346,6 +349,7 @@ class MultiprocessSimEnvironment:
     self._wait_obs_written(self._obs_index, clear=True)
 
     game_batch = self._obs_buffer.slots[self._obs_index]
+    self.reward_data = self._reward_buffer[self._obs_index]
     if self._replay_raw is not None:
       self.replay_inputs = self._replay_buffer.slots[self._obs_index]
       self.replay_frame = self._replay_raw[self._obs_index]
@@ -380,6 +384,7 @@ class MultiprocessSimEnvironment:
       raise RuntimeError('no observations available')
     # Don't clear the events so that a subsequent pop() also completes.
     self._wait_obs_written(self._obs_index, clear=False)
+    self.reward_data = self._reward_buffer[self._obs_index]
     if self._replay_raw is not None:
       self.replay_inputs = self._replay_buffer.slots[self._obs_index]
       self.replay_frame = self._replay_raw[self._obs_index]
@@ -460,6 +465,8 @@ def _worker_main(
     assert len(action_written_events) == env_runahead
 
     episode_ids = misc_attacher.array((total_envs,), np.int64)
+    reward_slots = misc_attacher.array(
+        (env_runahead, obs_buffer.slots[0].needs_reset.size), native_reward.FRAME_DTYPE)
     replay_slots = None
     if endgame_bank is not None:
       from slippi_ai.sim_env.endgames import REPLAY_DTYPE, replay_inputs
@@ -502,6 +509,9 @@ def _worker_main(
           local_reset,
           env_slice=slice(offset - group.start, offset - group.start + batch_size),
       )
+      env.write_reward_data(
+          reward_slots[index, group.player_slice], local_reset,
+          slice(offset - group.start, offset - group.start + batch_size))
       if replay_slots is not None:
         env.write_replay_inputs(replay_slots[index],
                                 slice(offset - group.start, offset - group.start + batch_size))

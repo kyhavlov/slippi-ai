@@ -45,6 +45,9 @@
 
 ## Core Workflows
 ### Workload host and Discord priority
+- Use `/mnt/nvme0/projects/melee-sim-light` for simulator development, sharing
+  that checkout with character work instead of creating separate worktrees.
+  Its server checkout is `~/git/melee-sim-light-decomp`.
 - Launch long-running workloads in named tmux sessions. Provide the session
   attach command and log path when reporting that a run has started.
 - Run training, evaluation, conversion, and performance workloads on `training-host`

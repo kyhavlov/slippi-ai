@@ -36,6 +36,35 @@ def perspective_sources(source: int, num_players: int):
   return (source, teammate, *opponents, *([None] * (2 - len(opponents))))
 
 
+def write_reward_frames(frame, handoffs, needs_reset, output, num_players, env_slice):
+  """Pack native reward inputs without quantizing percent into model features."""
+  rows = output.reshape(num_players, -1)[:, env_slice]
+  rows.fill(0)
+  slots = _slots_by_source(frame['slots'], num_players)
+  for source, target in enumerate(rows):
+    target['is_teams'] = frame['is_teams']
+    target['is_resetting'] = needs_reset
+    for native_stage, melee_stage in _SIM_TO_MELEE_STAGE.items():
+      target['edge_x'][frame['stage_id'] == native_stage] = melee.stages.EDGE_POSITION[
+          melee.Stage(melee_stage)]
+    for index, observed_source in enumerate(perspective_sources(source, num_players)):
+      if observed_source is None:
+        if num_players != 3:
+          continue
+        observed_source = 3
+      slot = slots[observed_source]
+      player = target['players'][:, index]
+      for native_field, reward_field in (
+          ('percent', 'percent'), ('pos_x', 'x'), ('pos_y', 'y'),
+          ('action_id', 'action'), ('stocks', 'stocks'),
+          ('invulnerable', 'invulnerable'), ('on_ground', 'on_ground'),
+          ('present', 'present')):
+        player[reward_field] = slot[native_field]
+      player['team'] = index // 2
+      player['is_zelda'] = slot['char_id'] == melee.Character.ZELDA.value
+      player['handoff_damage'] = handoffs[:, observed_source]
+
+
 _SIM_TO_MELEE_STAGE = {
     int(melee_sim.Stage.FOUNTAIN_OF_DREAMS): melee.Stage.FOUNTAIN_OF_DREAMS.value,
     int(melee_sim.Stage.POKEMON_STADIUM): melee.Stage.POKEMON_STADIUM.value,

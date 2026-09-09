@@ -10,6 +10,7 @@ import typing as tp
 import jax
 import jax.numpy as jnp
 import melee
+from melee_sim import reward as native_reward
 import numpy as np
 
 from slippi_ai import eval_lib
@@ -255,6 +256,8 @@ class JaxSimRolloutWorker:
         sim_env.GameBatch,
         batch_size=self._num_players,
         rollout_length=self._rollout_length + 1)
+    self._reward_data = np.empty((self._rollout_length + 1, self._num_players),
+                                 native_reward.FRAME_DTYPE)
 
     # Start env runahead
     for _ in range(self._env_runahead):
@@ -376,6 +379,7 @@ class JaxSimRolloutWorker:
       copy_start = time.perf_counter()
 
       fast_map(np.copyto, state_buffer.slots[t], game_batch)
+      np.copyto(self._reward_data[t], self._env.reward_data)
       if self._replay_history is not None:
         np.copyto(self._replay_raw[t].view(np.uint8), self._env.replay_frame.view(np.uint8))
 
@@ -468,6 +472,7 @@ class JaxSimRolloutWorker:
             is_resetting=states.needs_reset,
             initial_state=initial_state,
             delayed_actions=delayed_actions,
+            reward_data=slice_trajectory(self._reward_data),
         )
         warmup = None
         if self._replay_history is not None:
@@ -505,6 +510,7 @@ class JaxSimRolloutWorker:
               is_resetting=states.needs_reset,
               initial_state=slice_map(agent_to_port_slice, initial_state),
               delayed_actions=slice_map(agent_to_port_slice, delayed_actions),
+              reward_data=slice_trajectory(self._reward_data),
           )
 
     timings['trajectory_build'] = time.perf_counter() - build_start
@@ -512,6 +518,7 @@ class JaxSimRolloutWorker:
 
     mode_stats = {}
     warm_frames = 0
+    damage = handoff_damage = eligible_frames = 0.0
     for group in self.layout.groups:
       warm = (0 if self._replay_history is None else
               int(self._replay_history.time_major.warmup[:num_steps,
@@ -520,9 +527,23 @@ class JaxSimRolloutWorker:
       mode_stats[{2: '1v1', 3: '2v1', 4: '2v2'}[group.num_players]] = dict(
           envs=group.num_envs, inference_players=group.num_envs * group.num_players,
           warmup_fraction=warm / (num_steps * group.num_envs))
+      # One perspective per physical game avoids counting doubles events four times.
+      lanes = slice(group.player_start, group.player_start + group.num_envs)
+      packet = self._reward_data[:, lanes]
+      eligible = ~packet['is_resetting'][1:].astype(bool)
+      if self._replay_history is not None:
+        eligible &= ~self._replay_history.time_major.warmup[1:, lanes]
+      active = (packet['players']['stocks'][:-1] > 0) & eligible[..., None]
+      damage += np.sum(np.maximum(np.diff(packet['players']['percent'], axis=0), 0) * active)
+      handoff_damage += np.sum(packet['players']['handoff_damage'][1:] * active)
+      eligible_frames += np.sum(eligible)
     bank = getattr(self._env, 'endgame_bank', None)
     return trajectories, {
         'modes': mode_stats,
+        'reward': dict(
+            damage_per_game_frame=float(damage / max(eligible_frames, 1)),
+            handoff_damage_per_game_frame=float(handoff_damage / max(eligible_frames, 1)),
+            handoff_damage_fraction=float(handoff_damage / max(damage, 1e-6))),
         'endgames': {} if bank is None else bank.stats(),
         'live_env_fraction': 1 - warm_frames / (num_steps * self._num_envs),
         'timing': timing,

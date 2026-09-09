@@ -5,12 +5,13 @@ environments in one rollout and learner batch:
 
 ```bash
 source .linuxvenv/bin/activate
-MSL_ROOT=/path/to/melee-sim-curriculum-20260905 \
+MSL_ROOT=/mnt/nvme0/projects/melee-sim-light \
 NUM_ENVS=1280 INNER_BATCH_SIZE=64 MICROBATCH_SIZE=1280 \
 SIM_ENV_MIX='1v1:2,2v1:1,2v2:2' ./scripts/rl_decomp_demo.sh
 ```
 
-Use the server's `.venv` when running there. Build the updated native checkout
+On training-host, use the app's `.venv` and set
+`MSL_ROOT=~/git/melee-sim-light-decomp`. Build the updated native checkout
 with `make python-release`; its API must support three-player team matches and
 `EnvBatch.step_and_reset(step_mask=...)` and `PlayerConfig.start_percent`.
 Starting percents expand match configuration from 48 to 52 bytes; rebuild the

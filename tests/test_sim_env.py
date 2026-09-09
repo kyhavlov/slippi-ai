@@ -69,6 +69,7 @@ class SimEnvTest(unittest.TestCase):
       for _ in range(260):
         expected, actual = single.pop(), multi.pop()
         utils.map_nt(np.testing.assert_array_equal, expected, actual)
+        np.testing.assert_array_equal(single.reward_data, multi.reward_data)
         controllers = {port: sim_env.neutral_controllers(4) for port in (1, 2, 3, 4)}
         single.push(controllers)
         multi.push(controllers)

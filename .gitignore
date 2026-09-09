@@ -169,6 +169,10 @@ tmp/
 git
 env.bat
 data/
+!/tests/data/
+/tests/data/*
+!/tests/data/reward_replay_frames.npz
+!/tests/data/reward_replay_frames.md
 *.slp
 !tests/data/replays/test_singles_game.slp
 !tests/data/replays/test_doubles_game.slp

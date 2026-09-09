@@ -1,4 +1,4 @@
-"""Calculate rewards."""
+"""C reward integration and descriptive gameplay statistics."""
 
 import dataclasses
 from typing import Sequence
@@ -6,6 +6,7 @@ from typing import Sequence
 import numpy as np
 
 import melee
+from melee_sim import reward as native_reward
 from slippi_ai.types import Game, Player
 
 def is_dying(player_action: np.ndarray) -> np.ndarray:
@@ -35,10 +36,6 @@ def process_deaths(
   return death_frames
 
 
-def process_deaths_teams(player_action: np.ndarray, percent: np.ndarray) -> np.ndarray:
-  # Backwards-compatible wrapper used by older call sites.
-  return process_deaths(player_action, percent, weight_by_percent=True)
-
 def process_damages(damages: np.ndarray) -> np.ndarray:
   damages = np.asarray(damages, dtype=np.float32)
   return np.maximum(np.diff(damages, axis=0), 0.0)
@@ -54,19 +51,17 @@ def _get_bad_ledge_grabs_multi(
   if not opponents:
     return np.zeros_like(ledge_grabs, dtype=bool)
 
-  center_direction = player.x < 0
-  opponent_directions = [player.x < opponent.x for opponent in opponents]
-  opponents_towards_center = np.logical_and.reduce(
-      [op_dir == center_direction for op_dir in opponent_directions])
-  bad_ledge_grabs = np.logical_and(ledge_grabs, opponents_towards_center[:-1])
-
-  invulnerable = np.zeros_like(player.invulnerable, dtype=bool)
+  active = (player.stocks_left > 0) & ~is_dying(player.action)
+  towards_center = np.ones_like(active)
+  has_opponent = np.zeros_like(active)
+  invulnerable = np.zeros_like(active)
   for opponent in opponents:
-    invulnerable = np.logical_or(invulnerable, opponent.invulnerable)
-
-  bad_ledge_grabs = np.logical_and(
-      bad_ledge_grabs, np.logical_not(invulnerable[:-1]))
-  return bad_ledge_grabs
+    opponent_active = (opponent.stocks_left > 0) & ~is_dying(opponent.action)
+    has_opponent |= opponent_active
+    towards_center &= ~opponent_active | ((player.x < opponent.x) == (player.x < 0))
+    invulnerable |= opponent_active & opponent.invulnerable
+  return (ledge_grabs & active[:-1] & active[1:] & has_opponent[:-1]
+          & towards_center[:-1] & ~invulnerable[:-1])
 
 
 def get_bad_ledge_grabs(player: Player, opponent: Player) -> np.ndarray:
@@ -99,48 +94,11 @@ def compute_approaching_factor(
     player: Player, opponent: Player) -> np.ndarray:
   """Measures how much we are approaching a single opponent on each frame."""
   opp_xy = np.stack([opponent.x, opponent.y], axis=-1)
-  return _compute_approach_core(player, opp_xy)
+  active = (player.stocks_left > 0) & ~is_dying(player.action)
+  opponent_active = (opponent.stocks_left > 0) & ~is_dying(opponent.action)
+  return np.where(active[:-1] & active[1:] & opponent_active[:-1],
+                  _compute_approach_core(player, opp_xy), 0)
 
-
-def compute_approaching_factor_multi(
-    player: Player, opponents: Sequence[Player]) -> np.ndarray:
-  if not opponents:
-    length = player.x.shape[0] - 1
-    return np.zeros(length, dtype=np.float32)
-
-  opponent_x = np.stack(
-      [np.asarray(opponent.x, dtype=np.float32) for opponent in opponents], axis=0)
-  opponent_y = np.stack(
-      [np.asarray(opponent.y, dtype=np.float32) for opponent in opponents], axis=0)
-  opponent_active = np.stack(
-      [np.asarray(opponent.stocks_left) > 0 for opponent in opponents], axis=0)
-
-  active_count = np.sum(opponent_active, axis=0).astype(np.float32)
-  safe_count = np.maximum(active_count, 1.0)
-
-  centroid_x = np.sum(
-      np.where(opponent_active, opponent_x, 0.0), axis=0) / safe_count
-  centroid_y = np.sum(
-      np.where(opponent_active, opponent_y, 0.0), axis=0) / safe_count
-  opp_xy = np.stack([centroid_x, centroid_y], axis=-1)
-
-  approach_factor = _compute_approach_core(player, opp_xy)
-  has_active_opponent = active_count[:-1] > 0
-  approach_factor = np.where(has_active_opponent, approach_factor, 0.0)
-
-  # In doubles, only apply approach shaping when outside the opponent x-range.
-  if len(opponents) >= 2:
-    inf = np.full_like(opponent_x, np.inf, dtype=np.float32)
-    neg_inf = np.full_like(opponent_x, -np.inf, dtype=np.float32)
-    min_x = np.min(np.where(opponent_active, opponent_x, inf), axis=0)
-    max_x = np.max(np.where(opponent_active, opponent_x, neg_inf), axis=0)
-    at_least_two_active = active_count >= 2
-    player_x = np.asarray(player.x, dtype=np.float32)
-    between = np.logical_and(player_x[:-1] >= min_x[:-1], player_x[:-1] <= max_x[:-1])
-    gated = np.logical_and(at_least_two_active[:-1], between)
-    approach_factor = np.where(gated, 0.0, approach_factor)
-
-  return approach_factor.astype(np.float32)
 
 stage_to_edge_x = {
     stage.value: x for stage, x in melee.stages.EDGE_POSITION.items()
@@ -153,7 +111,7 @@ MAX_STALLING_Y = 60
 DEFAULT_STALLING_THRESHOLD = 20
 
 def amount_offstage(player: Player, stage: np.ndarray) -> np.ndarray:
-  stage_xs = get_edge_x(stage[0])
+  stage_xs = get_edge_x(stage)
   dx = np.maximum(np.abs(player.x) - stage_xs, 0)
 
   below = -np.minimum(player.y, 0)
@@ -167,7 +125,8 @@ def is_stalling_offstage(
     stage: np.ndarray,
     threshold: float = DEFAULT_STALLING_THRESHOLD,
 ) -> np.ndarray:
-  return amount_offstage(player, stage) > threshold
+  return ((amount_offstage(player, stage) > threshold)
+          & (player.stocks_left > 0) & ~is_dying(player.action))
 
 def is_aerial_shine(player: Player):
   is_fox = player.character == melee.Character.FOX.value
@@ -198,144 +157,26 @@ class RewardConfig:
   weight_deaths_by_percent: bool = True
 
 
-def _count_active_players(players: Sequence[Player]) -> np.ndarray:
-  # Count before each transition so the eliminating hit still belongs to the
-  # original team. Never reduce over time or unrelated batch lanes.
-  return np.maximum(sum(np.asarray(p.stocks_left)[:-1] > 0 for p in players), 1)
+def reward_frames(game: Game, is_resetting=None) -> np.ndarray:
+  """Pack recorded/model states for the same C kernel used by native rollouts."""
+  shape = np.asarray(game.p0.percent).shape
+  frames = np.zeros(shape, dtype=native_reward.FRAME_DTYPE)
+  stage = np.broadcast_to(np.asarray(game.stage), shape)
+  frames['edge_x'] = get_edge_x(stage)
+  frames['is_teams'] = np.broadcast_to(np.asarray(game.is_teams), shape)
+  if is_resetting is not None:
+    frames['is_resetting'] = is_resetting
+  for i, player in enumerate((game.p0, game.p1, game.p2, game.p3)):
+    dst = frames['players'][..., i]
+    for source, target in (('percent', 'percent'), ('x', 'x'), ('y', 'y'),
+                           ('action', 'action'), ('stocks_left', 'stocks'),
+                           ('invulnerable', 'invulnerable'), ('on_ground', 'on_ground')):
+      dst[target] = getattr(player, source)
+    dst['team'] = i // 2
+    dst['is_zelda'] = player.character == melee.Character.ZELDA.value
+    dst['present'] = 1
+  return frames
 
-
-def _add(total: np.ndarray | None, value: np.ndarray) -> np.ndarray:
-  value = np.asarray(value, dtype=np.float32)
-  if total is None:
-    return value
-  return total + value
-
-
-def _stock_penalties(team: Sequence[Player]) -> np.ndarray:
-  stocks = np.sum(
-      [np.asarray(player.stocks_left, dtype=np.float32) for player in team],
-      axis=0)
-  second_last = np.where(
-      (stocks[:-1] == 2) & (stocks[1:] == 1), 1.5, 0.0).astype(np.float32)
-  last = np.where(
-      (stocks[:-1] == 1) & (stocks[1:] == 0), 3.5, 0.0).astype(np.float32)
-  return second_last + last
-
-
-_ZELDA = melee.Character.ZELDA.value
-
-
-def _zelda_frames(player: Player) -> np.ndarray:
-  characters = np.asarray(player.character)
-  grounded = np.asarray(player.on_ground, dtype=bool)
-  is_grounded_zelda = np.logical_and(characters[1:] == _ZELDA, grounded[1:])
-  return is_grounded_zelda.astype(np.float32)
-
-
-def _team_reward(
-    team: Sequence[Player],
-    opponents: Sequence[Player],
-    stage: np.ndarray,
-    config: RewardConfig,
-) -> np.ndarray:
-  deaths = None
-  damages = None
-  ledges = None
-  stalling = None
-  zelda = None
-  approach = None
-
-  for player in team:
-    percent = player.percent
-    deaths = _add(deaths, process_deaths(
-        player.action,
-        percent if config.weight_deaths_by_percent else None,
-        weight_by_percent=config.weight_deaths_by_percent))
-
-    damages = _add(damages, process_damages(percent))
-
-    ledges = _add(
-        ledges,
-        get_bad_ledge_grabs_team(player, opponents).astype(np.float32))
-
-    stalling = _add(
-        stalling,
-        is_stalling_offstage(
-            player, stage, config.stalling_threshold)[1:].astype(np.float32))
-
-    if config.zelda_penalty:
-      zelda = _add(zelda, _zelda_frames(player))
-
-    if config.approaching_factor:
-      approach = _add(
-          approach, compute_approaching_factor_multi(player, opponents))
-
-  if deaths is None:
-    raise ValueError('Team must include at least one player.')
-
-  # Normalize by the number of meaningful teammates if requested.
-  normalization = (_count_active_players(team)
-                   if config.team_size_normalization else float(len(team)))
-
-  penalty = np.zeros_like(deaths, dtype=np.float32)
-  penalty += deaths
-  penalty += config.damage_ratio * damages
-  penalty += config.ledge_grab_penalty * ledges
-  penalty += (config.stalling_penalty / 60.0) * stalling
-
-  if config.zelda_penalty and zelda is not None:
-    penalty += config.zelda_penalty * zelda
-
-  penalty /= normalization
-
-  reward = -penalty
-  reward -= _stock_penalties(team)
-
-  if config.approaching_factor and approach is not None:
-    reward += (config.approaching_factor * approach) / normalization
-
-  return reward.astype(np.float32)
-
-
-def _broadcast_is_teams(is_teams: np.ndarray, reward_shape: tuple[int, ...]) -> np.ndarray:
-  mode = np.asarray(is_teams, dtype=bool)
-  if mode.ndim == 0:
-    return np.broadcast_to(mode, reward_shape)
-
-  time_dim = reward_shape[0]
-  if mode.shape[0] == time_dim + 1:
-    mode = mode[1:]
-  elif mode.shape[0] != time_dim:
-    raise ValueError(
-        f'is_teams first dimension {mode.shape[0]} does not align with '
-        f'reward time dimension {time_dim}')
-
-  while mode.ndim < len(reward_shape):
-    mode = np.expand_dims(mode, axis=-1)
-
-  return np.broadcast_to(mode, reward_shape)
-
-
-def _apply_mode_scale(
-    rewards: np.ndarray,
-    is_teams: np.ndarray,
-    config: RewardConfig,
-) -> np.ndarray:
-  singles_scale = config.singles_scale
-  doubles_scale = config.doubles_scale
-
-  if singles_scale is None and doubles_scale is None:
-    return rewards
-
-  mode = _broadcast_is_teams(is_teams, rewards.shape)
-
-  if singles_scale is not None:
-    rewards = np.where(mode, rewards, rewards * singles_scale)
-
-  if doubles_scale is not None:
-    rewards = np.where(mode, rewards * doubles_scale, rewards)
-
-  return rewards
 
 def compute_rewards(
     game: Game,
@@ -349,38 +190,23 @@ def compute_rewards(
     singles_scale: float | None = None,
     doubles_scale: float | None = None,
     weight_deaths_by_percent: bool = True,
-) -> np.ndarray:
-  """Compute per-frame rewards for the main team (ports 0/1) vs. opponents."""
+    *,
+    is_resetting=None,
+    components: bool = False,
+):
+  """C reward for ports 0/1 versus 2/3; no extra final-stock bonuses.
 
-  config = RewardConfig(
-      damage_ratio=damage_ratio,
-      ledge_grab_penalty=ledge_grab_penalty,
-      approaching_factor=approaching_factor,
-      stalling_penalty=stalling_penalty,
-      stalling_threshold=stalling_threshold,
-      zelda_penalty=zelda_penalty,
-      team_size_normalization=team_size_normalization,
-      singles_scale=singles_scale,
-      doubles_scale=doubles_scale,
-      weight_deaths_by_percent=weight_deaths_by_percent,
-  )
-
-  stage = np.asarray(game.stage)
-  team1 = (game.p0, game.p1)
-  team2 = (game.p2, game.p3)
-
-  team1_reward = _team_reward(team1, team2, stage, config)
-  team2_reward = _team_reward(team2, team1, stage, config)
-
-  rewards = team1_reward - team2_reward
-  rewards = _apply_mode_scale(rewards, game.is_teams, config)
-
-  rewards = rewards.astype(np.float32)
-
-  if not np.all(np.isfinite(rewards)):
-    raise ValueError('Reward calculation produced non-finite values.')
-
-  return rewards
+  Native rollouts carry separate reward frames with full-precision percent and
+  exact handoff damage. Replay/model states without those events have no inferred
+  handoff bonus. Their available percent precision is preserved when packing.
+  """
+  return native_reward.compute(
+      reward_frames(game, is_resetting), damage_ratio=damage_ratio,
+      ledge_grab_penalty=ledge_grab_penalty, approaching_factor=approaching_factor,
+      stalling_penalty=stalling_penalty, stalling_threshold=stalling_threshold,
+      zelda_penalty=zelda_penalty, team_size_normalization=team_size_normalization,
+      singles_scale=singles_scale, doubles_scale=doubles_scale,
+      weight_deaths_by_percent=weight_deaths_by_percent, components=components)
 
 def ko_diff(game: Game) -> np.ndarray:
   """Team-normalized KO difference without shaping or percent weighting."""
@@ -413,7 +239,7 @@ def team_stats(team: list[Player], opponents: list[Player], stage: np.ndarray) -
   deaths += process_deaths(
       team[1].action, team[1].percent, weight_by_percent=True)
   damages = process_damages(team[0].percent) + process_damages(team[1].percent)
-  ledge_grabs = get_bad_ledge_grabs_team(team[0], opponents) + get_bad_ledge_grabs_team(team[1], opponents)
+  ledge_grabs = get_bad_ledge_grabs_team(team[0], opponents).astype(np.int32) + get_bad_ledge_grabs_team(team[1], opponents).astype(np.int32)
 
   return dict(
       deaths=deaths.mean() * FPM,
@@ -431,25 +257,3 @@ def player_team_stats_from_game(game: Game, player_index: int, teammate_index: i
   opponents = [getattr(game, f'p{opponent_ports[0]}'), getattr(game, f'p{opponent_ports[1]}')]
 
   return team_stats(team, opponents, game.stage)
-
-# TODO: test that the two ways of getting reward yield the same results
-def get_reward(
-    prev_state: melee.GameState,
-    next_state: melee.GameState,
-    own_port: int,
-    opponent_port: int,
-    damage_ratio: float = 0.01,
-) -> float:
-  """Reward implemented directly on gamestates."""
-
-  def player_reward(port: int):
-    players = [prev_state.players[port], next_state.players[port]]
-    actions = np.array([p.action for p in players])
-    percents = np.array([p.percent for p in players])
-    deaths = process_deaths(
-        actions, percents, weight_by_percent=True).astype(np.float32).item()
-
-    damage = damage_ratio * process_damages(percents).item()
-    return - (deaths + damage)
-
-  return player_reward(own_port) - player_reward(opponent_port)

@@ -1,0 +1,95 @@
+import unittest
+
+import numpy as np
+from melee_sim import dtypes, reward as native_reward
+
+from slippi_ai import reward, utils
+from slippi_ai.evaluators import Trajectory
+from slippi_ai.jax.rl.learner import update_rewards
+from slippi_ai.sim_env.observations import (
+    TEAM_IDS, build_trajectory_buffer, perspective_sources, write_reward_frames,
+)
+from slippi_ai.types import Game
+
+
+class RewardMetadataTest(unittest.TestCase):
+  def test_native_perspectives_preserve_fractional_damage_and_handoffs(self):
+    for count in (2, 3, 4):
+      with self.subTest(players=count):
+        frame = np.zeros(2, dtypes.gamestate_dtype())
+        frame['stage_id'] = [32, 8]
+        frame['is_teams'] = count != 2
+        slots = frame['slots'][:, :count]
+        slots['source_player'] = np.arange(count)
+        slots['present'] = 1
+        slots['stocks'] = 4
+        slots['action_id'] = 14
+        slots['percent'] = np.arange(count) + .75
+        slots['team_id'] = TEAM_IDS[count]
+        handoffs = np.tile(np.arange(4) + .25, (2, 1))
+        out = np.empty(2 * count, native_reward.FRAME_DTYPE)
+        write_reward_frames(frame, handoffs, [False, True], out, count, slice(0, 2))
+        for source in range(count):
+          rows = out[source * 2:source * 2 + 2]
+          np.testing.assert_array_equal(rows['is_resetting'], [0, 1])
+          self.assertAlmostEqual(float(rows['edge_x'][0]), 88.47355, places=4)
+          self.assertAlmostEqual(float(rows['edge_x'][1]), 58.907848, places=4)
+          for slot, identity in enumerate(perspective_sources(source, count)):
+            player = rows['players'][:, slot]
+            if identity is None:
+              np.testing.assert_array_equal(player['stocks'], 0)
+            else:
+              np.testing.assert_array_equal(player['percent'], identity + .75)
+              np.testing.assert_array_equal(player['handoff_damage'], identity + .25)
+              np.testing.assert_array_equal(player['team'], slot // 2)
+
+  def test_worker_shard_does_not_touch_other_lanes(self):
+    frame = np.zeros(2, dtypes.gamestate_dtype())
+    frame['stage_id'] = 32
+    frame['is_teams'] = 1
+    frame['slots']['source_player'] = np.arange(4)
+    frame['slots']['present'] = 1
+    frame['slots']['stocks'] = 4
+    frame['slots']['action_id'] = 14
+    out = np.zeros(24, native_reward.FRAME_DTYPE)
+    out['edge_x'] = -123
+    write_reward_frames(frame, np.zeros((2, 4)), np.zeros(2, bool), out, 4, slice(2, 4))
+    edges = out['edge_x'].reshape(4, 6)
+    np.testing.assert_array_equal(edges[:, [0, 1, 4, 5]], -123)
+    np.testing.assert_allclose(edges[:, 2:4], 88.47355)
+
+  def test_learner_uses_native_precision_and_discards_host_packet(self):
+    game = build_trajectory_buffer(Game, 1, 2).time_major
+    utils.map_nt(lambda x: x.fill(0), game)
+    for player in (game.p0, game.p2):
+      player.stocks_left[:] = 4
+      player.action[:] = 14
+    game.p2.percent[1] = 1
+    packet = reward.reward_frames(game)
+    packet['players']['percent'][1, :, 2] = 1.75
+    packet['players']['handoff_damage'][1, :, 2] = 1.75
+    trajectory = Trajectory(
+        states=game, name=np.zeros((2, 1), np.int32), actions=(),
+        rewards=np.zeros((1, 1), np.float32), is_resetting=np.zeros((2, 1), bool),
+        initial_state=(), delayed_actions=[], reward_data=packet)
+    updated = update_rewards(trajectory, reward.RewardConfig())
+    np.testing.assert_allclose(updated.rewards, [[.035]])
+    self.assertEqual(updated.reward_data, ())
+    np.testing.assert_array_equal(game.p2.percent, [[0], [1]])
+
+  def test_native_and_recorded_inputs_share_kernel(self):
+    game = build_trajectory_buffer(Game, 2, 3).time_major
+    utils.map_nt(lambda x: x.fill(0), game)
+    for player in (game.p0, game.p1, game.p2, game.p3):
+      player.stocks_left[:] = 4
+      player.action[:] = 14
+    game.stage[:] = 25
+    game.is_teams[:] = True
+    game.p2.percent[:, 0] = [0, 20, 30]
+    game.p0.percent[:, 1] = [0, 10, 20]
+    packet = reward.reward_frames(game)
+    np.testing.assert_array_equal(native_reward.compute(packet), reward.compute_rewards(game))
+
+
+if __name__ == '__main__':
+  unittest.main()
