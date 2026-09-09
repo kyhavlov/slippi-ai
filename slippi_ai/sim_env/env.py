@@ -86,11 +86,13 @@ class SimBatchedEnvironment:
       stocks: int = 4,
       endgame_bank=None,
       action_delay: int = 0,
+      collect_combat_stats: bool = False,
   ):
     self._num_envs = num_envs
     self._frame_buffer_length = frame_buffer_length
     self._max_frame_id = max_frame_id
     self._fake = fake
+    self._collect_combat_stats = collect_combat_stats
     self.num_steps = 1
 
     if players is None:
@@ -417,6 +419,7 @@ class SimBatchedEnvironment:
     done_ids = np.flatnonzero(terminal['done'])
     if done_ids.size == 0:
       return
+    combat = self._env.combat_stats() if self._collect_combat_stats else None
     slots = [_slot_for_source(frame['slots'], source)
              for source in range(self._num_players)]
     team_ids = TEAM_IDS[self._num_players]
@@ -455,6 +458,10 @@ class SimBatchedEnvironment:
           'stockout': bool(terminal_row['stockout']),
           'max_frame_reached': bool(terminal_row['max_frame_reached']),
       })
+      if combat is not None:
+        self._completed_games[-1]['combat'] = [
+            {name: player[name].item() for name in combat.dtype.names}
+            for player in combat[env_id, :self._num_players]]
 
 class CompatSimBatchedEnvironment(SimBatchedEnvironment):
   """Presents an interface compatible with slippi_ai.envs.BatchedEnvironment"""
@@ -536,6 +543,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
       endgame_bank=None,
       action_delay: int = 0,
       runahead: int = 0,  # number of extra actions that can be pushed
+      collect_combat_stats: bool = False,
   ):
     super().__init__(
         num_envs=num_envs,
@@ -550,6 +558,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
         stocks=stocks,
         endgame_bank=endgame_bank,
         action_delay=action_delay,
+        collect_combat_stats=collect_combat_stats,
     )
 
     self._needs_reset = np.ones(self._num_envs, dtype=np.bool_)

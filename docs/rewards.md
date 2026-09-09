@@ -109,3 +109,21 @@ python -m unittest discover -s /mnt/nvme0/projects/melee-sim-light/tests -p test
 
 Detailed audit, probes, and server logs are under
 `reports/triage/reward_audit_20260907/` (ignored local evidence).
+
+## Long-run checkpoints
+
+`config.runtime.save_interval` refreshes `latest.pkl` on a wall-clock schedule.
+`config.runtime.save_every_policy_updates` additionally retains
+`policy_000500.pkl`, `policy_001000.pkl`, etc. at the requested optimizer-update
+interval, excluding zero-learning-rate optimizer burnin. Both writes are atomic.
+With multiple PPO epochs, numbered saves occur after the learner loop that crosses
+the interval; the filename records the actual update count. Checkpoint `step`
+records the next learner loop so resuming does not repeat a completed burnin step.
+
+The 2026-09-07 real run uses 500-update retention, five-minute latest saves, and
+50,000 policy updates. Its one PPO epoch requires 50,000 regular learner loops,
+plus eight critic and eight policy-optimizer burnin loops. Its launcher subtracts
+the saved loop count on restart because `runtime.max_step` counts additional
+loops per invocation. The run starts fresh from v21 imitation, keeps the baseline
+2,560-env 40% singles/60% doubles layout, and restores Yoshi to v21's eight-character
+pool. Launch artifacts live in `reports/triage/v21_rewards_20260907/` on training-host.

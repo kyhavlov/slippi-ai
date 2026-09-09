@@ -1,0 +1,174 @@
+# On-demand checkpoint league
+
+`scripts/checkpoint_league.py` schedules a fixed number of doubles games between
+two immutable checkpoints, using `scripts/run_evaluator.py` for simulation and
+inference. Both teammates use the same checkpoint. The default is 128 games,
+split across the local workstation's two 4090s. training-host can keep training.
+Both model/team assignments are batched together in one pass. Set `--num-envs`
+to the games per GPU to put the entire comparison in flight at once.
+
+The persistent bank is `reports/checkpoint_league/league.sqlite3`. It contains
+registered models, evaluation jobs, individual games, and TrueSkill ratings.
+Raw evaluator JSON, worker logs, configuration, and summaries live under
+`reports/checkpoint_league/runs/<run-id>/`. These generated files are ignored by
+Git; preserve the bank directory when cleaning local reports.
+
+## Run a comparison
+
+Use `.linuxvenv`, the canonical simulator checkout, and a current native build:
+
+```bash
+source .linuxvenv/bin/activate
+export PYTHONPATH=.
+export MSL_DATA_DIR=/mnt/nvme0/projects/melee-sim-light/data
+export MSL_CORE_LIBRARY=/mnt/nvme0/projects/melee-sim-light/build/melee_core/python-release/libmelee_core.so
+```
+
+After changing simulator code, build with `make -j16 python-release` in the
+simulator checkout. The league copies that library into its artifact directory
+and records its SHA-256, the raw data digest, Python source digest, package
+versions, character/stage pools, and policy settings. A different evaluation
+protocol gets separate ratings so incompatible measurements are not pooled.
+
+Register additional archived checkpoints by path (registration hashes the file):
+
+```bash
+python scripts/checkpoint_league.py add /path/to/policy_004000.pkl --label=v21-step4000 --step=4000
+python scripts/checkpoint_league.py models
+```
+
+The imitation model is registered as `imitation-v21`, with RL step zero.
+`latest.pkl` is rejected. Archive labels are for convenience; model identity is
+the checkpoint's content hash.
+
+Run the next comparison in a named tmux session. The local evaluation exception
+retains the repository's Discord priority guard. With the activity endpoint on
+training-host, forward it locally once:
+
+```bash
+ssh -f -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:127.0.0.1:8765 training-host
+tmux new -s checkpoint-league
+```
+
+Inside that session, with the environment above activated:
+
+```bash
+python scripts/with_discord_priority.py --status-url=http://127.0.0.1:18765/activity -- \
+  python scripts/checkpoint_league.py run imitation-v21 v21-step4000 --games=128 --gpus=0,1
+```
+
+Paths can also be supplied directly to `run`, using `--label-a`, `--label-b`,
+`--step-a`, and `--step-b` to register them. A fresh seed is chosen when omitted;
+use `--seed` to make a job reproducible. Repeating the same scheduled comparison
+with the same seed reuses its existing job instead of double-counting evidence.
+
+For larger samples with randomized name conditioning, the following runs all
+512 games in one batch on GPU 0. An independent pairing can run on GPU 1 at the
+same time. Use the same priority guard around these workload commands:
+
+```bash
+python scripts/checkpoint_league.py run v21-step3000 v21-step3500 \
+  --games=512 --gpus=0 --num-envs=512 --inner-batch-size=64 \
+  --name-pool='Master Player,Cody,Dragunov,Darkatma,Tempo,Ralph,xRunRiot,Amsa'
+```
+
+Name choices are balanced and shuffled independently per physical port and
+independently of characters. A game's names remain fixed throughout that game.
+The same character/stage/name assignment appears under both model/team
+assignments, with independently seeded native environments. Per-game `names`
+are retained in the raw records for auditing. Name pools are part of the
+evaluation profile, so fixed-name and randomized-name ratings stay separate.
+
+`resume <run-id>` restarts an interrupted job and reuses completed shard JSON.
+Incomplete jobs do not update ratings. Completed games and ratings are committed
+together, and completing the same job again is idempotent. Resume requires the
+original evaluation source and pinned library; changed code needs a new job.
+
+## Query the bank
+
+Queries and registration do not launch GPU workloads:
+
+```bash
+python scripts/checkpoint_league.py rankings
+python scripts/checkpoint_league.py runs
+python scripts/checkpoint_league.py query "SELECT label, policy_step FROM models ORDER BY policy_step"
+```
+
+The `model_games` view exposes one row per model per game: `profile`, `created`,
+`run_id`, `game_no`, `model_id`, `opponent_id`, `stage`, `won`, `tied`, and `stats`
+(JSON with native counters). For example, wins and punish size against the base
+imitation opponent:
+
+```bash
+python scripts/checkpoint_league.py query "
+SELECT g.profile, m.label, m.policy_step, count(*) AS games, avg(g.won) AS win_rate,
+  sum(json_extract(g.stats, '$.punish_damage')) /
+    nullif(sum(json_extract(g.stats, '$.punishes')), 0) AS damage_per_punish
+FROM model_games g
+JOIN models m ON m.id = g.model_id
+JOIN models opponent ON opponent.id = g.opponent_id
+WHERE opponent.label = 'imitation-v21'
+GROUP BY g.profile, m.id ORDER BY m.policy_step"
+```
+
+`query` opens SQLite in read-only mode. The underlying `games.record` JSON keeps
+the evaluator's complete game record, including characters, stocks, timeout
+status, team assignment, and each victim's counters.
+
+## Evaluation and metric definitions
+
+Defaults: four stocks, eight-minute cap, the run's eight-character pool (Fox,
+Falco, Sheik, Marth, Falcon, Peach, Puff, Yoshi), all six supported stages,
+stochastic FP16 JAX inference, and `Master Player` name conditioning for both
+models. Character counts are balanced per port; stage counts are approximately
+equal. Every initial layout is evaluated with both model/team assignments.
+`--name-pool` replaces the fixed name with the balanced random schedule above.
+Game quotas are per lane, so short games do not get overrepresented.
+
+Timeouts use the existing evaluator's remaining-team-stocks, then living-team-
+percent comparison; an exact tie remains a draw. Reports retain timeout counts.
+Win-rate intervals are the existing nominal game-level Wilson 95% intervals;
+the paired layout structure can correlate outcomes.
+
+TrueSkill treats a checkpoint controlling two teammates as one competitor,
+uses `tau=0` because checkpoints do not change, and permits draws with probability
+`.01`. Ratings use match outcomes only. Recorded games are deterministically
+shuffled within each job before rating updates to avoid completion-order bias.
+Ratings are rebuilt from retained games; mean, sigma, and conservative
+`mu - 3*sigma` are all available. Compare within a profile, and keep fixed-opponent
+win rates alongside ratings as the pool grows.
+
+Native damage hooks collect exact accepted damage, including throws, pummels,
+and fighter-owned projectiles. Counters are indexed by the damaged player and
+converted to offensive team totals when importing results. Nana damage remains
+outside these player-percent metrics, as in the reward calculation.
+
+- **Punish:** enemy damage during uninterrupted hitstun, capture, or forced
+  grab-release recovery. Actionability or friendly-fire interruption ends it;
+  death ends it with a kill conversion. This is a strict control sequence and
+  does not include subsequent tech chases after an actionable gap.
+- **Damage per punish:** completed-punish damage divided by completed punishes.
+- **Passes per punish:** accepted damaging handoffs in completed punishes divided
+  by completed punishes. Handoffs follow reward semantics, including a teammate
+  hitting someone set up by a grab; repeated hits by the same attacker do not pass.
+- **Team-punish fraction:** completed punishes containing at least one handoff.
+- **Kill conversion:** completed punishes ending in the victim's death.
+- **Handoff damage fraction:** handoff damage divided by all accepted enemy damage.
+- **Friendly fire per game:** accepted damage to one's own teammates per game.
+
+Punishes still open when a game ends (including timeouts) are counted in
+`open_punishes` and excluded from
+completed-punish statistics. Their damage and passes still contribute to the
+all-damage/all-handoff counters. Aggregate ratios use summed numerators and
+denominators, rather than averaging game-level ratios.
+
+## Validation
+
+```bash
+python -m unittest tests.checkpoint_league_test
+```
+
+Native `make native-smoke` covers punish continuity, exact passes, release
+boundaries, KO closure, and friendly-fire interruption. Simulator environment
+tests cover terminal statistics before reset. The initial comparison and its
+provenance are retained in the bank, independently of training checkpoints.

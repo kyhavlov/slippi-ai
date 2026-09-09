@@ -71,6 +71,7 @@ class JaxSimRolloutWorker:
       stocks: int | tp.Sequence[int] = 4,
       endgame_capacity: int = 0,
       endgame_warmup: int = 128,
+      collect_combat_stats: bool = False,
   ):
     self._num_envs = num_envs
     initial_kwargs = dolphin_kwargs if isinstance(dolphin_kwargs, dict) else dolphin_kwargs[0]
@@ -228,6 +229,7 @@ class JaxSimRolloutWorker:
         runahead=self._env_runahead,
         seed_offset=seed,
         stocks=stocks,
+        collect_combat_stats=collect_combat_stats,
     )
 
     self._replay_history = None

@@ -193,6 +193,7 @@ melee_data/
 wandb_*
 .msl/
 reports/triage/
+reports/checkpoint_league/
 /repro_artifacts/
 *.pcap
 *.pcapng

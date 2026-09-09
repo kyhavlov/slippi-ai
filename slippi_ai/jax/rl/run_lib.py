@@ -47,6 +47,7 @@ class RuntimeConfig:
   max_runtime: tp.Optional[int] = None
   log_interval: int = 10   # seconds between logging
   save_interval: int = 300  # seconds between saving to disk
+  save_every_policy_updates: int = 0  # retain numbered checkpoints; excludes burnin
 
   reset_every_n_steps: tp.Optional[int] = None
   burnin_steps_after_reset: int = 0
@@ -770,7 +771,7 @@ def run(config: Config):
 
   rl_config_dict = dataclasses.asdict(config)
 
-  def save(step: int):
+  def save(step: int, policy_updates: int | None = None):
     combined_state = dict(
         state=learner.get_state(),
         config=teacher_state['config'],
@@ -779,11 +780,15 @@ def run(config: Config):
         rl_config=rl_config_dict,
     )
     pickled_state = pickle.dumps(combined_state)
-    logging.info('saving state to %s', pickle_path)
-    temporary_path = pickle_path + '.tmp'
-    with open(temporary_path, 'wb') as f:
-      f.write(pickled_state)
-    os.replace(temporary_path, pickle_path)
+    paths = [pickle_path]
+    if policy_updates is not None:
+      paths.append(os.path.join(expt_dir, f'policy_{policy_updates:06d}.pkl'))
+    for path in paths:
+      logging.info('saving state to %s', path)
+      temporary_path = path + '.tmp'
+      with open(temporary_path, 'wb') as f:
+        f.write(pickled_state)
+      os.replace(temporary_path, path)
 
   maybe_save = utils.Periodically(save, config.runtime.save_interval)
 
@@ -798,6 +803,8 @@ def run(config: Config):
     logging.info('Sim envs, disabling env resets')
     reset_interval = None
 
+  previous_policy_updates = max(
+      int(np.asarray(learner.policy_optimizer.step)) - config.learner.optimizer_burnin_epochs, 0)
   try:
     for i in range(config.runtime.max_step):
       with step_profiler:
@@ -827,7 +834,14 @@ def run(config: Config):
         f.write(json.dumps(record, allow_nan=False) + '\n')
       maybe_flush(step)
 
-      maybe_save(step)
+      policy_updates = max(
+          record['policy_optimizer_step'] - config.learner.optimizer_burnin_epochs, 0)
+      interval = config.runtime.save_every_policy_updates
+      if interval > 0 and policy_updates // interval > previous_policy_updates // interval:
+        save(step + 1, policy_updates)
+      else:
+        maybe_save(step + 1)
+      previous_policy_updates = policy_updates
       step += 1
 
     save(step)

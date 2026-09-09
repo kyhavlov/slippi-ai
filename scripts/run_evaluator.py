@@ -17,6 +17,30 @@ def win_rate_interval(wins, games):
   radius = 1.96 * math.sqrt(rate * (1 - rate) / games + z2 / (4 * games ** 2)) / (1 + z2 / games)
   return [max(0, center - radius), min(1, center + radius)]
 
+
+def balanced_assignments(rng, choices, num_envs, num_players):
+  """Shuffle an approximately equal number of each choice into every port."""
+  import numpy as np
+  choices = np.asarray(choices)
+  if choices.size == 0:
+    raise ValueError('Assignment pool must not be empty')
+  return np.column_stack([
+      choices[rng.permutation(np.arange(num_envs) % len(choices))]
+      for _ in range(num_players)])
+
+
+def names_for_ports(assignments, ports):
+  """Agent batches concatenate all environments for each physical port."""
+  return assignments[:, [port - 1 for port in ports]].T.reshape(-1).tolist()
+
+
+def side_indices(team_ids, model_a_teams):
+  """Partition the port-major player batch between the two checkpoint policies."""
+  import numpy as np
+  owners = np.repeat(team_ids, len(model_a_teams)) == np.tile(model_a_teams, len(team_ids))
+  return {1: np.flatnonzero(owners), 2: np.flatnonzero(~owners)}
+
+
 if __name__ == '__main__':
   # https://github.com/python/cpython/issues/87115
   __spec__ = None
@@ -42,11 +66,15 @@ if __name__ == '__main__':
   SIM_ENVS = flags.DEFINE_boolean('sim_envs', False, 'Use the decomp simulator.')
   NUM_PLAYERS = flags.DEFINE_integer('num_players', 2, 'Two players or four doubles players.')
   CHARACTER_POOL = flags.DEFINE_string('character_pool', 'fox,falco', 'Sim character pool.')
+  STAGE_POOL = flags.DEFINE_string('stage_pool', '', 'Comma-separated sim stages; empty uses dolphin.stage.')
+  NAME_POOL = flags.DEFINE_string('name_pool', '', 'Balanced shuffled names per port; empty uses agent.name.')
   NUM_GAMES = flags.DEFINE_integer('num_games', 128, 'Total recorded sim games across assignments.')
   SWAP_SIDES = flags.DEFINE_boolean('swap_sides', True, 'Evaluate both model/team assignments.')
+  PARALLEL_SIDES = flags.DEFINE_boolean('parallel_sides', False, 'Batch both model/team assignments in one pass.')
   SEED = flags.DEFINE_integer('seed', 0, 'Matchup and native simulator seed.')
   MAX_GAME_FRAMES = flags.DEFINE_integer('max_game_frames', 28800, 'Last sim game frame; the countdown starts at -123.')
   OUTPUT_JSON = flags.DEFINE_string('output_json', None, 'Write sim evaluation results and game records.')
+  COMBAT_STATS = flags.DEFINE_boolean('combat_stats', False, 'Record native punish and handoff statistics.')
   NUM_ENV_STEPS = flags.DEFINE_integer(
       'num_env_steps', 0, 'Number of environment steps to batch.')
   INNER_BATCH_SIZE = flags.DEFINE_integer(
@@ -160,7 +188,10 @@ if __name__ == '__main__':
     games_per_round, remainder = divmod(NUM_GAMES.value, rounds)
     if remainder or games_per_round <= 0:
       raise ValueError('--num_games must be positive and divisible by the number of assignments')
-    num_envs = min(NUM_ENVS.value, games_per_round)
+    parallel_sides = PARALLEL_SIDES.value and SWAP_SIDES.value
+    num_envs = min(NUM_ENVS.value, NUM_GAMES.value if parallel_sides else games_per_round)
+    if parallel_sides and num_envs % 2:
+      raise ValueError('--parallel_sides requires an even number of environments')
     if num_envs <= 0 or ROLLOUT_LENGTH.value <= 0:
       raise ValueError('--num_envs and --rollout_length must be positive')
     pool = tuple(melee.Character[name.strip().upper()]
@@ -176,30 +207,61 @@ if __name__ == '__main__':
       kwargs['state'] = eval_lib.load_state(path=path, tag=tag)
       kwargs['batch_steps'] = NUM_AGENT_STEPS.value
     rng = np.random.default_rng(SEED.value)
-    assignments = rng.integers(len(pool), size=(num_envs, num_players))
+    layout_count = num_envs // 2 if parallel_sides else num_envs
+    assignments = balanced_assignments(rng, range(len(pool)), layout_count, num_players)
+    name_assignments = None
+    if NAME_POOL.value:
+      names = tuple(name.strip() for name in NAME_POOL.value.split(','))
+      if not all(names) or len(set(names)) != len(names):
+        raise ValueError('--name_pool must contain distinct nonempty names')
+      name_assignments = balanced_assignments(rng, names, layout_count, num_players)
     dolphin_kwargs = dolphin.DolphinConfig.kwargs_from_flags(DOLPHIN.value)
     dolphin_kwargs['infinite_time'] = False
-    environments = [dict(dolphin_kwargs, players={
+    stages = (tuple(melee.Stage[name.strip().upper()] for name in STAGE_POOL.value.split(','))
+              if STAGE_POOL.value else (dolphin_kwargs['stage'],))
+    if any(stage not in sim_env.SUPPORTED_STAGES for stage in stages):
+      raise ValueError('Unsupported simulator stage in --stage_pool')
+    stage_indices = rng.permutation(np.arange(layout_count) % len(stages))
+    if parallel_sides:
+      assignments = np.concatenate([assignments, assignments])
+      stage_indices = np.tile(stage_indices, 2)
+      if name_assignments is not None:
+        name_assignments = np.concatenate([name_assignments, name_assignments])
+    environments = [dict(dolphin_kwargs, stage=stages[stage_index], players={
         port: dolphin.AI(pool[index]) for port, index in enumerate(assignment, 1)
-    }) for assignment in assignments]
+    }) for assignment, stage_index in zip(assignments, stage_indices)]
     team_ports = [tuple(port for port, team in enumerate(TEAM_IDS[num_players], 1)
                         if team == target) for target in (0, 1)]
     records = []
     round_summaries = []
-    for model_a_team in range(rounds):
+    for model_a_team in range(1 if parallel_sides else rounds):
+      lane_teams = (np.repeat([0, 1], num_envs // 2) if parallel_sides
+                    else np.full(num_envs, model_a_team))
+      indices = side_indices(TEAM_IDS[num_players], lane_teams) if parallel_sides else None
       agent_kwargs = {}
       for team in (0, 1):
-        kwargs = configs[0 if team == model_a_team else 1].copy()
+        kwargs = configs[team if parallel_sides else 0 if team == model_a_team else 1].copy()
         kwargs['seed'] = SEED.value + team
-        agent_kwargs[team_ports[team]] = kwargs
+        if name_assignments is not None:
+          kwargs['name'] = (name_assignments.T.reshape(-1)[indices[team + 1]].tolist()
+                            if parallel_sides else names_for_ports(name_assignments, team_ports[team]))
+        agent_kwargs[team + 1 if parallel_sides else team_ports[team]] = kwargs
       evaluator = jax_rollout.JaxSimRolloutWorker(
           agent_kwargs=agent_kwargs, dolphin_kwargs=environments,
           num_envs=num_envs, rollout_length=ROLLOUT_LENGTH.value,
           async_envs=ASYNC_ENVS.value, inner_batch_size=INNER_BATCH_SIZE.value,
           keep_agent_outputs_on_device=False, seed=SEED.value,
-          max_game_frames=MAX_GAME_FRAMES.value)
-      quotas = np.full(num_envs, games_per_round // num_envs, dtype=np.int64)
-      quotas[:games_per_round % num_envs] += 1
+          max_game_frames=MAX_GAME_FRAMES.value,
+          agent_indices=indices,
+          collect_combat_stats=COMBAT_STATS.value)
+      target_games = NUM_GAMES.value if parallel_sides else games_per_round
+      if parallel_sides:
+        half_quotas = np.full(layout_count, games_per_round // layout_count, dtype=np.int64)
+        half_quotas[:games_per_round % layout_count] += 1
+        quotas = np.tile(half_quotas, 2)
+      else:
+        quotas = np.full(num_envs, games_per_round // num_envs, dtype=np.int64)
+        quotas[:games_per_round % num_envs] += 1
       seen = set()
       steps = 0
       started = time.perf_counter()
@@ -218,12 +280,14 @@ if __name__ == '__main__':
             seen.add(key)
             quotas[lane] -= 1
             winner = game['winner_team']
+            game_model_a_team = int(lane_teams[lane])
             records.append(dict(
-                game, round=model_a_team, model_a_team=model_a_team,
+                game, round=game_model_a_team, model_a_team=game_model_a_team,
+                names=(name_assignments[lane].tolist() if name_assignments is not None else None),
                 winner_model=('tie' if winner is None else
-                              'model_a' if winner == model_a_team else 'model_b')))
-          print(f'assignment={model_a_team} recorded={games_per_round - int(quotas.sum())}'
-                f'/{games_per_round} frames={steps}', flush=True)
+                              'model_a' if winner == game_model_a_team else 'model_b')))
+          print(f'assignment={"both" if parallel_sides else model_a_team} recorded={target_games - int(quotas.sum())}'
+                f'/{target_games} frames={steps}', flush=True)
       elapsed = time.perf_counter() - started
       round_summaries.append(dict(model_a_team=model_a_team, seconds=elapsed,
                                   first_rollout_seconds=first_rollout_s,
@@ -234,7 +298,10 @@ if __name__ == '__main__':
     result = dict(
         model_a=model_paths[0], model_b=model_paths[1], num_players=num_players,
         character_pool=CHARACTER_POOL.value, seed=SEED.value,
+        stage_pool=STAGE_POOL.value,
+        name_pool=NAME_POOL.value,
         max_game_frames=MAX_GAME_FRAMES.value, swap_sides=SWAP_SIDES.value,
+        parallel_sides=parallel_sides,
         games=len(records), wins=wins, losses=losses, ties=ties,
         win_rate=wins / len(records), win_rate_95_ci=win_rate_interval(wins, len(records)),
         score_rate=(wins + 0.5 * ties) / len(records),
@@ -244,7 +311,9 @@ if __name__ == '__main__':
     if OUTPUT_JSON.value:
       path = Path(OUTPUT_JSON.value)
       path.parent.mkdir(parents=True, exist_ok=True)
-      path.write_text(json.dumps(result, indent=2, allow_nan=False) + '\n')
+      temporary = path.with_suffix('.tmp')
+      temporary.write_text(json.dumps(result, indent=2, allow_nan=False) + '\n')
+      temporary.replace(path)
     print(json.dumps({key: value for key, value in result.items() if key != 'game_records'},
                      indent=2, allow_nan=False))
 

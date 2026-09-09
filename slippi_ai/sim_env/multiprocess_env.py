@@ -186,6 +186,7 @@ class MultiprocessSimEnvironment:
       endgame_capacity: int = 0,
       endgame_warmup: int = 128,
       action_delay: int = 0,
+      collect_combat_stats: bool = False,
   ):
     self._num_envs = num_envs
     self._inner_batch_size = inner_batch_size
@@ -285,6 +286,7 @@ class MultiprocessSimEnvironment:
               stocks=stocks[start],
               endgame_bank=self.endgame_bank,
               action_delay=action_delay,
+              collect_combat_stats=collect_combat_stats,
               players=players[start:stop],
               stages=stage[start:stop],
               frame_buffer_length=frame_buffer_length,
@@ -431,6 +433,7 @@ def _worker_main(
     stocks: int,
     endgame_bank,
     action_delay: int,
+    collect_combat_stats: bool,
     players: tp.Sequence[sim_env.PlayerConfigs],
     stages: tp.Sequence[melee.Stage],
     frame_buffer_length: int,
@@ -485,6 +488,7 @@ def _worker_main(
         stocks=stocks,
         endgame_bank=endgame_bank,
         action_delay=action_delay,
+        collect_combat_stats=collect_combat_stats,
     )
     del frame_buffer_length  # don't confuse with env runahead
     env_slice = slice(offset, offset + batch_size)

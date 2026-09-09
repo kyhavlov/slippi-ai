@@ -52,7 +52,8 @@
   attach command and log path when reporting that a run has started.
 - Run training, evaluation, conversion, and performance workloads on `training-host`
   in `~/git/slippi-ai`, using its `.venv` environment. Do not run these workloads
-  on the local workstation.
+  on the local workstation, except the explicitly authorized local checkpoint
+  league on the 4090s; see `docs/checkpoint_league.md`.
 - Launch workloads through `python scripts/with_discord_priority.py -- COMMAND`.
   It polls `http://127.0.0.1:8765/activity` and pauses the workload process group
   whenever a Discord session is active or the endpoint is unavailable. Keep

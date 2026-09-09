@@ -39,7 +39,7 @@ class SimEnvTest(unittest.TestCase):
         env.stop()
 
   def test_terminal_frame_precedes_reset(self):
-    env = sim_env.SimBatchedEnvironment(num_envs=1, max_frame_id=1)
+    env = sim_env.SimBatchedEnvironment(num_envs=1, max_frame_id=1, collect_combat_stats=True)
     controllers = {port: sim_env.neutral_controllers(1) for port in (1, 2)}
     try:
       for _ in range(124):
@@ -49,6 +49,8 @@ class SimEnvTest(unittest.TestCase):
       completed = env.pop_completed_games()
       self.assertEqual(len(completed), 1)
       self.assertEqual(completed[0]['episode_id'], 0)
+      self.assertEqual(len(completed[0]['combat']), 2)
+      self.assertTrue(all(value == 0 for player in completed[0]['combat'] for value in player.values()))
       self.assertTrue(env.advance(controllers).all())
       self.assertEqual(env._env.current_frame['frame_id'][0], -123)
       self.assertEqual(env.episode_ids[0], 1)
