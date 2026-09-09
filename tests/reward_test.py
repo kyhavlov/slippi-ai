@@ -560,6 +560,11 @@ class RewardReplayTest(unittest.TestCase):
     with np.load(path, allow_pickle=False) as fixture:
       cls.frames = fixture['frames']
       cls.expected = fixture['expected_base']
+      # The historical goldens discount these three late-game KOs by percent.
+      # Their full costs are normalized by two, two, and one surviving players.
+      for frame_id, cost in ((9699, -.5), (13316, .5), (15712, 1.0)):
+        index = np.flatnonzero(fixture['slippi_frame_ids'][1] == frame_id).item()
+        cls.expected[0, index] = cost
 
   def test_real_replay_base_rewards(self):
     actual = reward.native_reward.compute(self.frames)

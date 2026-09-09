@@ -11,8 +11,11 @@ Rewards are zero-sum between the two teams. Damage, KO costs, ledge grabs,
 offstage stalling, grounded Zelda time, and approach retain their configured
 coefficients. This change does not retune coefficients or the learner's discount.
 
-- A KO costs `100 / (100 + percent)` with percent weighting enabled. Both extra
-  penalties for losing the team's second-to-last and last stocks are removed.
+- With percent weighting enabled, a KO costs `100 / (100 + percent)` only when
+  the victim's team has more than two stocks immediately before the transition.
+  At two stocks or fewer, it costs the full `1`, regardless of percent. This
+  applies to singles too: 3→2 remains discounted; 2→1 and 1→0 do not. Team-size
+  normalization still applies, and there are no additional final-stock bonuses.
 - Damage normally costs `damage_ratio * damage`. An eligible teammate handoff
   adds that amount again, making the affected damage worth 2×.
 - Team-size normalization uses each team's players with stocks at the start of
@@ -53,6 +56,12 @@ infer attackers from post-frame observations or change gameplay damage. The
 match owns tracker state, so reset/copy/save/restore preserve its lifecycle.
 
 ## Integration and requirements
+
+The 2026-09-09 last-two-stocks change requires rebuilding the native library.
+The running v21 actor-win-head experiment remains on its pinned
+`rewards_20260907/python-release/libmelee_core.so`; use a build containing this
+change at the next planned reward deployment. Editing Python or restarting with
+that same pinned library does not activate it.
 
 Install/build the updated `melee-sim-light` package in the environment running
 Slippi-AI. The C library must export the reward kernel and handoff accessor;

@@ -194,7 +194,7 @@ def compute_rewards(
     is_resetting=None,
     components: bool = False,
 ):
-  """C reward for ports 0/1 versus 2/3; no extra final-stock bonuses.
+  """C reward for ports 0/1 versus 2/3; last two team stocks are undiscounted.
 
   Native rollouts carry separate reward frames with full-precision percent and
   exact handoff damage. Replay/model states without those events have no inferred

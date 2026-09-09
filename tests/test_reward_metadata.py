@@ -89,6 +89,14 @@ class RewardMetadataTest(unittest.TestCase):
     game.p0.percent[:, 1] = [0, 10, 20]
     packet = reward.reward_frames(game)
     np.testing.assert_array_equal(native_reward.compute(packet), reward.compute_rewards(game))
+    game.p0.stocks_left[:, 1] = [2, 2, 1]
+    game.p1.stocks_left[:, 1] = 0
+    game.p0.percent[:, 1] = 200
+    game.p0.action[-1, 1] = 0
+    packet = reward.reward_frames(game)
+    native = native_reward.compute(packet)
+    np.testing.assert_array_equal(native, reward.compute_rewards(game))
+    self.assertEqual(native[-1, 1], -1)
 
 
 if __name__ == '__main__':
