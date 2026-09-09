@@ -138,9 +138,57 @@ Applying the sampled compressed-output/input ratios gives a rough Parquet
 planning range of 280–445 GB versus 2.20 TB free. This is not a confidence
 interval: player collections differ, and the sample covers four source strata.
 
-The pilot is complete. Full preprocessing has not been launched; the latest
-user request was to run the pilot and explain the SQLite rework. Prepared full
-launchers and the source snapshot remain available for that next step.
+The pilot is complete. Full preprocessing launched at 20:03 UTC on September 9
+in tmux `pretraining-full`. The user subsequently requested better hardware
+utilization and then prioritized finishing the run over further optimization.
+The running job now uses 192 CPU workers with the validated changes below.
 Local results: `reports/triage/pretraining_readiness_20260909/pilot_result.json`,
 `metadata_scaling_result.json`, and `pilot_metadata.sqlite`. Server originals
 remain in the paths above.
+
+
+## Full-run throughput and resume validation
+
+The full run started with 32 workers at approximately 140–180 source replays/s.
+The EPYC 9655P has 96 physical cores / 192 hardware threads; the initial run used
+only about 27 cores' worth of CPU, with little I/O wait. Raising concurrency to
+128 workers reached roughly 290/s before code changes.
+
+Retained optimizations preserve the parsed observations and compression settings:
+
+- Item conversion visits nonempty frames, releasing slots across empty spans
+  with exactly the original allocator ordering. All frame arrays matched on
+  64 pilot replays across four sources, and compressed Parquet bytes matched on
+  one replay per source. Conversion-only time improved 13.22 → 4.46 seconds.
+- Each worker caches one immutable ZIP directory and reads members directly,
+  avoiding a subprocess/directory scan for every replay. All decoded replay
+  bytes matched on 256 pilot members, including SLPZ. Ordinary SLP read time
+  approximately halved; SLPZ reconstruction was a separate bottleneck.
+- SLPZ payload reconstruction now uses NumPy transposition/scatter instead of
+  Python byte loops. All decoded bytes matched on 64 existing sampled SLPZ
+  recordings (187.3 MB); decode time improved 20.64 → 1.26 seconds.
+
+Thirty-second live measurements were 561 source members/s and 555 newly eligible
+Parquet outputs/s at 128 workers, then 586 members/s and 581 new outputs/s at
+192 workers. These are observed windows on different portions of the dataset,
+not a controlled whole-pipeline speedup comparison. Twenty-four focused tests
+pass locally and on training-host. A proposed scheduling change was withdrawn
+before deployment when the user prioritized completion; no further tuning is
+planned for this run.
+
+The controlled restarts demonstrated that completed ZIPs remained marked done
+and partial ZIPs resumed from committed members. SQLite commits results and
+member progress together every 128 records; uncommitted and in-flight work may
+repeat after interruption. No completed archive needs to be reparsed.
+
+At 20:26 UTC, 583,178 of 1,885,396 source members had committed progress, with
+575,292 eligible Parquet records and five complete archives. The early archives
+are large ranked collections, so archive count is not a useful completion
+percentage. The job runs independently, then creates the selected dataset with
+the singles blacklist and doubles whitelist. GPU visibility is disabled; the
+CPU run uses the offline exception discussed with the user. No Discord pauses
+were recorded during these measurements.
+
+Attach: `ssh -t training-host 'tmux attach -t pretraining-full'`.
+Log: `/mnt/nvme-data/slippi-ai/reports/triage/pretraining_readiness_20260909/full.log`.
+Progress database: `/mnt/nvme-data/slippi-ai/data/pretraining_20260909/metadata.sqlite`.

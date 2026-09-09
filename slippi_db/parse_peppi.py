@@ -233,13 +233,6 @@ def _parse_items(game_length: int, peppi_items: peppi_py.frame.Item | None) -> t
   )
 
   assigner = parsing_utils.ItemAssigner()
-  slots_by_frame: list[list[int]] = []
-
-  for frame, ids in enumerate(peppi_items.id):
-    slots = assigner.assign(ids.values)
-    slots_by_frame.append(slots)
-    transposed.exists[frame][slots] = True
-
   to_copy = [
       (peppi_items.type, transposed.type),
       (peppi_items.state, transposed.state),
@@ -247,10 +240,18 @@ def _parse_items(game_length: int, peppi_items: peppi_py.frame.Item | None) -> t
       (peppi_items.position.y, transposed.y),
   ]
 
-  for frame, slots in enumerate(slots_by_frame):
+  lengths = peppi_items.id.value_lengths().to_numpy(zero_copy_only=False)
+  previous_frame = -1
+  for frame in np.flatnonzero(lengths):
+    if frame > previous_frame + 1:
+      # Empty spans release slots once; preserve the allocator's reuse order.
+      assigner.assign(())
+    slots = assigner.assign(peppi_items.id[frame].values)
+    transposed.exists[frame][slots] = True
     for list_array, np_array in to_copy:
       values = list_array[frame].values
       np_array[frame][slots] = values.to_numpy()
+    previous_frame = frame
 
   items = utils.map_nt(np.transpose, transposed)
   return types.Items(**{

@@ -50,7 +50,7 @@ The parser commits ZIP results in batches of 128 and 7z results by extracted
 chunk. Replay rows and completed-member records share a transaction. An archive
 is marked processed only after all its results have been committed. A restart
 reads member progress and resumes unfinished archives; the small uncommitted
-batch may be repeated. Invalid replay results are recorded too. Investigate
+batch and other in-flight work may be repeated. Invalid replay results are recorded too. Investigate
 recorded errors and use `--reprocess=True` when explicitly reparsing archives.
 
 Content hashes deduplicate replay metadata across sources. Once a successful

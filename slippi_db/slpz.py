@@ -2,6 +2,8 @@ import dataclasses
 import struct
 import subprocess
 
+import numpy as np
+
 
 RAW_HEADER = bytes([
     0x7B, 0x55, 0x03, 0x72, 0x61, 0x77, 0x5B, 0x24, 0x55, 0x23, 0x6C,
@@ -125,58 +127,26 @@ def _unorder_events(compressed_events: bytes, event_sizes: list[int]) -> bytes:
   if len(decompressed) < 4 + event_count:
     raise SlpzDecodeError("compressed events missing event order section")
 
-  event_order = decompressed[4:4 + event_count]
-  event_data = decompressed[4 + event_count:]
-
-  events_per_command = [0] * 256
-  for cmd in event_order:
-    events_per_command[cmd] += 1
-
-  command_data_lengths = [
-      events_per_command[cmd] * event_sizes[cmd] for cmd in range(256)
-  ]
-
-  command_data_offsets = [0] * 256
-  running = 0
-  for cmd in range(256):
-    command_data_offsets[cmd] = running
-    running += command_data_lengths[cmd]
-
-  if len(event_data) < running:
+  event_order = np.frombuffer(decompressed, dtype=np.uint8, offset=4, count=event_count)
+  sizes = np.asarray(event_sizes, dtype=np.int64)
+  events_per_command = np.bincount(event_order, minlength=256)
+  command_data_lengths = events_per_command * sizes
+  command_data_offsets = np.concatenate(([0], np.cumsum(command_data_lengths)))
+  data_start = 4 + event_count
+  if len(decompressed) - data_start < command_data_offsets[-1]:
     raise SlpzDecodeError("compressed events payload truncated")
 
-  events_by_command: list[list[bytes]] = [[] for _ in range(256)]
-  for cmd in range(256):
-    per_event_size = event_sizes[cmd]
-    if per_event_size == 0:
-      continue
-    cmd_event_count = events_per_command[cmd]
-    if cmd_event_count == 0:
-      continue
-
-    cmd_offset = command_data_offsets[cmd]
-    for event_idx in range(cmd_event_count):
-      payload = bytearray(per_event_size)
-      for byte_pos in range(per_event_size):
-        data_idx = cmd_offset + byte_pos * cmd_event_count + event_idx
-        payload[byte_pos] = event_data[data_idx]
-      events_by_command[cmd].append(bytes(payload))
-
-    # We'll pop() during reconstruction; reverse so we emit events in order.
-    events_by_command[cmd].reverse()
-
-  out = bytearray()
-  out_extend = out.extend
-  for cmd in event_order:
-    out.append(cmd)
-    per_event_size = event_sizes[cmd]
-    if per_event_size == 0:
-      continue
-    payloads = events_by_command[cmd]
-    if not payloads:
-      raise SlpzDecodeError(f"missing payloads for command {cmd}")
-    out_extend(payloads.pop())
-  return bytes(out)
+  event_offsets = np.concatenate(([0], np.cumsum(sizes[event_order] + 1)))
+  out = np.empty(event_offsets[-1], dtype=np.uint8)
+  out[event_offsets[:-1]] = event_order
+  for cmd in np.flatnonzero(command_data_lengths):
+    count, size = events_per_command[cmd], sizes[cmd]
+    # SLPZ stores each payload byte position across all events of a command.
+    payloads = np.frombuffer(decompressed, dtype=np.uint8, count=count * size,
+                            offset=data_start + command_data_offsets[cmd]).reshape(size, count).T
+    destinations = event_offsets[:-1][event_order == cmd]
+    out[destinations[:, None] + 1 + np.arange(size)] = payloads
+  return out.tobytes()
 
 
 def decompress_slpz_bytes(data: bytes) -> bytes:

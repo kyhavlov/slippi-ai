@@ -274,6 +274,12 @@ class SevenZipFile(LocalFile):
                 ['7z', 'x', '-o' + output_dir, root] + batch,
                 stdout=subprocess.DEVNULL)
 
+@functools.lru_cache(maxsize=1)
+def _zip_reader(path: str) -> zipfile.ZipFile:
+  # Each parser process retains one immutable archive's central directory.
+  return zipfile.ZipFile(path)
+
+
 class ZipFile(LocalFile):
   """File inside a zip archive."""
 
@@ -290,12 +296,9 @@ class ZipFile(LocalFile):
 
   def read(self) -> bytes:
     try:
-      result = subprocess.run(
-          ['unzip', '-p', self.root, self.path],
-          check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except subprocess.CalledProcessError as e:
-      raise FileReadException(e.stderr.decode()) from e
-    data = result.stdout
+      data = _zip_reader(self.root).read(self.path)
+    except (OSError, KeyError, zipfile.BadZipFile) as e:
+      raise FileReadException(str(e)) from e
     if self.is_gzipped:
       data = gzip.decompress(data)
     if self.is_slpz:

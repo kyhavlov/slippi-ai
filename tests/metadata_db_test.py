@@ -163,6 +163,24 @@ class MetadataDBTest(unittest.TestCase):
       self.assertEqual(result['slp_md5'], row['slp_md5'])
       self.assertEqual(result['name'], 'duplicate.slp')
 
+  def test_parallel_parser_commits_every_result_once(self):
+    with tempfile.TemporaryDirectory() as root:
+      files = []
+      for index in range(140):
+        name = f'{index}.slp'
+        (Path(root) / name).write_bytes(b'invalid replay fixture')
+        files.append(parse_local.utils.SimplePath(root, name))
+      batches = []
+      result = parse_local.parse_files(
+          files, root, root, num_threads=2,
+          on_results=lambda rows: batches.append(list(rows)))
+      self.assertEqual(result, [])
+      self.assertEqual([len(batch) for batch in batches], [128, 12])
+      names = [row['name'] for batch in batches for row in batch]
+      self.assertEqual(len(names), len(set(names)))
+      self.assertEqual(set(names), {file.name for file in files})
+      self.assertTrue(all(not row['valid'] for batch in batches for row in batch))
+
 
 class WinnerMetadataTest(unittest.TestCase):
   def game(self, stocks, teams=None, method=EndMethod.GAME):

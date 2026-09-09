@@ -3,6 +3,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from slippi_db import slpz as slpz_lib
 from slippi_db import utils as db_utils
@@ -84,6 +85,29 @@ def _make_slpz(
 
 
 class SlpzTest(unittest.TestCase):
+
+  def test_reconstruction_preserves_mixed_and_empty_payloads(self):
+    sizes = {0x10: 2, 0x20: 0, 0x30: 3}
+    events = [(0x20, b''), (0x30, b'xyz'), (0x10, b'ab'),
+              (0x30, b'123'), (0x20, b''), (0x10, b'cd')]
+    encoded = _make_slpz(
+        event_sizes_event=_make_event_sizes_event(sizes),
+        game_start_event=b'\x36start', metadata_event=b'\x37meta',
+        unordered_events=events, sizes=sizes)
+    decoded = slpz_lib.decompress_slpz_bytes(encoded)
+    expected = (_make_event_sizes_event(sizes) + b'\x36start' +
+                b''.join(bytes([command]) + payload for command, payload in events) + b'\x37meta')
+    self.assertEqual(decoded[15:], expected)
+
+  def test_empty_event_order_and_truncated_payload(self):
+    sizes = [0] * 256
+    sizes[0x10] = 2
+    with mock.patch.object(slpz_lib, '_zstd_decompress', return_value=struct.pack('>I', 0)):
+      self.assertEqual(slpz_lib._unorder_events(b'', sizes), b'')
+    truncated = struct.pack('>I', 1) + b'\x10' + b'a'
+    with mock.patch.object(slpz_lib, '_zstd_decompress', return_value=truncated):
+      with self.assertRaisesRegex(slpz_lib.SlpzDecodeError, 'payload truncated'):
+        slpz_lib._unorder_events(b'', sizes)
 
   def test_decompress_round_trip_matches_expected_layout(self):
     # Two commands with different payload sizes.

@@ -757,3 +757,41 @@ Source heterogeneity limits that estimate. Full preprocessing remains prepared
 but unlaunched at the user's requested pilot/explanation milestone.
 See [the completed readiness audit](pretraining_readiness.md) and
 [SQLite storage and measured costs](sqlite_metadata.md) for details and artifacts.
+
+
+## 2026-09-09 — Full preprocessing launch and bounded throughput work
+
+**Status:** running, then left uninterrupted to finish at the user's request.
+Launched the complete 205-archive / 1,885,396-member input set at 20:03 UTC in
+`pretraining-full`, using the fresh NVMe output root and CPU offline exception.
+The worker script automatically creates the filtered SQLite dataset selection
+after parsing. No IL/RL training or Discord restart was launched.
+
+The user requested at least roughly 500 SLP/s, ideally closer to 1,000, after the
+initial 32-worker run reached only 140–180/s. CPU/I/O inspection showed unused
+cores rather than disk saturation. At 128 workers the unchanged parser reached
+about 290/s. Profiling identified item conversion over empty frames and, for
+SLPZ collections, Python byte-by-byte reconstruction. Kept only changes with
+complete output-equivalence evidence: sparse item processing, cached ZIP reads,
+and vectorized SLPZ reconstruction. Component comparisons and test coverage
+are recorded in [the readiness audit](pretraining_readiness.md).
+
+Live 30-second windows measured 561 source members/s (555 new eligible outputs/s)
+at 128 workers and 586 members/s (581 new eligible outputs/s) at 192 workers.
+These windows cover different source portions; they are operational rates, not
+matched full-pipeline speedup benchmarks. No compression quality or observation
+fields were reduced. Twenty-four focused tests pass on both machines.
+Controlled restarts preserved completed ZIPs and partial-member progress.
+
+At 20:26 UTC the catalog contained committed progress for 583,178 input members
+(31%), 575,292 eligible outputs, and five complete archives. The remaining
+archives continue without an agent connection. The user then emphasized
+finishing over further tuning, so an undeployed scheduling experiment was
+removed and no additional runtime changes are planned. Current setting: 192
+CPU workers, GPU visibility disabled, zero Discord pauses during measured
+windows. Future source mix may change throughput.
+
+Server log: `reports/triage/pretraining_readiness_20260909/full.log` under the
+NVMe install. Runtime scripts and component/rate reports remain ignored; the
+retained code and this record are committed. Use the new summary command with
+`--db data/pretraining_20260909/metadata.sqlite` to inspect live progress.
