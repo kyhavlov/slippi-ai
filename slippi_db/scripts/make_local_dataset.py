@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import collections
 import os
-import pickle
 import json
 import tarfile
 from typing import Iterable, Optional
@@ -20,6 +19,7 @@ from melee import Character
 
 from absl import app, flags
 from slippi_db import file_layout
+from slippi_db import metadata_db
 
 DEFAULT_SUMMARY_LIMIT = 300
 
@@ -28,6 +28,7 @@ WINNER_ONLY = flags.DEFINE_boolean(
   'winner_only', True, 'only keep games that have a winner')
 
 MAKE_TAR = flags.DEFINE_boolean('tar', False, 'Create dataset tar archive')
+EXPORT_JSON = flags.DEFINE_boolean('export_json', False, 'Export legacy meta.json')
 
 DOUBLES_ONLY = flags.DEFINE_boolean(
   'doubles_only', True, 'only use doubles games')
@@ -275,11 +276,16 @@ def build_meta(
     doubles_whitelist_file: Optional[str] = None,
     summary_limit: Optional[int] = None,
     quiet: bool = False,
+    export_json: bool = False,
 ) -> list[dict]:
   root_path = os.fspath(root)
 
-  with open(os.path.join(root_path, 'parsed.pkl'), 'rb') as f:
-    rows = pickle.load(f)
+  catalog_path = os.path.join(root_path, metadata_db.FILENAME)
+  if not os.path.exists(catalog_path):
+    raise FileNotFoundError(
+        f'{catalog_path}; parse or import legacy metadata before selecting a dataset')
+  with metadata_db.MetadataDB(catalog_path) as db:
+    rows = list(db.rows(training_only=True))
 
   doubles_only = DOUBLES_ONLY.value if doubles_only is None else doubles_only
   winner_only = WINNER_ONLY.value if winner_only is None else winner_only
@@ -330,7 +336,7 @@ def build_meta(
   rows = filtered_rows
 
   if not quiet:
-    print(f"Found {total_rows} replays.")
+    print(f"Found {total_rows} training-eligible replays.")
     print(f"{len(rows)} replays after filtering.")
 
   if winner_only:
@@ -382,9 +388,17 @@ def build_meta(
   if not quiet:
     print(f"Missing: {missing}")
 
+  if missing:
+    if tar is not None:
+      tar.close()
+    raise FileNotFoundError(f'Missing Parquet files: {dict(missing)}')
+  with metadata_db.MetadataDB(catalog_path) as db:
+    db.select_dataset(rows)
+
   meta_path = os.path.join(root_path, 'meta.json')
-  with open(meta_path, 'w') as f:
-    json.dump(rows, f, indent=2)
+  if export_json or make_tar:
+    with open(meta_path, 'w') as f:
+      json.dump(rows, f, indent=2)
 
   if tar is not None:
     tar.add(meta_path, arcname='meta.json')
@@ -394,7 +408,7 @@ def build_meta(
 
 
 def main(_):
-  build_meta(ROOT.value)
+  build_meta(ROOT.value, export_json=EXPORT_JSON.value)
 
 if __name__ == '__main__':
   app.run(main)

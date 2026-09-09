@@ -3,33 +3,15 @@ import io
 import json
 import pathlib
 import shutil
-import sys
 import tempfile
-import types as pytypes
 import unittest
 
 import numpy as np
 
 from slippi_ai import data, types, paths
-from slippi_db import file_layout
+from slippi_db import file_layout, metadata_db
 
 import peppi_py
-
-if 'py7zr' not in sys.modules:  # pragma: no cover
-  stub_module = pytypes.ModuleType('py7zr')
-
-  class _SevenZipStub:  # pragma: no cover
-    def __init__(self, *args, **kwargs):
-      raise ImportError('py7zr is required for archive handling')
-
-    def getnames(self):
-      raise ImportError('py7zr is required for archive handling')
-
-    def extract(self, *args, **kwargs):
-      raise ImportError('py7zr is required for archive handling')
-
-  stub_module.SevenZipFile = _SevenZipStub
-  sys.modules['py7zr'] = stub_module
 
 from slippi_db import parse_local
 from slippi_db import parse_peppi
@@ -474,7 +456,9 @@ class DataTest(unittest.TestCase):
         result.setdefault('raw', source.name)
         parsed_entries.append(result)
 
-      parse_local.save_slp_meta(parsed_entries, str(root / 'parsed.pkl'))
+      with metadata_db.MetadataDB(root / metadata_db.FILENAME) as db:
+        for row in parsed_entries:
+          db.write_results('local', row['raw'], [row], complete=True)
 
       make_local_dataset.build_meta(
           root,
@@ -484,13 +468,14 @@ class DataTest(unittest.TestCase):
           quiet=True,
       )
 
-      meta_path = root / 'meta.json'
+      meta_path = root / metadata_db.FILENAME
       cfg = data.DatasetConfig(
           data_dir=str(parsed_dir),
           meta_path=str(meta_path),
           allowed_characters='all',
           allowed_opponents='all',
           test_ratio=0.0,
+          swap=False,
       )
 
       train, test = data.train_test_split(cfg)
@@ -594,9 +579,9 @@ class DataTest(unittest.TestCase):
         hashed_dir.mkdir(parents=True, exist_ok=True)
         (hashed_dir / md5).touch()
 
-      with open(root / 'parsed.pkl', 'wb') as f:
-        import pickle
-        pickle.dump([kept_doubles_row, dropped_doubles_row, singles_row], f)
+      with metadata_db.MetadataDB(root / metadata_db.FILENAME) as db:
+        db.write_results('local', 'ignored.zip',
+                         [kept_doubles_row, dropped_doubles_row, singles_row])
 
       doubles_whitelist_path = root / 'doubles_whitelist.txt'
       doubles_whitelist_path.write_text('ENZYME#0\nTempo\nMissingPlayer\n')
@@ -624,8 +609,7 @@ class DataTest(unittest.TestCase):
           by_md5[singles_row['slp_md5']]['allowed_main_player_indices'],
           [1])
 
-      with open(root / 'meta.json') as f:
-        meta_rows = json.load(f)
+      meta_rows = list(metadata_db.read_dataset(root / metadata_db.FILENAME))
       self.assertEqual(len(meta_rows), 2)
 
       output = stdout.getvalue()

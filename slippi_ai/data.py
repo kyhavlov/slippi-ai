@@ -24,7 +24,7 @@ import pyarrow.parquet as pq
 import melee
 
 from slippi_ai import reward, utils, nametags, paths
-from slippi_db import file_layout
+from slippi_db import file_layout, metadata_db
 from slippi_ai.types import Game, game_array_to_nt, Controller, NAME_DTYPE, Rank2
 
 class PlayerMeta(NamedTuple):
@@ -377,8 +377,7 @@ class DatasetConfig:
 def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
   replays = []
 
-  with open(config.meta_path) as f:
-    meta_rows: list[dict] = json.load(f)
+  meta_rows = metadata_db.read_dataset(config.meta_path)
 
   allowed_characters = _charset(chars_from_string(config.allowed_characters))
   allowed_opponents = _charset(chars_from_string(config.allowed_opponents))
@@ -535,7 +534,7 @@ def train_test_split(
     replays = replays_from_meta(config)
 
     # Ensure every replay referenced in metadata exists on disk.
-    missing = [info.path for info in replays if not os.path.exists(info.path)]
+    missing = [path for path in {info.path for info in replays} if not os.path.exists(path)]
     if missing:
       raise FileNotFoundError(
           f"Missing {len(missing)} parquet files referenced in metadata; "
@@ -543,16 +542,28 @@ def train_test_split(
   else:
     raise ValueError("Please provide a metadata file.")
 
-  if len(replays) < 2:
-    raise ValueError(
-        f"Not enough replays to create train/test splits (found {len(replays)}).")
+  if not 0 <= config.test_ratio < 1:
+    raise ValueError('test_ratio must be in [0, 1)')
+  if not replays:
+    raise ValueError('No replays match the dataset filters')
+  if config.test_ratio == 0:
+    return replays, []
 
-  # TODO: stable partition
+  replay_keys = sorted({info.meta.slp_md5 for info in replays})
+  if len(replay_keys) < 2:
+    raise ValueError(
+        f"Need at least two distinct replays for train/test splitting (found {len(replay_keys)}).")
+
   rng = random.Random(config.seed)
-  rng.shuffle(replays)
-  num_test = int(len(replays) * config.test_ratio)
-  num_test = max(1, min(num_test, len(replays) - 1))
-  return replays[num_test:], replays[:num_test]
+  rng.shuffle(replay_keys)
+  num_test = max(1, min(int(len(replay_keys) * config.test_ratio), len(replay_keys) - 1))
+  test_keys = set(replay_keys[:num_test])
+  train, test = [], []
+  for info in replays:
+    (test if info.meta.slp_md5 in test_keys else train).append(info)
+  rng.shuffle(train)
+  rng.shuffle(test)
+  return train, test
 
 name_to_character = {c.name.lower(): c for c in melee.Character}
 

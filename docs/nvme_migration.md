@@ -123,10 +123,11 @@ smoke checkpoints are in that audit directory, not in the production experiment.
 
 ## Experiment archive and raw dataset — September 9 follow-up
 
-Experiment archiving and replay ZIP publication are complete; only the mass
-dataset copy remains in progress. It runs independently in tmux and writes
-`~/slippi-ai-data-20260909/raw_sync.completed` plus
-`raw_sync_result.json` after all transfers and inventory checks succeed.
+Experiment archiving, replay ZIP publication, and the mass dataset copy are
+complete. The copy finished at 19:24 UTC on September 9: 205 archives and
+1,446,587,988,281 bytes, verified by normal rsync transfer checksums and matching
+file sizes. Completion is recorded in
+`~/slippi-ai-data-20260909/raw_sync.completed` and `raw_sync_result.json`.
 Local `sync_to_d2.sh` and `pull_match_data.sh` now use the NVMe
 root, and their shell syntax plus the sync dry run pass. Non-training-host paths
 and historical experiment records remain unchanged.
@@ -151,7 +152,7 @@ remain in place. The older network backup and original home-drive install
 are retained.
 
 All 204 existing ZIPs (1,427,221,898,636 bytes) from
-`/mnt/bulk-public/media/melee-replays/Raw/` are being copied recursively to
+`/mnt/bulk-public/media/melee-replays/Raw/` were copied recursively to
 `/mnt/nvme-data/slippi-ai/data/Raw/`, preserving the `Player/` hierarchy.
 `Slippi_Public_Dataset_v3.zip` is explicitly excluded. No extraction or parsing
 has been launched.

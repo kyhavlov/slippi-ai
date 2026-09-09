@@ -664,3 +664,64 @@ The user approved leaving the remaining dataset copy unsupervised. Completion
 is recorded in `~/slippi-ai-data-20260909/raw_sync.completed` and
 `raw_sync_result.json`; the running stage is logged in `sync_raw_parallel.log`.
 No agent session or open SSH connection is required for the tmux job to finish.
+
+
+**Raw-copy completion update, 19:24 UTC:** all 205 archives and
+1,446,587,988,281 bytes finished transferring. Normal rsync transfer checksums
+and the file-size inventory passed. The completion marker and result JSON are
+present; no additional full-data checksum pass was performed. About 2.1 TiB
+remains free on the NVMe after staging.
+
+## 2026-09-09 — Pretraining readiness and SQLite catalog
+
+**Status:** existing changes committed; data/upstream audit and SQLite
+implementation complete; real-replay pilot prepared but not launched. The user
+authorized steps 1–5 of the readiness plan, with a maximum of 1,000 pilot
+replays. No new imitation or RL training is authorized at this stage.
+
+The catalog replaces whole-file parser bookkeeping with transactional replay,
+source-member, archive-progress, and dataset-selection tables. JSON metadata
+stays queryable through indexed fields and a player view. Existing Parquet
+fields remain unchanged. Train/test splitting now keeps all perspectives and
+opponent permutations from one replay together. Winner metadata treats missing
+stocks/end events, quits, and unadjudicated outcomes as unknown rather than
+inventing eliminations. Legacy imports preserve their original labels; the
+fresh full parse will produce the stricter labels.
+
+Validation: 11 focused metadata, selection, migration, rollback, resume,
+deduplication, and split tests pass locally and on training-host. The existing
+win-head/learner baseline passed 17 tests before its experimental commit.
+The simulator reward companion is `c16cf7a1`; the Slippi-AI reward evidence,
+win-head baseline, Discord default, and workflow/journal commits are listed in
+[the readiness audit](pretraining_readiness.md).
+
+Upstream frameskip has IL, RL, and inference source, but the inspected RL branch
+rejects nonzero delay and leaves batched frameskip inference unimplemented.
+Our native doubles path is therefore not ready to enable it. Tech/ledge masking
+also needs proper data/inference integration before the small-model stage;
+the existing flag alone does not provide it. Both are runtime transformations
+and do not block preserving full-rate replay data now. The planned IL win head
+remains a reasonable initialization prior for RL, not a substitute for RL
+calibration.
+
+The pilot manifest contains exactly 250 members from each of four original ZIPs:
+ranked singles, Cody recordings, Milkman doubles, and Phillip bot recordings.
+It will measure parsing, metadata updates, errors, output sizes, and outcome
+coverage, then verify sample files through the production training reader and
+check held-out replay separation. A fresh full output root avoids carrying old
+processed flags into the requested complete reparse.
+
+Server artifacts and prepared launchers:
+`/mnt/nvme-data/slippi-ai/reports/triage/pretraining_readiness_20260909/`.
+Pilot root: `data/pretraining_pilot_20260909`; full root:
+`data/pretraining_20260909`. Both launchers use 32 CPU workers and disable GPU
+visibility. The isolated source snapshot uses the existing decomp simulator
+Python path because the venv's default editable simulator points at the older
+alt checkout. No installed package was replaced.
+
+**Launch constraint:** the Discord activity endpoint is still unavailable after
+the reboot. The required wrapper waits in that state. The earlier exception
+covered bounded NVMe migration checks; this new pilot/full preprocessing needs
+either a working activity endpoint or a user-authorized offline exception.
+Throughput, disk projection, and real-replay compatibility remain unmeasured
+until the pilot runs; no metadata or training speedup is claimed yet.

@@ -1,0 +1,106 @@
+# Pretraining readiness audit — 2026-09-09
+
+Scope: review and commit existing work, audit upstream timing/masking, replace
+local metadata bookkeeping with SQLite, and run a bounded preprocessing pilot
+before the full parse. New imitation training and frameskip/masking integration
+belong to the following small-model experiment stage.
+
+## Existing changes
+
+- Slippi-AI `d85b1773` documents and tests full KO cost on a team's last two
+  stocks. Simulator companion `c16cf7a1` changes the canonical native reward
+  kernel. The earlier validation passed 56 targeted native/Python reward tests.
+  Existing pinned native libraries do not acquire this change automatically.
+- `f9773c4d` records the optional team-win head as an experimental RL baseline.
+  The current review reran 17 win-target and JAX learner tests successfully.
+  This does not establish a playing-strength gain. IL outcome supervision is
+  still pending; it is intended as an initialization prior for RL.
+- `dd7036ec` records the Discord default-model update to v5 step 11000. No service
+  restart was performed.
+- `7a8f83bf` records the experiment journal, validated NVMe runtime, and workflow
+  paths. Raw reports, machine-specific launchers, checkpoints, and copied data
+  remain outside commits.
+- Dataset whitelist changes retain the user's added names/codes, including
+  `CPU#0`, and removal of `VETO#536`. Only the duplicate `CHUG#596` entry and
+  missing final newline were cleaned up. `CPU#0` is a name-selection entry;
+  replay eligibility still uses the replay's recorded human/CPU player type.
+
+## Upstream frameskip
+
+Fetched upstream refs on September 9. Inspected `upstream/frameskip` at
+[`89b2a17f`](https://github.com/vladfi1/slippi-ai/commit/89b2a17f), together with
+`upstream/main` at `577965a7`. This is a focused source audit, not an upstream
+merge or a claim that the branch is validated for our doubles simulator.
+
+Upstream does contain RL frameskip work: the initial
+[`7acc468a`](https://github.com/vladfi1/slippi-ai/commit/7acc468a) implementation,
+[`48dbf429`](https://github.com/vladfi1/slippi-ai/commit/48dbf429) advantage-scaling
+change, and the final value-training fix. Thus the user's “no upstream RL
+implementation means drop frameskip” gate is not literally triggered. There
+are nevertheless concrete blockers for enabling it in our next run unchanged:
+
+| Area | Source finding | Consequence for this fork |
+| --- | --- | --- |
+| IL/policy | `PolicyConfig.frame_skip` and sequential controller outputs group multiple physical-frame actions per recurrent observation. Delay must be divisible by the skip factor. | This changes action history and policy execution, not just the observation filter or a dataset stride. |
+| Live inference | JAX agent queues the emitted actions and transfers all of them back to the host; [`84a28a68`](https://github.com/vladfi1/slippi-ai/commit/84a28a68) fixes that transfer. | Native inference must preserve action order, reset handling, and the skipped-step recurrent state. |
+| RL delay | `get_delayed_frames` raises `NotImplementedError` for nonzero delay; PPO asserts `delay == 0`. | It cannot be transplanted unchanged into the delayed models used here. |
+| Batched inference | The branch's JAX `multi_step` explicitly raises `NotImplementedError` for frameskip. | Our pipelined/batched native rollout path needs separate integration and tests. |
+| Returns | RL derives its decision-step discount using `reward_halflife / policy.frame_skip`; the PPO implementation discusses summing physical-frame advantages and dividing by `sqrt(frame_skip)`. | Keep physical time, native reward events, reset boundaries, and loss scaling consistent. This heuristic is not evidence of equivalent-computation speedup. |
+| Doubles/native | Our rollout, mixed-mode loss weights, team outcomes, and optional win targets use full-rate trajectories and action alignment. | A source port must cover these paths explicitly; no observation-only flag establishes compatibility. |
+
+Decision: preserve full-rate replay data and leave frameskip disabled. A later
+implementation should first prove delay, emitted-action sequence, recurrent
+state, and terminal alignment on the native doubles path. No preprocessing
+change is needed to keep that option open.
+
+## Animation masking
+
+The inspected upstream and local `observations.py` contain the same incomplete
+tech filter. It only changes `p1`, the teammate/empty slot in this fork's
+canonical doubles/singles views. It does not cover `p2`/`p3` opponents or ledge
+getups. The per-character mask table is constructed and then overwritten by an
+empty dictionary. Batched filtering uses `<=` where scalar filtering effectively
+uses `<`, and does not carry `prev_action` into the next batch.
+
+The local data-source implementation does not wire `ObservationConfig` into its
+trajectory path, despite retained upstream JAX launch code referring to that
+argument. The native rollout also contains an explicit TODO to use the agent's
+observation config. Simply setting the existing default `animation.mask=True`
+therefore does not establish working masking in the planned training pipeline.
+
+Before launching a new small model, implement tech **and ledge-getup** masking
+at the common training/inference observation boundary, with explicit character
+windows and all relevant player slots. Verify scalar/batched/chunked equality,
+resets, empty/eliminated slots, and consistent teacher/actor inputs. Persist the
+chosen behavior in new checkpoint configuration while old checkpoints retain
+their original observation semantics. These are training/inference
+transformations; they must not require another full replay parse.
+
+## Metadata and pilot
+
+See [SQLite metadata](sqlite_metadata.md) for storage, migration, SQL examples,
+selection, outcome semantics, and replay-grouped splitting. New Parquet schemas
+remain unchanged. The stricter winner handling is metadata-only.
+
+The prepared pilot samples at most 1,000 existing replays: 250 each from ranked
+singles, Cody's player collection, Milkman's doubles collection, and Phillip
+bot recordings. It reads the original archive members and records the sampled
+names, source sizes, parse eligibility/errors, winner coverage, output bytes,
+and wall time. It then reads sample outputs through the training loader and
+checks whole-game train/test separation. These are source strata; actual
+singles/doubles counts are verified from parsed metadata.
+
+Prepared artifacts on training-host:
+`reports/triage/pretraining_readiness_20260909/` under the NVMe install; pilot
+output root `data/pretraining_pilot_20260909`. The full run will use
+`data/pretraining_20260909` and the copied `data/Raw` inputs. Full launch depends
+on pilot compatibility, measured disk projection, and completed raw transfer.
+No IL or RL training is authorized by this preprocessing stage.
+
+Validation: 11 focused metadata/splitting tests pass both locally and in the
+NVMe server environment. They cover transaction rollback, interrupted archive
+resume, content deduplication, indexed player queries, legacy import equivalence,
+selection, and leakage prevention. No tests were skipped. Pilot manifest
+preparation succeeded with exactly 1,000 members. The workload itself has not
+started: Discord's activity endpoint remains unavailable after the reboot, so
+the required wrapper cannot launch it without an explicit offline exception.

@@ -1,33 +1,7 @@
-"""Run parsing in the local filesystem.
+"""Parse Raw/ archives to Parsed/ Parquet and a transactional metadata.sqlite.
 
-It is assumed that everything is organized under a "root" directory:
-
-Root
-  Raw
-  raw.json
-  Parsed
-  parsed.pkl
-  meta.json
-
-Raw contains .zip and .7z archives of .slp/.slpz files (and may also contain
-standalone .slp/.slpz files), possibly nested under
-subdirectories. The raw.json metadata file contains information about each
-raw archive, including whether it has been processed. Once a raw archive has
-been processed, it may be removed to save space.
-
-The Parsed directory is populated by this script with a parquet file for each
-processed .slp file. These files are named by the MD5 hash of the .slp file,
-and are used by imitation learning. The parsed.pkl pickle file contains
-metadata about each processed .slp in Parsed.
-
-The meta.json file is created by scripts/make_local_dataset.py and is used by
-imitation learning to know which files to train on.
-TODO: consider merging meta.json and parsed.pkl
-
-Usage: python slippi_db/parse_local.py --root=Root [--threads N] [--dry_run]
-
-This will process all unprocessed .zip and .7z files in the Raw directory,
-overwriting any existing files in Parsed, and will update parsed.pkl.
+Use python -m slippi_db.metadata_db --root=Root to import legacy metadata first.
+Completed archive members are committed in batches and resumed after interruption.
 """
 
 import concurrent.futures
@@ -35,18 +9,19 @@ import functools
 import json
 import logging
 import os
-import pickle
 import shutil
-import sys
+import sqlite3
 import tempfile
 import time
 import typing as tp
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import Optional
 
 from absl import app, flags
 import tqdm
 
+from slippi_db import metadata_db
 from slippi_db import file_layout
 from slippi_db import parse_peppi
 from slippi_db import preprocessing
@@ -59,10 +34,6 @@ class RawArchive(tp.NamedTuple):
   name: str
   location: str  # 'local' or 'remote'
   source_root: str
-
-
-def _archive_key(location: str, name: str) -> tuple[str, str]:
-  return (location, name)
 
 
 @contextmanager
@@ -93,10 +64,22 @@ def parse_slp(
     tmpdir: Optional[str],
     compression: CompressionType = CompressionType.NONE,
     compression_level: Optional[int] = None,
+    catalog_path: Optional[str] = None,
 ) -> dict:
   slp_bytes = file.read()
   slp_size = len(slp_bytes)
   md5 = utils.md5(slp_bytes)
+
+  if catalog_path is not None:
+    with closing(sqlite3.connect(
+        Path(catalog_path).resolve().as_uri() + '?mode=ro', uri=True)) as connection:
+      existing = connection.execute(
+          'SELECT metadata FROM replays WHERE slp_md5=? AND valid=1', (md5,)).fetchone()
+    if existing is not None:
+      metadata = json.loads(existing[0])
+      parquet_exists = os.path.isfile(file_layout.resolve_parquet_path(output_dir, md5))
+      if not metadata['is_training'] or parquet_exists:
+        return dict(metadata, name=file.name)
 
   result = dict(
       name=file.name,
@@ -131,8 +114,10 @@ def parse_slp(
       )
 
       output_path = file_layout.ensure_parquet_directory(output_dir, md5)
-      with open(output_path, 'wb') as f:
+      with tempfile.NamedTemporaryFile(dir=os.path.dirname(output_path), delete=False) as f:
         f.write(game_bytes)
+        temporary_path = f.name
+      os.replace(temporary_path, output_path)
 
   return result
 
@@ -157,6 +142,7 @@ def _monitor_results(
     results_iter: tp.Iterable[dict],
     total_files: int,
     log_interval: int = 30,
+    on_results=None,
 ) -> list[dict]:
   """Monitor parsing results and log progress periodically."""
   pbar = tqdm.tqdm(total=total_files, desc="Parsing", unit="slp", smoothing=0)
@@ -174,6 +160,9 @@ def _monitor_results(
       last_error = (result['name'], result['reason'])
 
     results.append(result)
+    if on_results is not None and len(results) >= 128:
+      on_results(results)
+      results.clear()
     pbar.update(1)
 
     if time.time() - last_log_time > log_interval:
@@ -185,7 +174,9 @@ def _monitor_results(
         last_error = None
 
   pbar.close()
-
+  if on_results is not None and results:
+    on_results(results)
+    results.clear()
   return results
 
 def parse_files(
@@ -195,6 +186,7 @@ def parse_files(
     num_threads: int = 1,
     compression_options: dict = {},
     log_interval: int = 30,
+    on_results=None,
 ) -> list[dict]:
   parse_slp_kwargs = dict(
       output_dir=output_dir,
@@ -205,15 +197,20 @@ def parse_files(
   if num_threads == 1:
     def results_iter():
       for f in files:
-        yield parse_slp(f, **parse_slp_kwargs)
+        yield parse_slp_safe(f, **parse_slp_kwargs)
 
-    return _monitor_results(results_iter(), total_files=len(files), log_interval=log_interval)
+    return _monitor_results(results_iter(), total_files=len(files), log_interval=log_interval, on_results=on_results)
 
   worker = functools.partial(parse_slp_safe, **parse_slp_kwargs)
 
   with concurrent.futures.ProcessPoolExecutor(num_threads) as pool:
-    results_iter = pool.map(worker, files, chunksize=8)
-    return _monitor_results(results_iter, total_files=len(files), log_interval=log_interval)
+    def results_iter():
+      # Bound queued futures and decoded metadata even for million-member ZIPs.
+      batch_size = max(128, num_threads * 8)
+      for start in range(0, len(files), batch_size):
+        yield from pool.map(worker, files[start:start + batch_size], chunksize=1)
+    return _monitor_results(results_iter(), total_files=len(files),
+                            log_interval=log_interval, on_results=on_results)
 
 def parse_chunk(
     chunk: list[utils.LocalFile],
@@ -249,6 +246,8 @@ def parse_7z_archive(
     chunk_size_gb: float = 0.5,
     in_memory: bool = True,
     staging_dir: Optional[str] = None,
+    on_results=None,
+    completed_members=frozenset(),
 ) -> list[dict]:
   print(f"Processing 7z file: {archive.name}")
   results: list[dict] = []
@@ -273,6 +272,10 @@ def parse_7z_archive(
           f"chunks={len(chunks)}, mean chunk files={mean_chunk_size:.1f}")
 
       for chunk in tqdm.tqdm(chunks, unit='chunk', desc=archive.name):
+        chunk.files = [name for name in chunk.files
+                       if name.removesuffix('.gz') not in completed_members]
+        if not chunk.files:
+          continue
         with chunk.extract(in_memory) as files:
           chunk_results = parse_chunk(
               files,
@@ -284,7 +287,10 @@ def parse_7z_archive(
 
         for result in chunk_results:
           result['raw'] = archive.name
-        results.extend(chunk_results)
+        if on_results is None:
+          results.extend(chunk_results)
+        else:
+          on_results(chunk_results)
   finally:
     if pool is not None:
       pool.shutdown(cancel_futures=True)
@@ -301,10 +307,13 @@ def parse_zip_archive(
     compression_options: dict = {},
     log_interval: int = 30,
     staging_dir: Optional[str] = None,
+    on_results=None,
+    completed_members=frozenset(),
 ) -> list[dict]:
   print(f"Processing zip file: {archive.name}")
   with stage_archive(archive, local_root, staging_dir) as local_path:
-    files = utils.traverse_slp_files_zip(local_path)
+    files = [file for file in utils.traverse_slp_files_zip(local_path)
+             if file.name not in completed_members]
     print(f"Found {len(files)} slp files in {archive.name}")
     results = parse_files(
         files,
@@ -313,6 +322,7 @@ def parse_zip_archive(
         num_threads,
         compression_options,
         log_interval,
+        on_results,
     )
 
   for result in results:
@@ -335,7 +345,7 @@ def parse_replay_file(
         os.path.dirname(local_path),
         os.path.basename(local_path),
     )
-    result = parse_slp(
+    result = parse_slp_safe(
         file,
         output_dir=output_dir,
         tmpdir=tmpdir,
@@ -345,14 +355,6 @@ def parse_replay_file(
     result['name'] = archive.name
     result['raw'] = archive.name
     return [result]
-
-MD5_KEY = 'slp_md5'
-
-def get_key(row: dict):
-  if MD5_KEY in row:
-    return row[MD5_KEY]
-
-  return (row['raw'], row['name'])
 
 def run_parsing(
     root: str,
@@ -365,154 +367,66 @@ def run_parsing(
     log_interval: int = 30,
     remote_raw_root: Optional[str] = None,
 ):
-  # Cache tmp dir once
-  tmpdir = utils.get_tmp_dir(in_memory=in_memory)
-
   raw_dir = os.path.join(root, 'Raw')
-  os.makedirs(raw_dir, exist_ok=True)
-
-  raw_db_path = os.path.join(root, 'raw.json')
-  if os.path.exists(raw_db_path):
-    with open(raw_db_path, 'r') as f:
-      raw_db = json.load(f)
-  else:
-    raw_db = []
-
-  for row in raw_db:
-    row.setdefault('location', 'local')
-
-  raw_by_key = {
-      _archive_key(row['location'], row['name']): row
-      for row in raw_db
-  }
-
-  archives_to_process: list[RawArchive] = []
-
-  def register_archive(name: str, location: str, source_root: str):
-    key = _archive_key(location, name)
-    entry = raw_by_key.setdefault(
-        key,
-        dict(processed=False, name=name, location=location),
-    )
-    entry.setdefault('location', location)
-    if reprocess or not entry['processed']:
-      archives_to_process.append(
-          RawArchive(name=name, location=location, source_root=source_root))
-
-  for dirpath, dirnames, filenames in os.walk(raw_dir):
-    dirnames[:] = [d for d in dirnames if d != '_remote_cache']
-    reldirpath = os.path.relpath(dirpath, raw_dir)
-    for name in filenames:
-      relpath = os.path.join(reldirpath, name).removeprefix('./')
-      register_archive(relpath, 'local', raw_dir)
-
-  if remote_raw_root:
-    if not os.path.exists(remote_raw_root):
-      raise FileNotFoundError(
-          f'Remote raw root {remote_raw_root} does not exist')
-    for dirpath, _, filenames in os.walk(remote_raw_root):
-      reldirpath = os.path.relpath(dirpath, remote_raw_root)
-      for name in filenames:
-        relpath = os.path.join(reldirpath, name).removeprefix('./')
-        register_archive(relpath, 'remote', remote_raw_root)
-
-  print(
-      "To process:",
-      [f"{archive.location}:{archive.name}" for archive in archives_to_process])
-
-  if dry_run:
-    return
-
   output_dir = os.path.join(root, 'Parsed')
+  catalog_path = os.path.join(root, metadata_db.FILENAME)
+  if not os.path.exists(catalog_path) and any(
+      os.path.exists(os.path.join(root, name)) for name in ('raw.json', 'parsed.pkl')):
+    raise ValueError('Import legacy metadata first: python -m slippi_db.metadata_db --root=' + root)
+  sources = [('local', raw_dir)]
+  if remote_raw_root:
+    sources.append(('remote', remote_raw_root))
+  archives = []
+  for location, source_root in sources:
+    if not os.path.isdir(source_root):
+      raise FileNotFoundError(source_root)
+    for dirpath, dirnames, filenames in os.walk(source_root):
+      dirnames[:] = sorted(d for d in dirnames if d != '_remote_cache')
+      for name in sorted(filenames):
+        if name.endswith(('.zip', '.7z', '.slp', '.slp.gz', '.slpz', '.slpz.gz')):
+          archives.append(RawArchive(
+              os.path.relpath(os.path.join(dirpath, name), source_root),
+              location, source_root))
+  if dry_run:
+    print('Raw sources:', [f'{a.location}:{a.name}' for a in archives])
+    return
   os.makedirs(output_dir, exist_ok=True)
-
-  if tmpdir and not os.path.exists(tmpdir):
+  tmpdir = utils.get_tmp_dir(in_memory=in_memory)
+  if tmpdir:
     os.makedirs(tmpdir, exist_ok=True)
-
   staging_dir = os.path.join(raw_dir, '_remote_cache') if remote_raw_root else None
+  with metadata_db.MetadataDB(catalog_path) as db:
+    pending = []
+    for archive in archives:
+      processed = db.register_archive(archive.location, archive.name)
+      if reprocess or not processed:
+        pending.append(archive)
+    total = valid = 0
+    for archive in pending:
+      completed = (set() if reprocess else
+                   db.completed_members(archive.location, archive.name))
 
-  # Record slp metadata.
-  # TODO: column-major would be more efficient
-  slp_db_path = os.path.join(root, 'parsed.pkl')
-  if os.path.exists(slp_db_path):
-    with open(slp_db_path, 'rb') as f:
-      slp_meta = pickle.load(f)
-    print(f"Loaded slp metadata with {len(slp_meta)} records.")
-  else:
-    slp_meta = []
+      def commit(rows):
+        nonlocal total, valid
+        db.write_results(archive.location, archive.name, rows)
+        total += len(rows)
+        valid += sum(row.get('valid', False) for row in rows)
 
-  by_key = {get_key(row): row for row in slp_meta}
-
-  total_processed = 0
-  total_valid = 0
-
-  def flush_metadata():
-    with open(raw_db_path, 'w') as f:
-      raw_entries = [
-          raw_by_key[key]
-          for key in sorted(raw_by_key.keys())
-      ]
-      json.dump(raw_entries, f, indent=2)
-
-    with open(slp_db_path, 'wb') as f:
-      pickle.dump(list(by_key.values()), f)
-
-  for archive in archives_to_process:
-    if archive.name.endswith('.7z'):
-      archive_results = parse_7z_archive(
-          archive,
-          raw_dir,
-          output_dir,
-          tmpdir,
-          num_threads,
-          compression_options,
-          chunk_size_gb,
-          in_memory,
-          staging_dir,
-      )
-    elif archive.name.endswith('.zip'):
-      archive_results = parse_zip_archive(
-          archive,
-          raw_dir,
-          output_dir,
-          tmpdir,
-          num_threads,
-          compression_options,
-          log_interval,
-          staging_dir,
-      )
-    elif archive.name.endswith(('.slp', '.slp.gz', '.slpz', '.slpz.gz')):
-      archive_results = parse_replay_file(
-          archive,
-          raw_dir,
-          output_dir,
-          tmpdir,
-          compression_options,
-          staging_dir,
-      )
-    else:
-      logging.warning('Skipping unsupported archive type: %s', archive.name)
-      continue
-
-    total_processed += len(archive_results)
-    total_valid += sum(r.get('valid', False) for r in archive_results)
-
-    for result in archive_results:
-      by_key[get_key(result)] = result
-
-    raw_by_key[_archive_key(archive.location, archive.name)].update(
-        processed=True,
-    )
-
-    flush_metadata()
-
-    if archive_results:
-      num_valid = sum(r['valid'] for r in archive_results)
-      print(
-          f"Processed {num_valid}/{len(archive_results)} valid files from {archive.name}.")
-
-  if total_processed:
-    print(f"Finished. Processed {total_valid}/{total_processed} valid files.")
+      kwargs = dict(archive=archive, local_root=raw_dir, output_dir=output_dir,
+                    tmpdir=tmpdir, compression_options=dict(
+                        compression_options, catalog_path=None if reprocess else catalog_path),
+                    staging_dir=staging_dir)
+      if archive.name.endswith(('.zip', '.7z')):
+        kwargs.update(num_threads=num_threads, on_results=commit,
+                      completed_members=completed)
+        if archive.name.endswith('.7z'):
+          parse_7z_archive(**kwargs, chunk_size_gb=chunk_size_gb, in_memory=in_memory)
+        else:
+          parse_zip_archive(**kwargs, log_interval=log_interval)
+      else:
+        commit(parse_replay_file(**kwargs))
+      db.write_results(archive.location, archive.name, [], complete=True)
+      print(f'Finished {archive.name}; cumulative valid={valid}/{total}', flush=True)
 
 if __name__ == '__main__':
   ROOT = flags.DEFINE_string('root', None, 'root directory', required=True)

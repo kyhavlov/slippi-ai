@@ -68,7 +68,11 @@
 ### 1. Build / Update Dataset
 1. Drop .slp archives into `data/Raw`.
 2. Run `python slippi_db/parse_local.py --root=data` for parquet generation.
-3. Refresh metadata (`scripts/make_local_dataset.py` if present) to regenerate `meta.json`.
+3. Select training perspectives with `python -m slippi_db.scripts.make_local_dataset`.
+   New datasets use `metadata.sqlite` for archive progress, replay metadata, and
+   selection; pass it as `config.dataset.meta_path`. Existing JSON datasets remain
+   readable. See [SQLite metadata](docs/sqlite_metadata.md) for migration, queries,
+   and mixed singles/doubles selection flags.
 
 ### 2. Imitation Training
 1. Configure dataset + filters via CLI (`scripts/imitation_doubles.sh:1`) or `scripts/train.py`.

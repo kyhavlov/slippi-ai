@@ -8,6 +8,7 @@ import tree
 
 from melee import enums, Character
 import peppi_py
+from peppi_py.game import EndMethod
 
 from slippi_db import parse_libmelee
 from slippi_db import parse_peppi
@@ -65,8 +66,7 @@ class Metadata(typing.NamedTuple):
   stage: int
   timer: int
   is_teams: bool
-  # attempt to guess winner by looking at last frame
-  # index into player array, NOT port number
+  # Singles: player-array index (not port). Teams: team color. None: unresolved.
   winner: Optional[int]
 
   # These are missing from ranked-anonymized replays
@@ -94,37 +94,36 @@ def port_to_int(port) -> int:
   return int(port.value)
 
 def compute_winner(game: peppi_py.Game) -> Optional[int]:
+  # Incomplete recordings and LRAS quits are not observed natural eliminations.
+  if game.end is None or game.end.method not in (EndMethod.GAME, EndMethod.RESOLVED):
+    return None
   ports = list(game.frames.ports)
   players = list(game.start.players)
+  if len(ports) != len(players):
+    return None
+  player_stocks = []
+  for port in ports:
+    stocks = port.leader.post.stocks.to_numpy(zero_copy_only=False)
+    if not len(stocks) or stocks[-1] is None or not np.isfinite(stocks[-1]):
+      return None
+    player_stocks.append(stocks[-1])
 
-  if len(players) == 4:
+  if game.start.is_teams:
+    if len(players) != 4 or any(player.team is None for player in players):
+      return None
+    teams = [int(player.team.color) for player in players]
+    if len(set(teams)) != 2 or any(teams.count(team) != 2 for team in set(teams)):
+      return None
     remaining_teams = set()
-    for player, port in zip(players, ports):
-      team = player.team
-      if team is None:
-        continue
-
-      stocks = port.leader.post.stocks.to_numpy(zero_copy_only=False)
-      last_stock = stocks[-1]
-      if np.isnan(last_stock):
-        last_stock = 0
-
-      if last_stock > 0:
-        remaining_teams.add(team.color)
+    for team, stocks in zip(teams, player_stocks):
+      if stocks > 0:
+        remaining_teams.add(team)
 
     if len(remaining_teams) == 1:
       return remaining_teams.pop()
     return None
 
   if len(players) == 2:
-    player_stocks = []
-    for port in ports:
-      stocks = port.leader.post.stocks.to_numpy(zero_copy_only=False)
-      last_stock = stocks[-1]
-      if np.isnan(last_stock):
-        last_stock = 0
-      player_stocks.append(last_stock)
-
     if player_stocks[0] > 0 and player_stocks[1] == 0:
       return 0
     if player_stocks[1] > 0 and player_stocks[0] == 0:

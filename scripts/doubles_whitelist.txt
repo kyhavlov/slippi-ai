@@ -1,6 +1,7 @@
 Dragunov
 Cody
 Darkatma
+Enzyme
 xRunRiot
 Buddyboom
 Mang0
@@ -14,7 +15,6 @@ RED#297
 Ralph
 Light
 Openzmindz
-VETO#536
 Woopty
 Azel
 CHUG#596
@@ -46,3 +46,9 @@ AERI#564
 TNST#848
 NAGA#725
 KINS#0
+BLUE#147
+CPU#0
+FOUR#893
+FECF#121
+IMPX#183
+YANO#183
