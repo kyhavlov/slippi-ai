@@ -37,7 +37,8 @@ def perspective_sources(source: int, num_players: int):
 
 
 OUTCOME_DTYPE = np.dtype([
-    ('result', np.float32), ('terminal', np.bool_), ('truncated', np.bool_)])
+    ('result', np.float32), ('terminal', np.bool_), ('truncated', np.bool_),
+    ('episode_terminal', np.bool_)])
 
 
 def write_outcomes(frame, terminal, needs_reset, output, num_players, env_slice):

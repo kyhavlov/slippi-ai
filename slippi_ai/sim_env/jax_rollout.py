@@ -4,6 +4,7 @@ import collections
 import contextlib
 import itertools
 import logging
+from pathlib import Path
 import time
 import typing as tp
 
@@ -77,6 +78,9 @@ class JaxSimRolloutWorker:
       endgame_warmup: int = 128,
       collect_combat_stats: bool = False,
       matchmaking=None,
+      combo_practice=False,
+      combo_defender_characters=None,
+      combo_practice_log_dir=None,
   ):
     self._num_envs = num_envs
     initial_kwargs = dolphin_kwargs if isinstance(dolphin_kwargs, dict) else dolphin_kwargs[0]
@@ -254,12 +258,20 @@ class JaxSimRolloutWorker:
         collect_combat_stats=collect_combat_stats,
         matchmaking=matchmaking,
         controller_nerfs=execution_configs,
+        combo_practice=combo_practice,
+        combo_defender_characters=combo_defender_characters,
+        combo_practice_trace_dir=(None if not combo_practice_log_dir else
+                                  str(Path(combo_practice_log_dir) / 'traces')),
     )
+    self._practice_metrics = None
+    if combo_practice:
+      from slippi_ai.sim_env.combo_practice import Metrics
+      self._practice_metrics = Metrics(combo_practice_log_dir)
 
     self._replay_history = None
-    if endgame_capacity:
+    if endgame_capacity or combo_practice:
       if not async_envs or use_fake_envs or not per_agent_outputs:
-        raise ValueError('Endgame replay requires real async sim envs and per-agent outputs')
+        raise ValueError('Fresh practice and endgame replay require real async sim envs and per-agent outputs')
       if any(info.agent._batch_steps == 0 for info in self._agents):
         raise ValueError('Endgame replay requires batched JAX inference')
       delays = {info.agent.delay for info in self._agents}
@@ -625,6 +637,8 @@ class JaxSimRolloutWorker:
             group_stats[label] = dict(frames=int(selected.sum()), fraction=float(selected.mean()))
         assignment_stats[mode] = group_stats
     bank = getattr(self._env, 'endgame_bank', None)
+    completed = self._env.pop_completed_games()
+    practice_stats = {} if self._practice_metrics is None else self._practice_metrics.record(completed)
     return trajectories, {
         'modes': mode_stats,
         'reward': dict(
@@ -634,13 +648,14 @@ class JaxSimRolloutWorker:
             offstage_teammate_damage_per_game_frame=float(offstage_teammate_damage / max(eligible_frames, 1)),
             offstage_teammate_hits_per_minute=float(3600 * offstage_teammate_hits / max(eligible_frames, 1))),
         'endgames': {} if bank is None else bank.stats(),
+        'combo_practice': practice_stats,
         'matchmaking': assignment_stats,
         'live_env_fraction': 1 - warm_frames / (num_steps * self._num_envs),
         'timing': timing,
         'unexpected_reset': np.concatenate([
             state_buffer.time_major.needs_reset[1:, g.player_start:g.player_start + g.num_envs]
             for g in self.layout.groups], axis=1),
-        'completed_games': self._env.pop_completed_games(),
+        'completed_games': completed,
     }
 
   def _build_env(self):
@@ -652,3 +667,9 @@ class JaxSimRolloutWorker:
       )
     else:
       self._env = sim_env.AsyncSimBatchedEnvironment(**self._env_kwargs)
+
+  def combo_practice_summary(self):
+    return self._practice_metrics.summary()
+
+  def combo_practice_interval(self):
+    return self._practice_metrics.flush()

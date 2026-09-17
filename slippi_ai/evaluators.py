@@ -34,6 +34,7 @@ class GameOutcome(tp.NamedTuple):
   result: np.ndarray  # [T+1, B], 1 for a team win, 0 for a loss
   terminal: np.ndarray  # Actual resolved game ending at this observation
   truncated: np.ndarray  # Artificial cutoff or unresolved ending
+  episode_terminal: np.ndarray | tuple = ()  # Task ending, without a full-game label
 
 
 # Mimics data.Batch

@@ -1,4 +1,6 @@
 import unittest
+from unittest import mock
+import queue
 
 import melee
 import numpy as np
@@ -7,6 +9,21 @@ from slippi_ai import dolphin, sim_env, utils
 
 
 class SimEnvTest(unittest.TestCase):
+  def test_completed_records_wait_for_published_feeder_messages(self):
+    env = sim_env.MultiprocessSimEnvironment.__new__(sim_env.MultiprocessSimEnvironment)
+    env._completed_counts = [2]
+    env._completed_received = 0
+    records = [{'env_id': 0}, {'env_id': 1}]
+    env._completed_queue = mock.Mock()
+    env._completed_queue.get.side_effect = [queue.Empty, records]
+    env._completed_queue.get_nowait.side_effect = queue.Empty
+    env._check_worker_errors = mock.Mock()
+    self.assertEqual(env.pop_completed_games(), records)
+    self.assertEqual(env._completed_received, 2)
+    env._check_worker_errors.assert_called_once_with()
+    self.assertEqual(env.pop_completed_games(), [])
+    self.assertEqual(env._completed_queue.get.call_count, 2)
+
   def test_singles_sentinels_and_doubles_perspectives(self):
     characters = (melee.Character.FOX, melee.Character.FALCO,
                   melee.Character.MARTH, melee.Character.SHEIK)

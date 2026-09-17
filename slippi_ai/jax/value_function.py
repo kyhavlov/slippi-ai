@@ -21,6 +21,20 @@ class ValueOutputs(tp.NamedTuple):
   loss: Array
   metrics: dict
 
+def combat_returns(rewards, discounts, values, outcome=()):
+  """Bootstrap artificial cuts from their final state and retain incoming rewards."""
+  if outcome:
+    # A cut is marked on the final observation. Its outgoing transition leads
+    # to a different episode; replace that continuation with this state's value.
+    cut = outcome.truncated[:-1]
+    rewards = jnp.where(cut, values[:-1], rewards)
+    discounts = jnp.where(cut | outcome.terminal[1:], 0, discounts)
+    if not isinstance(outcome.episode_terminal, tuple):
+      rewards = jnp.where(outcome.episode_terminal[:-1], 0, rewards)
+      discounts = jnp.where(outcome.episode_terminal[:-1] | outcome.episode_terminal[1:],
+                            0, discounts)
+  return rl_lib.discounted_returns(rewards, discounts, values[-1])
+
 def player_respawn(player: types.Player) -> Array:
   """Returns a boolean mask indicating when a player respawns."""
   actions = player.action
@@ -100,10 +114,11 @@ class ValueFunction(nnx.Module):
       discounts = jnp.where(respawn_happened, discounts_on_death, discounts)
 
     discounts = jnp.where(frames.is_resetting[1:], 0, discounts)
-    value_targets = rl_lib.discounted_returns(
+    value_targets = combat_returns(
         rewards=rewards,
         discounts=discounts,
-        bootstrap=last_value)
+        values=jnp.concatenate([values, last_value[None]], axis=0),
+        outcome=outcome)
     value_targets = jax.lax.stop_gradient(value_targets)
     advantages = value_targets - values
     value_loss = jnp.square(advantages)

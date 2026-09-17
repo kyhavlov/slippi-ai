@@ -73,6 +73,8 @@ class ActorConfig:
   sim_2v1_stocks: int = 1
   sim_endgame_capacity: int = 32
   sim_endgame_warmup_frames: int = 128
+  sim_combo_practice: bool = False
+  sim_combo_defender_pool: str = ''  # Empty selects all eight practice defenders.
   sim_max_game_frames: int = 28800
   seed: int = 0
 
@@ -213,7 +215,8 @@ class LearnerManager:
 
     if config.actor.use_sim_envs:
       from slippi_ai.sim_env.observations import TEAM_IDS
-      batch_size = sum(n * (p if config.opponent.should_train() else TEAM_IDS[p].count(0))
+      main_team = 1 if config.actor.sim_combo_practice else 0
+      batch_size = sum(n * (p if config.opponent.should_train() else TEAM_IDS[p].count(main_team))
                        for p, n in config.actor.sim_counts())
     else:
       batch_size = config.actor.num_envs * (2 if config.opponent.should_train() else 1)
@@ -339,11 +342,32 @@ def run(config: Config):
     raise ValueError('Dynamic character/name assignment requires native simulator environments')
   if config.actor.sim_env_mix and not config.actor.use_sim_envs:
     raise ValueError('sim_env_mix requires use_sim_envs=True')
+  if config.actor.sim_combo_practice and not config.actor.use_sim_envs:
+    raise ValueError('Combo practice requires native simulator environments')
+  combo_defender_characters = None
   if config.actor.use_sim_envs:
     from slippi_ai.sim_env.observations import TEAM_IDS
     counts = config.actor.sim_counts()
-    trained = sum(n * (p if config.opponent.should_train() else TEAM_IDS[p].count(0))
+    main_team = 1 if config.actor.sim_combo_practice else 0
+    trained = sum(n * (p if config.opponent.should_train() else TEAM_IDS[p].count(main_team))
                   for p, n in counts)
+    if config.actor.sim_combo_practice:
+      from slippi_ai.sim_env.combo_practice import CHARACTERS
+      combo_defender_characters = (tuple(dict.fromkeys(
+          melee.Character[c.strip().upper()].value
+          for c in config.actor.sim_combo_defender_pool.split(',')))
+          if config.actor.sim_combo_defender_pool else CHARACTERS)
+      if not set(combo_defender_characters).issubset(CHARACTERS):
+        raise ValueError('Unsupported combo practice defender character')
+      pool = {melee.Character[c.strip().upper()].value for c in config.actor.sim_character_pool.split(',')}
+      if (counts != [(3, config.actor.num_envs)] or config.opponent.type != OpponentType.OTHER
+          or config.actor.sim_endgame_capacity
+          or config.actor.sim_2v1_stocks != 1 or config.actor.use_fake_envs or not config.actor.async_envs
+          or not {1, 7, *combo_defender_characters}.issubset(pool)
+          or config.learner.reward.handoff_damage_ratio != 0):
+        raise ValueError('Combo practice requires only fresh 2v1 lanes, a frozen opponent, '
+                         'Fox/Sheik attackers and the selected defenders in the character pool, '
+                         'one stock, and zero handoff bonus')
     for name, size, batch in (
         ('microbatch_size', config.learner.microbatch_size, trained * config.learner.ppo.num_batches),
         ('teacher_mbs', config.learner.teacher_mbs or config.learner.microbatch_size, trained),
@@ -531,6 +555,9 @@ def run(config: Config):
       opponent_chars = config.agent.char
     elif config.opponent.type == OpponentType.OTHER:
       opponent_kwargs = config.opponent.other.get_kwargs()
+      if config.actor.sim_combo_practice:
+        opponent_kwargs['state'] = execution_lib.configure_training(
+            opponent_kwargs['state'], config.controller_nerfs)
       opponent_names = config.opponent.other.name
       opponent_chars = config.opponent.other.char
     else:
@@ -620,8 +647,9 @@ def run(config: Config):
     if allowed is not None and any(character not in allowed for character in pool):
       raise ValueError('sim_character_pool is outside the policy character domain')
     other_config = config.agent if config.opponent.type == OpponentType.SELF else config.opponent.other
-    team_configs = (config.agent, other_config)
-    if config.agent.name_allowlist or other_config.name_allowlist:
+    main_team = 1 if config.actor.sim_combo_practice else 0
+    team_configs = (other_config, config.agent) if main_team else (config.agent, other_config)
+    if config.agent.name_allowlist or other_config.name_allowlist or config.actor.sim_combo_practice:
       from slippi_ai.sim_env.matchmaking import Matchmaking
       matchmaking = Matchmaking.build(pool,
           tuple(c.name_allowlist for c in team_configs),
@@ -642,14 +670,14 @@ def run(config: Config):
       stocks.extend([config.actor.sim_2v1_stocks if num_players == 3 else 4] * num_envs)
       offset += num_envs
     sim_layout = Layout([kwargs['players'] for kwargs in dolphin_kwargs])
-    row_names = np.where(sim_layout.teams == 0,
+    row_names = np.where(sim_layout.teams == main_team,
                          np.asarray(main_agent_names)[sim_layout.env_indices],
                          np.asarray(opp_names)[sim_layout.env_indices])
     if config.opponent.should_train():
       indices = {PORT: np.arange(sim_layout.num_players)}
     else:
       indices = {key: np.flatnonzero(sim_layout.teams == team)
-                 for team, key in ((0, PORT), (1, ENEMY_PORT))}
+                 for team, key in ((main_team, PORT), (1 - main_team, ENEMY_PORT))}
     rollout_agent_kwargs = {}
     for key, rows in indices.items():
       kwargs = agent_kwargs[key].copy()
@@ -679,6 +707,9 @@ def run(config: Config):
           endgame_capacity=(config.actor.sim_endgame_capacity
                             if {3, 4}.issubset(dict(counts)) else 0),
           endgame_warmup=config.actor.sim_endgame_warmup_frames,
+          combo_practice=config.actor.sim_combo_practice,
+          combo_defender_characters=combo_defender_characters,
+          combo_practice_log_dir=os.path.join(expt_dir, 'combo_practice'),
           max_game_frames=config.actor.sim_max_game_frames,
       )
 
@@ -795,6 +826,9 @@ def run(config: Config):
     extras = dict(
         total_frames=total_frames,
     )
+    if config.actor.sim_combo_practice:
+      extras['combo_practice'] = learner_manager.actor.combo_practice_interval()
+      extras['combo_practice_cumulative'] = learner_manager.actor.combo_practice_summary()
     if learner_manager.win_calibration is not None:
       calibration = learner_manager.win_calibration.flush()
       extras['win_probability'] = calibration

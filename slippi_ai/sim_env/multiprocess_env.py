@@ -190,6 +190,9 @@ class MultiprocessSimEnvironment:
       collect_combat_stats: bool = False,
       matchmaking=None,
       controller_nerfs=None,
+      combo_practice=False,
+      combo_defender_characters=None,
+      combo_practice_trace_dir=None,
   ):
     self._num_envs = num_envs
     if controller_nerfs is None or isinstance(controller_nerfs, tp.Mapping):
@@ -256,9 +259,10 @@ class MultiprocessSimEnvironment:
     self.replay_inputs = None
     if endgame_capacity < 0:
       raise ValueError('Endgame capacity cannot be negative')
-    if endgame_capacity:
+    if endgame_capacity or combo_practice:
       from slippi_ai.sim_env.endgames import EndgameBank, REPLAY_DTYPE, replay_inputs
-      self.endgame_bank = EndgameBank(self._context, endgame_capacity, endgame_warmup,
+      if endgame_capacity:
+        self.endgame_bank = EndgameBank(self._context, endgame_capacity, endgame_warmup,
                                        controller_nerfs=execution_enabled)
       self._replay_raw = self._misc_owner.array((self._env_runahead, num_players), REPLAY_DTYPE)
       self._replay_buffer = trajectory_buffer_from_struct(replay_inputs(self._replay_raw))
@@ -272,6 +276,8 @@ class MultiprocessSimEnvironment:
     ]
     self._stop_event = self._context.Event()
     self._completed_queue = self._context.Queue()
+    self._completed_counts = self._context.RawArray('q', self._num_workers)
+    self._completed_received = 0
     self._error_queue = self._context.Queue()
     self._processes: list[BaseProcess] = []
 
@@ -300,6 +306,10 @@ class MultiprocessSimEnvironment:
               stocks=stocks[start],
               endgame_bank=self.endgame_bank,
               controller_nerfs=controller_nerfs[start:stop],
+              combo_practice=combo_practice,
+              combo_defender_characters=combo_defender_characters,
+              combo_practice_trace_dir=combo_practice_trace_dir if start == 0 else None,
+              replay_enabled=self._replay_raw is not None,
               action_delay=action_delay,
               collect_combat_stats=collect_combat_stats,
               matchmaking=matchmaking,
@@ -317,6 +327,7 @@ class MultiprocessSimEnvironment:
               action_written_events=action_events,
               stop_event=self._stop_event,
               completed_queue=self._completed_queue,
+              completed_counts=self._completed_counts,
               error_queue=self._error_queue,
           ),
       )
@@ -427,11 +438,24 @@ class MultiprocessSimEnvironment:
 
   def pop_completed_games(self) -> list[dict[str, tp.Any]]:
     games = []
+    # Queue.put uses feeder threads: an empty pipe does not mean all published
+    # records have arrived. Drain through the workers' published watermark.
+    expected = sum(self._completed_counts)
+    while self._completed_received < expected:
+      try:
+        completed = self._completed_queue.get(timeout=0.1)
+      except queue.Empty:
+        self._check_worker_errors()
+        continue
+      games.extend(completed)
+      self._completed_received += len(completed)
     while True:
       try:
-        games.extend(self._completed_queue.get_nowait())
+        completed = self._completed_queue.get_nowait()
       except queue.Empty:
         return games
+      games.extend(completed)
+      self._completed_received += len(completed)
 
   def _check_worker_errors(self):
     try:
@@ -455,6 +479,10 @@ def _worker_main(
     stocks: int,
     endgame_bank,
     controller_nerfs,
+    combo_practice,
+    combo_defender_characters,
+    combo_practice_trace_dir,
+    replay_enabled,
     action_delay: int,
     collect_combat_stats: bool,
     matchmaking,
@@ -472,6 +500,7 @@ def _worker_main(
     action_written_events: list[Event],
     stop_event: Event,
     completed_queue: mp.Queue,
+    completed_counts,
     error_queue: mp.Queue,
 ):
   obs_alloc = alloc_from_specs(obs_specs)
@@ -500,7 +529,7 @@ def _worker_main(
     assignment_slots = misc_attacher.array(
         (env_runahead, obs_buffer.slots[0].needs_reset.size), ASSIGNMENT_DTYPE)
     replay_slots = None
-    if endgame_bank is not None:
+    if replay_enabled:
       from slippi_ai.sim_env.endgames import REPLAY_DTYPE, replay_inputs
       raw = misc_attacher.array((env_runahead, obs_buffer.slots[0].needs_reset.size), REPLAY_DTYPE)
       replay_slots = trajectory_buffer_from_struct(replay_inputs(raw[:, group.player_slice])).slots
@@ -517,6 +546,9 @@ def _worker_main(
         stocks=stocks,
         endgame_bank=endgame_bank,
         controller_nerfs=controller_nerfs,
+        combo_practice=combo_practice,
+        combo_defender_characters=combo_defender_characters,
+        combo_practice_trace_dir=combo_practice_trace_dir,
         action_delay=action_delay,
         collect_combat_stats=collect_combat_stats,
         matchmaking=matchmaking,
@@ -582,6 +614,7 @@ def _worker_main(
         for game in completed_games:
           game['env_id'] += offset
         completed_queue.put(completed_games)
+        completed_counts[worker_id] += len(completed_games)
 
       index = (index + 1) % env_runahead
   except BaseException:
