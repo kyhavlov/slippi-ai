@@ -9,6 +9,39 @@ from slippi_ai.jax import optimizers, policy_learner
 
 
 class OptimizersTest(unittest.TestCase):
+  def test_muon_vectors_use_clipped_nesterov_with_zero_lr_warmup(self):
+    params = {'bias': jnp.array([2., -3.])}
+    tx = optimizers.muon(optax.join_schedules([
+        optax.constant_schedule(0), optax.constant_schedule(.01)], [1]))
+    state = tx.init(params)
+    expected_momentum = np.zeros(2)
+    for step, gradient in enumerate(([3., 4.], [-.1, .2], [0., 0.])):
+      g = np.array(gradient)
+      g *= min(1, 1.5 / (np.linalg.norm(g) + 1e-6))
+      expected_momentum = .95 * expected_momentum + g
+      expected = -(0 if step == 0 else .01) * (g + .95 * expected_momentum)
+      updates, state = jax.jit(tx.update)({'bias': jnp.array(gradient)}, state, params)
+      np.testing.assert_allclose(updates['bias'], expected, atol=1e-8)
+    self.assertEqual(state[0].trace['bias'].dtype, jnp.float32)
+
+  def test_muon_matrix_scaling_uses_flax_output_axis_and_zero_is_finite(self):
+    rng = np.random.default_rng(12)
+    kernel = jnp.asarray(rng.normal(size=(4, 12)), jnp.float32)
+    tx = optimizers.muon(.01)
+    def update(g):
+      return jax.jit(tx.update)({'kernel': g}, tx.init({'kernel': g}))[0]['kernel']
+    wide = update(kernel)
+    tall = update(kernel.T)
+    np.testing.assert_allclose(wide, tall.T * np.sqrt(3), rtol=1e-4, atol=1e-6)
+    np.testing.assert_allclose(wide, update(kernel * 100), rtol=1e-4, atol=1e-6)
+    np.testing.assert_array_equal(update(jnp.zeros_like(kernel)), 0)
+    large_half = (kernel * 1000).astype(jnp.float16)
+    np.testing.assert_allclose(update(large_half), update(large_half.astype(jnp.float32)),
+                               rtol=1e-5, atol=1e-7)
+    # The five-step approximation should be near the polar factor's singular values.
+    singular_values = np.linalg.svd(np.asarray(wide / (.01 * np.sqrt(3))), compute_uv=False)
+    self.assertTrue(np.all((singular_values > .85) & (singular_values < 1.15)))
+
   def test_cautious_decay_selects_adam_direction_and_excludes_vectors(self):
     params = {
         'kernel': jnp.array([[2., -2., 2., -2., 0.]]),

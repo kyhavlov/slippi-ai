@@ -148,7 +148,6 @@ class AgentManager:
     self.character = _resolve_character(agent_config, teacher_state, port)
 
     if not self.found:
-      run_lib.reset_optimizer_steps(teacher_state)
       rl_state = teacher_state
       self.save_path = None
       self.step = 0
@@ -180,7 +179,7 @@ class AgentManager:
         policy=policy,
         value_function=value_function,
     )
-    self.learner.restore_from_imitation(rl_state['state'])
+    self.learner.restore_from_imitation(rl_state['state'], restore_optimizers=self.found)
 
   def set_opponent(self, character: melee.Character):
     char_name = self.character.name.lower()

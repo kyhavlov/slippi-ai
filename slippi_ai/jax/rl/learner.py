@@ -14,7 +14,7 @@ from flax import nnx
 
 from slippi_ai import data, reward as reward_lib, utils
 from slippi_ai.evaluators import Trajectory
-from slippi_ai.jax import jax_utils, embed, rl_lib
+from slippi_ai.jax import jax_utils, embed, optimizers, rl_lib
 from slippi_ai.jax import value_function as vf_lib
 from slippi_ai.jax import win_probability as win_lib
 from slippi_ai.jax.policies import Policy, UnrollOutputs, ControllerType
@@ -38,8 +38,13 @@ _DEFAULT_FP16_POLICY_LOSS_SCALE = 1024
 @dataclasses.dataclass
 class LearnerConfig:
   learning_rate: float = 1e-4
+  optimizer: str = 'adam'
   policy_gradient_weight: float = 1
   kl_teacher_weight: float = 1e-1
+  kl_teacher_final_weight: tp.Optional[float] = None
+  kl_teacher_anneal_updates: int = 0  # inclusive endpoints; excludes optimizer burn-in
+  kl_teacher_anneal_start_update: int = 1
+  kl_teacher_anneal_end_update: tp.Optional[int] = None
   reverse_kl_teacher_weight: float = 0
   entropy_weight: float = 0
   value_cost: float = 0.5
@@ -65,6 +70,27 @@ class LearnerConfig:
   value_loss_scale: tp.Optional[float] = None
 
   def __post_init__(self):
+    if self.optimizer not in ('adam', 'muon'):
+      raise ValueError('optimizer must be adam or muon')
+    if self.kl_teacher_final_weight is None:
+      if (self.kl_teacher_anneal_updates != 0 or
+          self.kl_teacher_anneal_start_update != 1 or
+          self.kl_teacher_anneal_end_update is not None):
+        raise ValueError('KL annealing requires kl_teacher_final_weight')
+    else:
+      if self.kl_teacher_anneal_start_update < 1:
+        raise ValueError('kl_teacher_anneal_start_update must be positive')
+      if self.kl_teacher_anneal_end_update is None:
+        if self.kl_teacher_anneal_updates < 2:
+          raise ValueError('kl_teacher_anneal_updates must be at least 2')
+      else:
+        if self.kl_teacher_anneal_updates != 0:
+          raise ValueError('Choose KL annealing end update or duration, not both')
+        if self.kl_teacher_anneal_end_update <= self.kl_teacher_anneal_start_update:
+          raise ValueError('KL annealing end update must exceed start update')
+      if not all(0 <= w < float('inf') for w in (
+          self.kl_teacher_weight, self.kl_teacher_final_weight)):
+        raise ValueError('KL annealing weights must be finite and nonnegative')
     if self.policy_dtype is DType.FP16 and self.policy_loss_scale is None:
       self.policy_loss_scale = _DEFAULT_FP16_POLICY_LOSS_SCALE
       logging.warning(f'Set default policy loss scale for FP16 to {self.policy_loss_scale} to stabilize training.')
@@ -150,6 +176,7 @@ def warmup_schedule(burnin_steps: int, base_value: float):
   normal = optax.constant_schedule(base_value)
   return optax.join_schedules([burnin, normal], [burnin_steps])
 
+
 class MBKwargs(tp.TypedDict):
   microbatch_size: int
   input_batch_dims: int | tuple
@@ -189,25 +216,21 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       raise ValueError('win_probability.target_batches must divide ppo.num_batches')
 
     self._controller_embedding = policy.controller_head.controller_embedding
+    if config.kl_teacher_final_weight is not None:
+      self.kl_teacher_weight = nnx.Variable(jnp.array(config.kl_teacher_weight, jnp.float32))
 
     # The policy update is accumulated across the trajectories in one epoch.
     # For the first value_burnin_epochs we don't train the policy at all.
     # Then for the next optimizer_burnin_epochs we train the policy for a
     # single epoch with learning_rate=0 to initialize the optimizer state.
 
+    optimizer = optimizers.muon if config.optimizer == 'muon' else optax.adam
     self.policy_schedule = warmup_schedule(
-        config.optimizer_burnin_epochs,
-        config.learning_rate,
-    )
-
+        config.optimizer_burnin_epochs, config.learning_rate)
     self.policy_optimizer = nnx.Optimizer(
-        policy,
-        optax.adam(self.policy_schedule),
-        wrt=nnx.Param)
+        policy, optimizer(self.policy_schedule), wrt=nnx.Param)
     self.value_optimizer = nnx.Optimizer(
-        self.value_function,
-        optax.adam(config.learning_rate),
-        wrt=nnx.Param)
+        value_function, optimizer(config.learning_rate), wrt=nnx.Param)
 
     self.discount = rl_lib.discount_from_halflife(config.reward_halflife)
 
@@ -376,6 +399,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       trajectory: Trajectory,
       initial_state: LearnerState,
   ):
+    trajectory = jax.device_put(update_rewards(trajectory, self._config.reward))
     _, teacher_state = self.unroll_teacher(trajectory, initial_state.teacher)
     metrics, vf_state, _ = self.unroll_vf(trajectory, initial_state.value_function)
     return metrics, LearnerState(teacher=teacher_state, value_function=vf_state)
@@ -466,10 +490,12 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
 
     ppo_objective = jnp.minimum(rhos * advantages, clipped_rhos * advantages)
 
+    kl_teacher_weight = (self.kl_teacher_weight[...] if self._config.kl_teacher_final_weight is not None
+                         else self._config.kl_teacher_weight)
     loss = (
         - self._config.policy_gradient_weight * ppo_objective
         + self._config.ppo.beta * actor_kl
-        + self._config.kl_teacher_weight * teacher_kl
+        + kl_teacher_weight * teacher_kl
         + self._config.reverse_kl_teacher_weight * reverse_teacher_kl
         - self._config.entropy_weight * entropy
     )
@@ -517,6 +543,9 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       train: bool = True,
   ) -> dict:
     """One epoch of PPO: accumulate gradients over all trajectories."""
+
+    if train and self._config.kl_teacher_final_weight is not None:
+      self.update_teacher_kl_weight()
 
     # Instead of scanning over the trajectories we simply batch them and let
     # microbatching handle the scan.
@@ -581,6 +610,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         mean=jnp.sum(actor_kl * kl_weight) / jnp.maximum(jnp.sum(kl_weight), 1),
         max=jnp.max(actor_kl),
     )
+    if self._config.kl_teacher_final_weight is not None:
+      metrics['kl_teacher_weight'] = self.kl_teacher_weight[...]
     return metrics
 
   def _ppo(
@@ -735,7 +766,6 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     Args:
       trajectories: List of trajectories (one per PPO batch).
       initial_state: Initial recurrent states for teacher and value function.
-      num_epochs: Number of PPO epochs. Defaults to config value.
 
     Returns:
       Tuple of (new hidden state, metrics dict).
@@ -771,11 +801,30 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
 
     return final_state, metrics
 
+  def update_teacher_kl_weight(self) -> Array:
+    config = self._config
+    # Coefficient for the upcoming one-based policy update; burn-in is excluded.
+    update = jnp.maximum(
+        self.policy_optimizer.step[...].astype(jnp.int32) - config.optimizer_burnin_epochs, 0) + 1
+    start = config.kl_teacher_anneal_start_update
+    end = config.kl_teacher_anneal_end_update
+    if end is None:
+      end = start + config.kl_teacher_anneal_updates - 1
+    progress = jnp.clip((update - start) / (end - start), 0., 1.)
+    weight = config.kl_teacher_weight + progress * (
+        config.kl_teacher_final_weight - config.kl_teacher_weight)
+    self.kl_teacher_weight[...] = weight
+    return weight
+
   def get_state(self) -> dict:
     return jax_utils.get_module_state(self)
 
-  def restore_from_imitation(self, state_dict: dict):
+  def restore_from_imitation(self, state_dict: dict, *, restore_optimizers: bool = True):
     # Assumes policy/value function + optimizers have the same keys as in
     # imitation checkpoints. There is no teacher state but that's ok since
     # nn.update only needs the updates to be a subset of the state.
+    if restore_optimizers and 'lr_frames' in state_dict:
+      raise ValueError('Frame-based LR decay is retired; use archived sources to resume training')
+    if not restore_optimizers:
+      state_dict = {key: state_dict[key] for key in ('policy', 'value_function')}
     jax_utils.set_module_state(self, state_dict)

@@ -46,7 +46,7 @@ class RuntimeConfig:
   expt_dir: tp.Optional[str] = None
   tag: tp.Optional[str] = None
 
-  max_step: int = 10
+  max_step: tp.Optional[int] = 10  # None runs until explicitly stopped.
   max_runtime: tp.Optional[int] = None
   log_interval: int = 10   # seconds between logging
   save_interval: int = 300  # seconds between saving to disk
@@ -331,16 +331,6 @@ def concise_name(name: str) -> str:
     return 'MP'
   return name
 
-def reset_optimizer_steps(imitation_state: dict):
-  for key in ['policy_optimizer', 'value_optimizer']:
-    if key in imitation_state['state']:
-      imitation_state['state'][key]['step'] = np.array(0, np.int32)
-    else:
-      logging.warning(
-          'Imitation checkpoint is missing %s state; using a fresh optimizer.',
-          key)
-
-
 def run(config: Config):
   if config.actor.sim_env_mix and not config.actor.use_sim_envs:
     raise ValueError('sim_env_mix requires use_sim_envs=True')
@@ -385,9 +375,19 @@ def run(config: Config):
 
   if restore_path:
     rl_state = jax_saving.load_state_from_disk(restore_path)
+    if rl_state['rl_config']['learner'].get('gae_lambda', 1.0) != 1.0:
+      raise ValueError('GAE training has been retired; this checkpoint is still usable for inference.')
+
+    if rl_state['rl_config']['learner'].get('lr_decay', {}).get('frames') is not None:
+      raise ValueError('Frame-based LR decay is retired; use archived sources to resume training')
+    if rl_state['rl_config'].get('actor', {}).get('sim_curriculum_envs', 0):
+      raise ValueError('Captured-punish curriculum is retired; use archived sources to resume training')
 
     previous_config = flag_utils.dataclass_from_dict(
         Config, rl_state['rl_config'])
+
+    if config.learner.optimizer != previous_config.learner.optimizer:
+      raise ValueError('Resuming RL requires the checkpoint optimizer; start from IL to change it')
 
     if (restore_from_checkpoint and previous_config.restore
         and previous_config.restore != config.restore):
@@ -442,9 +442,6 @@ def run(config: Config):
         network=vf_state['config']['network'],
     )
 
-  if not restore_path:
-    reset_optimizer_steps(rl_state)
-
   if 'value_function' not in teacher_state['config']:
     raise ValueError('teacher was not trained with a value function')
 
@@ -490,7 +487,7 @@ def run(config: Config):
   )
 
   params = jax.tree.map(jnp.asarray, rl_state['state'])
-  learner.restore_from_imitation(params)
+  learner.restore_from_imitation(params, restore_optimizers=bool(restore_path))
   checkpoint_config = copy.deepcopy(rl_state['config'])
   checkpoint_config['value_function']['win_probability'] = pretraining_config.value_function.win_probability
   checkpoint_config['policy']['delay'] = policy.delay
@@ -805,6 +802,8 @@ def run(config: Config):
     print(f'actor_kl: mean={mean_actor_kl:.3g} max={max_actor_kl:.3g}')
     teacher_kl = post_update['teacher_kl']
     print(f'teacher_kl: {teacher_kl:.3g}')
+    if 'kl_teacher_weight' in post_update:
+      print(f'teacher_kl_weight: {float(post_update["kl_teacher_weight"]):.8g}')
     print(f'uev: {learner_metrics["value"]["uev"]:.3f}')
     if config.opponent.type is not OpponentType.SELF:
       print(f'ko_diff: {metrics["ko_diff"]:.3f}')
@@ -848,7 +847,8 @@ def run(config: Config):
   previous_policy_updates = max(
       int(np.asarray(learner.policy_optimizer.step)) - config.learner.optimizer_burnin_epochs, 0)
   try:
-    for i in range(config.runtime.max_step):
+    iterations = itertools.count() if config.runtime.max_step is None else range(config.runtime.max_step)
+    for i in iterations:
       with step_profiler:
         if i > 0 and reset_interval and i % reset_interval == 0:
           logging.info('Resetting environments')
