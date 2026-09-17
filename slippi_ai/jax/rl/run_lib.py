@@ -32,7 +32,7 @@ from slippi_ai.jax.agents import DType
 from slippi_ai.jax import jax_utils
 from slippi_ai.jax import train_vf
 from slippi_ai.jax import saving as jax_saving
-from slippi_ai.jax import train_lib
+from slippi_ai.jax import train_lib, train_policy
 from slippi_ai.jax import win_probability as win_lib
 from slippi_ai.jax.rl import learner as learner_lib
 from slippi_ai.types import Game
@@ -321,7 +321,7 @@ class Logger:
     to_log = utils.map_nt(
         lambda *xs: np.mean(xs), *self.buffer)
     to_log.update(extras)
-    train_lib.log_stats(to_log, step)
+    train_policy.log_stats(to_log, step)
     self.buffer.clear()
     return to_log
 
@@ -359,7 +359,7 @@ def run(config: Config):
       raise ValueError('sim_2v1_stocks must be in 1..255')
     if config.actor.sim_endgame_capacity < 0:
       raise ValueError('sim_endgame_capacity cannot be negative')
-  tag = config.runtime.tag or train_lib.get_experiment_tag()
+  tag = config.runtime.tag or train_policy.get_experiment_tag()
   expt_dir = config.runtime.expt_dir
   if expt_dir is None:
     expt_dir = os.path.join(config.runtime.expt_root, tag)

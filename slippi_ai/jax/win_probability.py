@@ -33,16 +33,52 @@ class Config:
       raise ValueError('Win-probability advantages require the head to be enabled')
 
 
-def make_head(input_size, rngs):
-  return nnx.Sequential(
+STATE_SIZE = 4 * (33 + 3) + 64 + 1
+
+
+def state_features(game):
+  """Compact team-ordered observation; canonicalize the two opponent slots."""
+  players = []
+  keys = []
+  for player in (game.p0, game.p1, game.p2, game.p3):
+    active = player.stocks_left > 0
+    stocks = jnp.asarray(player.stocks_left, jnp.float32)
+    percent = jnp.where(active, player.percent, 0).astype(jnp.float32)
+    character = jnp.where(active, player.character, 0)
+    players.append(jnp.concatenate([
+        jax.nn.one_hot(character, 33) * active[..., None],
+        jnp.stack([stocks / 4, percent / 100, active], axis=-1),
+    ], axis=-1))
+    keys.append((stocks, character, percent))
+  # Lexicographic comparison avoids a sort across the time/batch dimensions.
+  a, b = keys[2:]
+  swap = ((a[0] > b[0]) | ((a[0] == b[0]) & (
+      (a[1] > b[1]) | ((a[1] == b[1]) & (a[2] > b[2])))))[..., None]
+  p2, p3 = players[2:]
+  return jnp.concatenate([
+      players[0], players[1], jnp.where(swap, p3, p2), jnp.where(swap, p2, p3),
+      jax.nn.one_hot(game.stage, 64), game.is_teams[..., None].astype(jnp.float32),
+  ], axis=-1)
+
+
+def make_head(input_size, rngs, direct_state=False):
+  head = nnx.Sequential(
       nnx.Linear(input_size, 128, rngs=rngs), jax.nn.relu,
       nnx.Linear(128, 1, kernel_init=nnx.initializers.zeros_init(), rngs=rngs))
+  if direct_state:
+    head.state_projection = nnx.Linear(
+        STATE_SIZE, 128, use_bias=False,
+        kernel_init=nnx.initializers.zeros_init(), rngs=rngs)
+  return head
 
 
-def logits(head, features, gradient_scale=0):
+def logits(head, features, gradient_scale=0, game=None):
   features = jnp.asarray(features, jnp.float32)
   stopped = jax.lax.stop_gradient(features)
   features = stopped + gradient_scale * (features - stopped)
+  if hasattr(head, 'state_projection'):
+    hidden = head.layers[0](features) + head.state_projection(state_features(game))
+    return head.layers[2](head.layers[1](hidden)).squeeze(-1)
   return head(features).squeeze(-1)
 
 

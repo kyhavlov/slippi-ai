@@ -25,7 +25,7 @@ from slippi_ai.policies import Platform
 from slippi_ai.jax import (
     embed as embed_lib,
     saving,
-    train_lib,
+    train_lib, train_policy,
     jax_utils,
     networks,
     vf_learner as learner_lib,
@@ -38,6 +38,7 @@ _field = utils.field
 @dataclasses.dataclass
 class RuntimeConfig:
   max_runtime: int = 1 * 60 * 60  # maximum runtime in seconds
+  max_step: tp.Optional[int] = None
   log_interval: int = 10  # seconds between logging
   save_interval: int = 300  # seconds between saving to disk
 
@@ -95,14 +96,14 @@ class TrainManager:
     self.step_profiler = utils.Profiler()
     self.data_sharding = data_sharding
     self.epoch_offset = epoch_offset
-    self.last_epoch = 0.
+    self.last_epoch = epoch_offset
 
     hidden_state = learner.initial_state(data_source.batch_size, self.rngs)
     if data_sharding is not None:
       hidden_state = jax_utils.device_put(hidden_state, data_sharding)
     self.hidden_state = hidden_state
 
-  def step(self) -> tuple[dict, data_lib.BatchWithMeta]:
+  def step(self) -> tuple[dict, data_lib.Batch]:
     stats = {}
 
     with self.data_profiler:
@@ -112,15 +113,16 @@ class TrainManager:
 
     with self.step_profiler:
       learner_stats, self.hidden_state = self.learner.step(
-          batch_with_meta.batch, self.hidden_state, **self.step_kwargs)
+          batch_with_meta, self.hidden_state, **self.step_kwargs)
+      jax.block_until_ready(learner_stats)
       stats.update(learner_stats)
 
     return stats, batch_with_meta
 
 
 def print_losses(name: str, stats: dict):
-  loss = train_lib.mean(stats['value']['loss'])
-  uev = train_lib.mean(stats['value']['uev'])
+  loss = train_policy.mean(stats['value']['loss'])
+  uev = train_policy.mean(stats['value']['uev'])
   print(f'{name}: loss={loss:.4f} uev={uev:.4f}')
 
 
@@ -130,11 +132,11 @@ def train(config: Config):
 
 
 def _train(config: Config, exit_stack: contextlib.ExitStack):
-  tag = config.tag or train_lib.get_experiment_tag()
+  tag = config.tag or train_policy.get_experiment_tag()
   expt_dir = config.expt_dir
   if expt_dir is None:
     expt_dir = os.path.join(config.expt_root, tag)
-    os.makedirs(expt_dir, exist_ok=True)
+  os.makedirs(expt_dir, exist_ok=True)
   config.expt_dir = expt_dir
   logging.info('experiment directory: %s', expt_dir)
 
@@ -174,6 +176,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
 
     restore_config = flag_utils.dataclass_from_dict(
         Config, restored_state['config'])
+    restore_config.observation = obs_lib.config_from_checkpoint(restored_state['config'])
 
     for key in ['network', 'embed', 'observation', 'max_names']:
       current = getattr(config, key)
@@ -190,7 +193,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
     imitation_config = flag_utils.dataclass_from_dict(
         train_lib.Config, imitation_state['config'])
 
-    config.observation = imitation_config.observation
+    config.observation = obs_lib.config_from_checkpoint(imitation_state['config'])
     config.max_names = imitation_config.max_names
     name_map = imitation_state['name_map']
   else:
@@ -229,6 +232,9 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
       data_sharding=data_sharding,
   )
 
+  if restored:
+    jax_utils.set_module_state(learner, restored_state['state'])
+
   logging.info("Network configuration: %s", config.network['name'])
 
   ### Dataset Creation ###
@@ -247,8 +253,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
       extra_frames=1,
       observation_config=config.observation,
   )
-  exit_stack.callback(train_data.shutdown)
-  exit_stack.callback(test_data.shutdown)
+  exit_stack.callback(train_data.close)
+  exit_stack.callback(test_data.close)
 
   train_manager = TrainManager(
       learner, train_data, dict(train=True),
@@ -256,16 +262,6 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
   test_manager = TrainManager(
       learner, test_data, dict(train=False),
       rngs=rngs, data_sharding=data_sharding)
-
-  print_losses('initial', test_manager.step()[0])
-
-  if restored:
-    assert isinstance(restored_state, dict)
-    replicated_state = jax_utils.device_put(
-        restored_state['state'], jax_utils.replicate_sharding(mesh))
-    jax_utils.set_module_state(learner, replicated_state)
-    print_losses('post-restore', test_manager.step()[0])
-    del restored_state, replicated_state
 
   def save(eval_loss=None):
     nonlocal best_eval_loss
@@ -289,8 +285,9 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
     pickled_state = pickle.dumps(combined)
 
     logging.info('saving state to %s', pickle_path)
-    with open(pickle_path, 'wb') as f:
+    with open(pickle_path + '.tmp', 'wb') as f:
       f.write(pickled_state)
+    os.replace(pickle_path + '.tmp', pickle_path)
 
   FRAMES_PER_MINUTE = 60 * 60
   FRAMES_PER_STEP = config.data.batch_size * config.data.unroll_length
@@ -304,7 +301,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
     test_stats, _ = test_manager.step()
 
     train_stats, test_stats = utils.map_single_structure(
-        train_lib.mean, (train_stats, test_stats))
+        train_policy.mean, (train_stats, test_stats))
 
     elapsed_time = log_tracker.update(time.time())
     total_steps = step
@@ -333,7 +330,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
         test=test_stats,
         timings=timings,
     )
-    train_lib.log_stats(all_stats, total_steps)
+    train_policy.log_stats(all_stats, total_steps)
 
     print(f'step={total_steps} epoch={epoch:.3f}')
     print(f'sps={sps:.2f} mps={mps:.2f} eph={eph:.2e}')
@@ -344,7 +341,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
           f' step={step_time:.3f}')
     print()
 
-  last_train_epoch_evaluated = 0.
+  last_train_epoch_evaluated = train_epoch
 
   def maybe_eval(force: bool = False):
     nonlocal best_eval_loss, last_train_epoch_evaluated
@@ -357,7 +354,6 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
     per_step_eval_stats: list[dict] = []
 
     def time_mean(x: jax.Array, axis: int = 1) -> np.ndarray:
-      assert x.shape[axis] == config.data.unroll_length
       return np.mean(np.asarray(x), axis=axis)
 
     start_time = time.perf_counter()
@@ -405,7 +401,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
         num_batches=len(per_step_eval_stats),
     )
 
-    mean_stats = utils.map_single_structure(train_lib.mean, eval_stats)
+    mean_stats = utils.map_single_structure(train_policy.mean, eval_stats)
 
     to_log = dict(
         counters,
@@ -413,7 +409,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
         eval_timings=timings,
     )
 
-    train_lib.log_stats(to_log, step, take_mean=False)
+    train_policy.log_stats(to_log, step, take_mean=False)
 
     eval_loss = mean_stats['value']['loss']
 
@@ -435,7 +431,9 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
 
   maybe_eval(force=config.runtime.eval_at_start)
 
-  while time.time() - start_time < runtime.max_runtime:
+  maybe_save = utils.periodically(runtime.save_interval)(save)
+  while (time.time() - start_time < runtime.max_runtime
+         and (runtime.max_step is None or step < runtime.max_step)):
     with train_profiler:
       train_stats, _ = train_manager.step()
 
@@ -445,5 +443,6 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
 
     maybe_log(train_stats)
     maybe_eval()
+    maybe_save()
 
-  maybe_eval(force=True)
+  save()

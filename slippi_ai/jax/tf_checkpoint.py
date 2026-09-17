@@ -250,6 +250,7 @@ def policy_from_tf_config(
       controller_head=controller_head,
       delay=policy_config.delay,
       win_probability=policy_config.win_probability,
+      win_probability_state=policy_config.win_probability_state,
       rngs=rngs,
   )
 
@@ -262,7 +263,7 @@ def _convert_mlp(params: ArrayTree, reader: LeafReader, path: str) -> None:
 
 
 def _convert_item_embeddings(params: ArrayTree, reader: LeafReader) -> None:
-  modules = params['network']['_embed_module'].get('_embedding_modules', {})
+  modules = params['network'].get('_embed_module', {}).get('_embedding_modules', {})
   for index in _numeric_keys(modules):
     _convert_mlp(params, reader, f'network/_embed_module/_embedding_modules/{index}/_mlp')
 

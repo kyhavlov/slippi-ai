@@ -22,6 +22,7 @@ from slippi_ai import (
     utils,
 )
 from slippi_ai.jax import saving as jax_saving
+from slippi_ai.jax import train_policy
 from slippi_ai.jax import train_lib as jax_train_lib
 from slippi_ai.jax.rl import learner as learner_lib
 from slippi_ai.jax.rl import run_lib
@@ -317,7 +318,7 @@ class ExperimentManager:
 
 
 def run(config: Config):
-  tag = config.runtime.tag or jax_train_lib.get_experiment_tag()
+  tag = config.runtime.tag or train_policy.get_experiment_tag()
   expt_dir = config.runtime.expt_dir
   if expt_dir is None:
     expt_dir = os.path.join(config.runtime.expt_root, tag)

@@ -1,5 +1,6 @@
 
 import dataclasses
+import functools
 from typing import Optional
 import typing as tp
 import types
@@ -12,7 +13,7 @@ from flax import nnx
 from slippi_ai.data import Frames
 from slippi_ai.jax.policies import Policy
 from slippi_ai.jax.networks import RecurrentState
-from slippi_ai.jax import jax_utils
+from slippi_ai.jax import jax_utils, optimizers
 from slippi_ai.jax.jax_utils import swap_axes
 
 
@@ -24,17 +25,34 @@ class LRDecayConfig:
   steps: tp.Optional[float] = None
   alpha: float = 0.1  # final lr multiplier
 
+  def __post_init__(self):
+    if self.steps is not None and not 1 <= self.steps < float('inf'):
+      raise ValueError('lr_decay.steps must be finite and at least 1')
+    if not 0 <= self.alpha <= 1:
+      raise ValueError('lr_decay.alpha must be between 0 and 1')
+
 @dataclasses.dataclass
 class LearnerConfig:
   learning_rate: float = 1e-4
   lr_decay: LRDecayConfig = dataclasses.field(default_factory=LRDecayConfig)
   weight_decay: float = 0
+  cautious_weight_decay: bool = False
   nesterov_momentum: bool = False
   use_shard_map: bool = True
   combined: bool = False
   explicit_pmean: bool = False
   smap_optimizer: bool = True
   pack_data: bool = False
+  bf16: bool = False
+  win_loss_weight: float = 1.0
+  win_trunk_gradient_scale: float = 0.0
+
+  def __post_init__(self):
+    if not 0 <= self.weight_decay < float('inf'):
+      raise ValueError('weight_decay must be finite and nonnegative')
+    for value in (self.win_loss_weight, self.win_trunk_gradient_scale):
+      if not 0 <= value < float("inf"):
+        raise ValueError("Win loss weight and gradient scale must be finite and nonnegative")
 
 # TODO: move to jax_utils
 P = tp.ParamSpec('P')
@@ -65,12 +83,23 @@ Metrics = dict[str, tp.Any]
 
 def _policy_loss_fn(
     policy: Policy, frames: Frames, initial_states: RecurrentState,
+    win_loss_weight=1.0, win_trunk_gradient_scale=0.0,
 ) -> tuple[jax_utils.Loss, Metrics, RecurrentState]:
   tm_frames: Frames = jax.tree.map(swap_axes, frames)
-  tm_loss, tm_metrics, final_states = policy.imitation_loss(tm_frames, initial_states)
+  tm_loss, tm_metrics, final_states = policy.imitation_loss(
+      tm_frames, initial_states, win_loss_weight, win_trunk_gradient_scale)
   bm_loss = jnp.mean(tm_loss, axis=0)
   bm_metrics = jax.tree.map(swap_axes, tm_metrics)
   return bm_loss, bm_metrics, final_states
+
+
+def policy_loss_fn(config: LearnerConfig):
+  loss_fn = functools.partial(
+      _policy_loss_fn, win_loss_weight=config.win_loss_weight,
+      win_trunk_gradient_scale=config.win_trunk_gradient_scale)
+  if config.bf16:
+    loss_fn = jax_utils.with_compute_dtype(loss_fn, jnp.bfloat16)
+  return loss_fn
 
 
 class PolicyLearner(nnx.Module):
@@ -85,6 +114,7 @@ class PolicyLearner(nnx.Module):
     self.policy = policy
     self.compile = compile
     self.config = config
+    self.loss_fn = policy_loss_fn(config)
 
     if config.lr_decay.steps is None:
       schedule = config.learning_rate
@@ -94,12 +124,14 @@ class PolicyLearner(nnx.Module):
           decay_steps=int(config.lr_decay.steps),
           alpha=config.lr_decay.alpha,
       )
+    self.learning_rate = schedule
 
     self.policy_optimizer = nnx.Optimizer(
         policy,
-        optax.adamw(
+        optimizers.adamw(
             schedule,
             weight_decay=config.weight_decay,
+            cautious=config.cautious_weight_decay,
             nesterov=config.nesterov_momentum),
         wrt=nnx.Param)
 
@@ -115,7 +147,7 @@ class PolicyLearner(nnx.Module):
       self.sharded_train = jax_utils.data_parallel_train(
           module=self.policy,
           optimizer=self.policy_optimizer,
-          loss_fn=_policy_loss_fn,
+          loss_fn=self.loss_fn,
           mesh=mesh,
           explicit_pmean=config.explicit_pmean,
           smap_optimizer=config.smap_optimizer,
@@ -124,12 +156,13 @@ class PolicyLearner(nnx.Module):
 
       self.sharded_run = jax_utils.shard_map_loss_fn(
           module=self.policy,
-          loss_fn=_policy_loss_fn,
+          loss_fn=self.loss_fn,
           mesh=mesh,
       )
 
   def initial_state(self, batch_size: int, rngs: nnx.Rngs) -> RecurrentState:
-    return self.policy.initial_state(batch_size, rngs)
+    state = self.policy.initial_state(batch_size, rngs)
+    return jax_utils.cast_floats_to_dtype(state, jnp.bfloat16) if self.config.bf16 else state
 
   def _step(
       self,
@@ -138,21 +171,17 @@ class PolicyLearner(nnx.Module):
       train: bool = True,
   ) -> tuple[Array, Metrics, RecurrentState]:
     """Single training/eval step for policy."""
-    tm_frames: Frames = jax.tree.map(swap_axes, bm_frames)
-
     def loss_fn(policy: Policy):
-      loss, metrics, final_states = policy.imitation_loss(tm_frames, initial_states)
-      loss = jnp.mean(loss)
-      return loss, (metrics, final_states)
+      loss, metrics, final_states = self.loss_fn(policy, bm_frames, initial_states)
+      return jnp.mean(loss), (metrics, final_states)
 
     if train:
-      (loss, (tm_metrics, final_states)), grads = nnx.value_and_grad(
+      (loss, (bm_metrics, final_states)), grads = nnx.value_and_grad(
           loss_fn, has_aux=True)(self.policy)
       self.policy_optimizer.update(self.policy, grads)
     else:
-      loss, (tm_metrics, final_states) = loss_fn(self.policy)
+      loss, (bm_metrics, final_states) = loss_fn(self.policy)
 
-    bm_metrics = jax.tree.map(swap_axes, tm_metrics)
     return loss, bm_metrics, final_states
 
   def step(

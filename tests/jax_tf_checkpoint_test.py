@@ -1,3 +1,4 @@
+import dataclasses
 import os
 from pathlib import Path
 import unittest
@@ -13,7 +14,9 @@ import tree
 from slippi_ai import data
 from slippi_ai import embed as tf_embed
 from slippi_ai import eval_lib
+from slippi_ai import saving, train_lib
 from slippi_ai.jax import embed as jax_embed
+from slippi_ai.jax import tf_checkpoint
 
 
 MODEL_PATH = Path('models/rl_doubles_v27_11000.pkl')
@@ -27,6 +30,37 @@ def _max_abs_tree(a, b) -> float:
 
 
 class JaxTfCheckpointTest(unittest.TestCase):
+
+  def test_conversion_without_learned_item_embeddings(self):
+    config = dataclasses.asdict(train_lib.Config())
+    config['network']['name'] = 'tx_like'
+    config['network']['tx_like'].update(hidden_size=32, num_layers=1)
+    config['controller_head']['name'] = 'autoregressive'
+    config['controller_head']['autoregressive'].update(
+        residual_size=8, component_depth=1)
+    config['embed']['items']['type'] = tf_embed.ItemsType.SKIP
+    config['max_names'] = 2
+    policy = saving.policy_from_config(config)
+    policy.initialize_variables()
+    state = dict(config=config, state=dict(
+        policy=tuple(variable.numpy() for variable in policy.variables)))
+    converted = tf_checkpoint.load_policy_from_tf_state(state)
+
+    game = policy.embed_game.dummy([2])
+    action = policy.controller_embedding.dummy([2])
+    names = np.array([0, 1], np.int32)
+    resetting = np.ones(2, bool)
+    embedded = policy.embed_state_action(tf_embed.StateAction(game, action, names))
+    expected, _ = policy.network.step_with_reset(
+        policy._opponent_pooling(embedded), resetting, policy.initial_state(2))
+    actual, _ = converted.network.step_with_reset(
+        data.StateAction(converted.network.encode_game(game), action, names),
+        resetting, converted.initial_state((2,)))
+    expected_logits = policy.controller_head.distance(expected, action, action).logits
+    actual_logits = converted.controller_head.distance(actual, action, action).logits
+    np.testing.assert_allclose(actual, expected, atol=1e-5, rtol=1e-5)
+    for left, right in zip(tree.flatten(expected_logits), tree.flatten(actual_logits), strict=True):
+      np.testing.assert_allclose(right, left, atol=1e-5, rtol=1e-5)
 
   def test_terminal_sentinel_categories_embed_as_empty(self):
     cases = [
@@ -43,9 +77,6 @@ class JaxTfCheckpointTest(unittest.TestCase):
         self.assertEqual(one_hot.shape, (1, embedding.size))
         self.assertFalse(np.any(one_hot))
 
-  @unittest.skipUnless(
-      MODEL_PATH.exists(),
-      f'{MODEL_PATH} is a local model fixture and is not present')
   def test_tf_checkpoint_conversion_matches_controller_distribution(self):
     batch_size = 64
     state = eval_lib.load_state(path=str(MODEL_PATH))

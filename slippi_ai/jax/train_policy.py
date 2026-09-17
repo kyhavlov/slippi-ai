@@ -1,5 +1,6 @@
 """Train a policy network via imitation learning - JAX version."""
 
+import collections
 import contextlib
 import dataclasses
 import datetime
@@ -43,6 +44,43 @@ def get_experiment_tag():
   return f'{today.year}-{today.month}-{today.day}_{secrets.token_hex(8)}'
 
 
+def imitated_characters(meta: data_lib.ChunkMeta):
+  return np.take_along_axis(
+      np.stack([getattr(meta.info.meta, f'p{i}').character for i in range(4)], axis=-1),
+      meta.info.main_player_index[..., None], axis=-1)[..., 0]
+
+
+class WinMetrics:
+  """Frame-weighted outcome scores; unknown results contribute only to coverage."""
+
+  def __init__(self):
+    self.sums = collections.defaultdict(lambda: np.zeros(4, np.float64))
+
+  def add(self, metrics, meta):
+    valid, bce, brier = (np.asarray(metrics[key]) for key in ('valid', 'loss', 'brier'))
+    characters = imitated_characters(meta)
+    singles = np.asarray(meta.info.meta.is_singles)
+    frames = np.asarray(meta.start)[:, None] + np.arange(valid.shape[1])[None]
+    groups = {'all': np.ones(valid.shape, bool),
+              'mode/singles': singles[:, None], 'mode/doubles': ~singles[:, None],
+              'phase/first_minute': frames < 3600,
+              'phase/minutes_1_to_3': (frames >= 3600) & (frames < 10800),
+              'phase/after_3_minutes': frames >= 10800}
+    for character in np.unique(characters):
+      groups[f'character/{melee.Character(int(character)).name.lower()}'] = (characters == character)[:, None]
+    for name, mask in groups.items():
+      mask = np.broadcast_to(mask, valid.shape)
+      self.sums[name] += (np.sum(valid * mask), np.sum(mask),
+                          np.sum(bce * mask), np.sum(brier * mask))
+
+  def report(self):
+    return {name: dict(known_frames=int(known), frames=int(total),
+                       coverage=known / total if total else 0,
+                       bce=bce / known if known else None,
+                       brier=brier / known if known else None)
+            for name, (known, total, bce, brier) in self.sums.items()}
+
+
 class TrainManager:
 
   def __init__(
@@ -63,7 +101,8 @@ class TrainManager:
     self.step_profiler = utils.Profiler()
     self.data_sharding = data_sharding
     self.epoch_offset = epoch_offset
-    self.last_epoch = 0.
+    self.last_epoch = epoch_offset
+    self.win_metrics = WinMetrics()
 
     hidden_state = learner.initial_state(data_source.batch_size, self.rngs)
     if data_sharding is not None:
@@ -83,28 +122,22 @@ class TrainManager:
     self.cleanup_fns = []
 
     if prefetch > 0:
-      self.batch_iterator = utils.PrefetchIteratorMT(self.batch_iterator, prefetch)
-      self.cleanup_fns.append(self.batch_iterator.stop)
+      self.batch_iterator = data_lib.PrefetchDataIterator(self.batch_iterator, prefetch)
+      self.cleanup_fns.append(self.batch_iterator.close)
 
-  def fetch_batch(self) -> tuple[data_lib.BatchWithMeta, float, data_lib.Frames]:
+  def fetch_batch(self) -> tuple[data_lib.Batch, float, data_lib.Frames]:
     batch_with_meta, epoch = next(self.data_source)
     epoch += self.epoch_offset
-    batch = batch_with_meta.batch
+    batch = batch_with_meta.frames
 
     if np.any(batch.is_resetting[:, 1:]):
       raise ValueError("Unexpected mid-episode reset.")
 
-    state_action = data_lib.StateAction(
-        state=batch.game,
-        action=batch.game.p0.controller,
-        name=batch.name,
-    )
-    state_action = self._encode_state_action(state_action)
-
-    frames = data_lib.Frames(
-        state_action=state_action,
-        is_resetting=batch.is_resetting,
-        reward=batch.reward,
+    frames = batch._replace(
+        state_action=self._encode_state_action(batch.state_action),
+        outcome=np.broadcast_to(
+            np.asarray(batch_with_meta.meta.info.outcome, np.float32)[:, None],
+            batch.is_resetting.shape),
     )
 
     if self.prefetch > 0:
@@ -116,7 +149,7 @@ class TrainManager:
     for fn in self.cleanup_fns:
       fn()
 
-  def step(self) -> tuple[dict, data_lib.BatchWithMeta]:
+  def step(self) -> tuple[dict, data_lib.Batch]:
     stats = {}
 
     with self.data_profiler:
@@ -127,7 +160,11 @@ class TrainManager:
     with self.step_profiler:
       learner_stats, self.hidden_state = self.learner.step(
           frames, self.hidden_state, **self.step_kwargs)
+      jax.block_until_ready(learner_stats)
       stats.update(learner_stats)
+
+    if 'win' in stats['policy']:
+      self.win_metrics.add(stats['policy']['win'], batch.meta)
 
     return stats, batch
 
@@ -157,9 +194,12 @@ _field = utils.field
 class RuntimeConfig:
   max_runtime: int = 1 * 60 * 60  # maximum runtime in seconds
   max_step: tp.Optional[int] = None  # maximum number of training steps
+  save_interval: int = 300
+  save_every_n_steps: int = 0
   log_interval: int = 10  # seconds between logging
 
   num_evals_per_epoch: float = 1  # number evaluations per training epoch
+  eval_every_n: int = 0  # overrides epoch cadence when positive
   num_eval_epochs: float = 1  # number of epochs per evaluation
   max_eval_steps: tp.Optional[int] = None  # for testing
   eval_at_start: bool = False
@@ -190,6 +230,7 @@ class Config:
   policy: policies_lib.PolicyConfig = _field(policies_lib.PolicyConfig)
 
   max_names: int = 16
+  name_whitelist: str = ''
 
   expt_root: str = 'experiments/jax'
   expt_dir: tp.Optional[str] = None
@@ -198,7 +239,7 @@ class Config:
   restore_path: tp.Optional[str] = None
 
   seed: int = 0
-  version: int = 1
+  version: int = saving.VERSION
   platform: str = Platform.JAX.value
 
 
@@ -216,8 +257,7 @@ def train(config: Config):
     _train(config, exit_stack)
 
 
-def _train(config: Config, exit_stack: contextlib.ExitStack):
-  os.environ['XLA_PYTHON_CLIENT_MEM_FRACTION'] = '1'
+def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
 
   if config.runtime.profile_server_port is not None:
     jax.profiler.start_server(config.runtime.profile_server_port)
@@ -226,7 +266,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
   expt_dir = config.expt_dir
   if expt_dir is None:
     expt_dir = os.path.join(config.expt_root, tag)
-    os.makedirs(expt_dir, exist_ok=True)
+  os.makedirs(expt_dir, exist_ok=True)
   config.expt_dir = expt_dir
   logging.info('experiment directory: %s', expt_dir)
 
@@ -247,6 +287,9 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
   else:
     logging.info('not restoring any params')
 
+  if config.name_whitelist:
+    config.max_names = len(nametags.parse_name_whitelist(config.name_whitelist))
+
   step = 0
   train_time = 0.0
   best_eval_loss = float('inf')
@@ -264,14 +307,24 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
     train_epoch = counters.get('train_epoch', 0.0)
 
     restore_config = flag_utils.dataclass_from_dict(
-        Config, combined_state['config'])
+        type(config), saving.upgrade_config(combined_state['config']))
+    restore_config.observation = obs_lib.config_from_checkpoint(combined_state['config'])
+    config.observation = restore_config.observation
+    config.name_whitelist = restore_config.name_whitelist
 
     if restore_config.policy.delay != config.policy.delay:
       logging.warning(
           f'Changing delay from {restore_config.policy.delay} to {config.policy.delay}.')
       best_eval_loss = float('inf')
 
-    for key in ['network', 'controller_head', 'embed', 'max_names']:
+    keys = ['network', 'controller_head', 'embed', 'max_names']
+    if hasattr(config, 'value_function'):
+      keys.append('value_function')
+    if (config.policy.win_probability != restore_config.policy.win_probability or
+        config.policy.win_probability_state != restore_config.policy.win_probability_state or
+        config.policy.opponent_pooling != restore_config.policy.opponent_pooling):
+      raise ValueError('Policy architecture must match the restored checkpoint')
+    for key in keys:
       current = getattr(config, key)
       previous = getattr(restore_config, key)
       if current != previous:
@@ -285,9 +338,6 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
   logging.info("Network configuration")
   for comp in ['network', 'controller_head']:
     logging.info(f'Using {comp}: {getattr(config, comp)["name"]}')
-
-  # Randomize windows to improve data diversity across epochs.
-  config.data.random_offset = config.observation.frame_skip.skip
 
   wandb.config.update(dataclasses.asdict(config), allow_val_change=True)
 
@@ -328,11 +378,17 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
       rngs=rngs,
   )
 
-  learner = learner_lib.PolicyLearner(
+  make_learner = make_learner or learner_lib.PolicyLearner
+  learner = make_learner(
       policy=policy,
       config=config.learner,
       mesh=mesh,
   )
+
+  if restored:
+    assert isinstance(combined_state, dict)
+    jax_utils.set_module_state(learner, combined_state['state'])
+    logging.info('Restored optimizer and weights at step %d; replay streams restart.', step)
 
   ### Dataset Creation ###
   name_map: tp.Optional[dict[str, int]] = None
@@ -354,9 +410,10 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
       max_names=config.max_names,
       extra_frames=policy.delay + 1,
       observation_config=config.observation,
+      name_whitelist=config.name_whitelist,
   )
-  exit_stack.callback(train_data.shutdown)
-  exit_stack.callback(test_data.shutdown)
+  exit_stack.callback(train_data.close)
+  exit_stack.callback(test_data.close)
 
   logging.info(name_map)
   name_map_path = os.path.join(expt_dir, 'name_map.json')
@@ -389,16 +446,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
   exit_stack.callback(train_manager.stop)
   exit_stack.callback(test_manager.stop)
 
-  train_stats, _ = train_manager.step()
-  logging.info('loss initial: %f', _get_loss(train_stats))
-
-  gpu_memory = jax_utils.get_process_gpu_memory_gb()
-  if gpu_memory is not None:
-    logging.info('initial GPU memory usage: %.2f GB', gpu_memory)
-  else:
-    logging.info('GPU memory usage not available (pynvml not installed)')
-
-  def save(eval_loss=None):
+  def save(eval_loss=None, path=pickle_path):
     nonlocal best_eval_loss
     state = jax_utils.get_module_state(learner)
 
@@ -419,15 +467,11 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
     )
     pickled_state = pickle.dumps(combined)
 
-    logging.info('saving state to %s', pickle_path)
-    with open(pickle_path, 'wb') as f:
+    logging.info('saving state to %s', path)
+    with open(path + '.tmp', 'wb') as f:
       f.write(pickled_state)
+    os.replace(path + '.tmp', path)
 
-  if restored:
-    assert isinstance(combined_state, dict)
-    jax_utils.set_module_state(learner, combined_state['state'])
-    train_loss = _get_loss(train_manager.step()[0])
-    logging.info('loss post-restore: %f', train_loss)
 
   FRAMES_PER_MINUTE = 60 * 60
   FRAMES_PER_STEP = config.data.batch_size * config.data.unroll_length
@@ -470,7 +514,12 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
         num_frames=num_frames,
         total_frames=total_frames,
         train_time=train_time,
+        learning_rate=(learner.learning_rate(step) if callable(learner.learning_rate)
+                       else learner.learning_rate),
     )
+    if train_manager.win_metrics.sums:
+      all_stats['train_win'] = train_manager.win_metrics.report()
+      train_manager.win_metrics = WinMetrics()
     log_stats(all_stats, total_steps)
 
     train_loss = _get_loss(train_stats)
@@ -489,7 +538,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
   if allowed_characters is None:
     allowed_characters = list(melee.Character)
 
-  last_train_epoch_evaluated = 0.
+  last_train_epoch_evaluated = train_epoch
   needs_initial_eval = runtime.eval_at_start
 
   def maybe_eval():
@@ -497,13 +546,15 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
     nonlocal needs_initial_eval
 
     train_epoch = train_manager.last_epoch
-    if (
-      (train_epoch - last_train_epoch_evaluated) * runtime.num_evals_per_epoch < 1
-      and not needs_initial_eval):
+    due = (step > 0 and step % runtime.eval_every_n == 0
+           if runtime.eval_every_n else
+           (train_epoch - last_train_epoch_evaluated) * runtime.num_evals_per_epoch >= 1)
+    if not due and not needs_initial_eval:
       return
     last_train_epoch_evaluated = train_epoch
     needs_initial_eval = False
 
+    test_manager.win_metrics = WinMetrics()
     per_step_eval_stats: list[dict] = []
     metas: list[data_lib.ChunkMeta] = []
 
@@ -565,6 +616,9 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
         eval_timings=timings,
     )
 
+    if test_manager.win_metrics.sums:
+      to_log['eval_win'] = test_manager.win_metrics.report()
+
     eval_loss = eval_stats['policy']['loss'].mean()
 
     print(f'EVAL step={step} epoch={train_epoch:.3f} loss={eval_loss:.4f}')
@@ -577,14 +631,14 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
     if eval_loss < best_eval_loss:
       logging.info('New best eval loss: %f (previous: %f)', eval_loss, best_eval_loss)
       best_eval_loss = eval_loss
-      save(eval_loss=best_eval_loss)
+      save(eval_loss=best_eval_loss, path=os.path.join(expt_dir, 'best.pkl'))
 
     loss = eval_stats['policy']['loss']
     assert loss.shape == (len(per_step_eval_stats), test_data.batch_size)
 
     meta = utils.batch_nest_nt(metas)
 
-    name = meta.meta.p0.name
+    name = meta.info.main_player_name
     encoded_name: np.ndarray = batch_encode_name(name)
     assert encoded_name.dtype == np.uint8
     assert encoded_name.shape == loss.shape
@@ -601,7 +655,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
     )
 
     if len(allowed_characters) > 1:
-      characters = meta.meta.p0.character
+      characters = imitated_characters(meta)
       per_character_loss_sums = {}
       per_character_loss_counts = {}
       for character in allowed_characters:
@@ -627,7 +681,11 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
       raise ValueError('max_step must be set when profile_trace_dir is set to limit the trace size.')
     jax.profiler.start_trace(config.runtime.profile_trace_dir)
 
-  while time.time() - start_time < runtime.max_runtime:
+  maybe_save = utils.periodically(runtime.save_interval)(save)
+  if runtime.eval_at_start:
+    maybe_eval()
+  while (time.time() - start_time < runtime.max_runtime
+         and (runtime.max_step is None or step < runtime.max_step)):
     with train_profiler:
       train_stats, _ = train_manager.step()
 
@@ -637,6 +695,9 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
 
     maybe_log(train_stats)
     maybe_eval()
+    maybe_save()
+    if runtime.save_every_n_steps and step % runtime.save_every_n_steps == 0:
+      save(path=os.path.join(expt_dir, f'step_{step:09d}.pkl'))
 
     if config.runtime.max_step is not None and step >= config.runtime.max_step:
       logging.info('Reached max step %d, stopping training.', step)
@@ -644,3 +705,5 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
 
   if config.runtime.profile_trace_dir is not None:
     jax.profiler.stop_trace()
+
+  save()

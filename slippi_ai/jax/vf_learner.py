@@ -7,7 +7,7 @@ import jax.numpy as jnp
 import optax
 from flax import nnx
 
-from slippi_ai.data import Batch, Frames, StateAction
+from slippi_ai.data import Batch, Frames
 from slippi_ai.jax.networks import RecurrentState
 from slippi_ai.jax import value_function as vf_lib
 from slippi_ai.jax import jax_utils, rl_lib
@@ -29,8 +29,11 @@ def value_loss_fn(
     frames: Frames,
     initial_states: RecurrentState,
     discount: float,
+    delay: int = 0,
 ) -> tuple[jax_utils.Loss, dict, RecurrentState]:
   tm_frames: Frames = jax.tree.map(swap_axes, frames)
+  if delay:
+    tm_frames = jax.tree.map(lambda x: x[:-delay], tm_frames)
   value_outputs, final_states = value_function.loss(tm_frames, initial_states, discount)
   loss = jnp.mean(value_outputs.loss, axis=0)
   bm_metrics = jax.tree.map(swap_axes, value_outputs.metrics)
@@ -92,13 +95,8 @@ class VFLearner(nnx.Module):
       initial_state: RecurrentState,
       train: bool = True,
   ) -> tuple[dict, RecurrentState]:
-    state_action = StateAction(
-        batch.game, batch.game.p0.controller, batch.name)
-    frames = Frames(
-        state_action=self.value_function.network.encode(state_action),
-        is_resetting=batch.is_resetting,
-        reward=batch.reward,
-    )
+    frames = batch.frames._replace(
+        state_action=self.value_function.network.encode(batch.frames.state_action))
     frames = jax_utils.device_put(frames, self.data_sharding)
 
     if train:

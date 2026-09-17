@@ -1364,6 +1364,8 @@ def build_embed_module(
     return SimpleEmbedModule(embeddings)
 
   if name == 'enhanced':
+    if embed_config.num_players != 2:
+      raise ValueError('Enhanced embedding supports only two player slots; use simple for doubles')
     return EnhancedEmbedModule(
         rngs=rngs,
         embeddings=embeddings,

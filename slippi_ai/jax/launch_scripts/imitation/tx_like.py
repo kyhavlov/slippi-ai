@@ -25,20 +25,15 @@ def default_config():
   config.data.unroll_length=80
   config.data.damage_ratio=0.01
   config.data.num_workers=1
-  config.data.unroll_chunks=4
   config.data.balance_characters=True
   config.learner.learning_rate=1e-4
   config.learner.reward_halflife=4
-  config.embed.controller.type = 'custom_v1'
   config.embed.controller.default.axis_spacing=32
   config.embed.controller.default.shoulder_spacing=10
   config.embed.player.with_nana = True
-  # MLP Items embed not yet implemented for JAX
   config.embed.items.type = embed.ItemsType.FLAT
-  # config.embed.items.type = embed.ItemsType.MLP
-  # config.embed.items.mlp_sizes = (128, 32)
   config.embed.with_fod = True
-  config.embed.with_randall = True
+  config.embed.with_randall_xy = True
 
   config.network[NET_NAME].update(
       num_layers=3,
@@ -55,12 +50,10 @@ def default_config():
   config.controller_head['name'] = ch_name
   config.controller_head[ch_name]['component_depth'] = 2
   config.controller_head[ch_name]['residual_size'] = 128
-  config.dataset.mirror = False
   config.dataset.allowed_opponents='all'
   # config.dataset.banned_names="${BANNED_NAMES}"
   config.dataset.data_dir = os.environ.get("DATA_DIR")
   config.dataset.meta_path = os.environ.get("META_PATH")
-  config.data.wds.cache_dir = './wds-cache'
   config.runtime.log_interval = 300
   config.runtime.num_evals_per_epoch = 8
 
@@ -81,7 +74,7 @@ if __name__ == '__main__':
   )
   EMBED = ff.DEFINE_dict(
       'embed',
-      name=ff.String('enhanced'),
+      name=ff.String('simple'),
       simple=dict(),
       enhanced=dict(
           rnn_cell=ff.String('lstm'),
@@ -133,7 +126,6 @@ if __name__ == '__main__':
       config.dataset.meta_path = str(paths.TOY_META_PATH)
       config.dataset.test_ratio = 0.5
       char = 'all'
-      config.data.cached = True
       config.data.num_workers = 0
       config.runtime.log_interval = 15
       config.runtime.num_evals_per_epoch = 0
@@ -178,7 +170,8 @@ if __name__ == '__main__':
     )
 
     if NO_VF.value:
-      train_policy.train(config)
+      train_policy.train(flag_utils.dataclass_from_dict(
+          train_policy.Config, dataclasses.asdict(config)))
     else:
       train_lib.train(config)
 

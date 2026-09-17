@@ -56,13 +56,15 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
       delay: int = 0,
       win_probability: bool = False,
       rngs: nnx.Rngs | None = None,
+      win_probability_state: bool = False,
   ):
     self.network = network
     self._controller_head = controller_head
 
     self._delay = delay
     if win_probability:
-      self.win_head = win_lib.make_head(network.output_size, rngs or nnx.Rngs(0))
+      self.win_head = win_lib.make_head(
+          network.output_size, rngs or nnx.Rngs(0), win_probability_state)
 
   @property
   def delay(self) -> int:
@@ -141,6 +143,8 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
       self,
       frames: data.Frames[Rank2, ControllerType],
       initial_state: RecurrentState,
+      win_loss_weight: float = 1.0,
+      win_trunk_gradient_scale: float = 0.0,
   ) -> tp.Tuple[Array, RecurrentState, dict]:
     # Let's say that delay is D and total unroll-length is U + D + 1 (overlap
     # is D + 1). Then the first trajectory has game states [0, U + D] and the
@@ -150,6 +154,7 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     # preceding timestep U, meaning we compute it from game states [0, U-1]. We
     # will use game state U to bootstrap the value function.
 
+    outcomes = frames.outcome
     state_action = frames.state_action
     # Includes "overlap" frame.
     unroll_length = state_action.state.stage.shape[0] - self._delay
@@ -167,13 +172,25 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
         reward=frames.reward[self._delay:],
     )
 
-    unroll_outputs = self.unroll(frames, initial_state)
+    unroll_outputs = self.unroll_with_outputs(frames, initial_state)
     metrics = unroll_outputs.metrics
 
-    # Take time-mean
-    # metrics = jax.tree.map(lambda t: jnp.mean(t, axis=0), metrics)
-
-    loss = -unroll_outputs.log_probs
+    loss = unroll_outputs.imitation_loss.astype(jnp.float32)
+    if hasattr(self, 'win_head') and not isinstance(outcomes, tuple):
+      labels = outcomes[:unroll_length - 1]
+      valid = (labels >= 0) & (labels <= 1)
+      labels = jnp.clip(labels, 0, 1)
+      logits = win_lib.logits(
+          self.win_head, unroll_outputs.outputs, win_trunk_gradient_scale,
+          game=jax.tree.map(lambda x: x[:-1], frames.state_action.state))
+      bce = jax.nn.softplus(logits) - labels * logits
+      win_loss = jnp.where(valid, bce, 0)
+      metrics['win'] = dict(
+          loss=win_loss,
+          brier=jnp.where(valid, jnp.square(jax.nn.sigmoid(logits) - labels), 0),
+          valid=valid.astype(jnp.float32),
+      )
+      loss = loss + win_loss_weight * win_loss
 
     # All metrics and loss should have shape [T, B]
     return loss, metrics, unroll_outputs.final_state
@@ -271,5 +288,6 @@ class PolicyConfig:
   train_value_head: bool = True
   delay: int = 0
   win_probability: bool = False
+  win_probability_state: bool = False
   opponent_pooling: opponent_pooling_lib.OpponentPoolingConfig = (
       utils.field(opponent_pooling_lib.OpponentPoolingConfig))

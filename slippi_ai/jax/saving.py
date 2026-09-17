@@ -68,6 +68,7 @@ def policy_from_configs(
       controller_head=controller_head,
       delay=policy_config.delay,
       win_probability=policy_config.win_probability,
+      win_probability_state=policy_config.win_probability_state,
       rngs=rngs,
   )
 

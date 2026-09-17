@@ -133,12 +133,7 @@ class Batch(NamedTuple, Generic[S]):
   meta: ChunkMeta
 
 
-class BatchWithMeta(NamedTuple, Generic[S]):
-  batch: Batch[S]
-  meta: ChunkMeta
-
-
-class AbstractDataSource(Iterator[tuple[BatchWithMeta[Rank2], float]]):
+class AbstractDataSource(Iterator[tuple[Batch[Rank2], float]]):
   batch_size: int
 
 
@@ -1018,6 +1013,27 @@ def make_source(
   if prefetch_buffer:
     source = PrefetchDataIterator(source, maxsize=prefetch_buffer)
   return source
+
+def build_sources(
+    dataset_config, train_data_config, test_data_config, max_names,
+    extra_frames, observation_config, name_map=None, name_whitelist='',
+):
+  train, test = train_test_split(dataset_config)
+  if not test:
+    raise ValueError('Imitation training requires a nonempty validation split')
+  if name_map is None:
+    name_map = nametags.create_name_map(
+        (info.main_player_name for info in train), max_names, name_whitelist)
+  kwargs = dict(name_map=name_map, extra_frames=extra_frames,
+                observation_config=observation_config)
+  train_source = make_source(replays=train, **dataclasses.asdict(train_data_config), **kwargs)
+  try:
+    test_source = make_source(replays=test, **dataclasses.asdict(test_data_config), **kwargs)
+  except BaseException:
+    train_source.close()
+    raise
+  return train_source, test_source, name_map
+
 
 def toy_data_source(**kwargs) -> DataSource:
   dataset_config = DatasetConfig(
