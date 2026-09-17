@@ -6,8 +6,15 @@ output starts at 50%.
 
 This is an experimental baseline: target/gradient unit tests and native RL runs
 exercise the implementation, but improved playing strength has not been established.
-Imitation outcome supervision remains to be implemented; its purpose will be a
-reasonable initialization prior for subsequent RL calibration.
+Imitation outcome supervision is implemented: resolved replay outcomes train
+the optional policy head, while unknown outcomes contribute only action loss.
+Its default trunk gradient is zero. See [imitation training](imitation_training.md).
+
+`config.policy.win_probability_state=True` additionally projects stocks,
+percents, active character slots, stage and game mode into the head's hidden
+layer. Opponent features are canonicalized so their order does not change the
+forecast. The projection is initialized to zero when grafted onto an existing
+head, preserving its initial predictions. Both checkpoint loaders retain it.
 
 ## Actor auxiliary learning
 
@@ -29,8 +36,10 @@ choice, not a claim that this gradient has 1% of PPO's norm. PPO's post-update
 KL check includes the effect of the auxiliary update. The imitation teacher and
 the separate shaped-reward critic keep their existing objectives.
 
-An extra microbatched actor forward pass computes detached pre-update forecasts
-for all observations, including each rollout's endpoint. Targets can span
+Detached pre-update forecasts cover all observations, including each rollout's
+endpoint. With one-batch targets and zero win-advantage weight, PPO reuses its
+existing recurrent prefix and computes only the remaining forecast tail;
+other settings use a separate microbatched forward pass. Targets can span
 multiple consecutive rollouts collected before updating the policy;
 `target_batches` must divide `ppo.num_batches`. Three 80-frame rollouts give a
 240-frame target window. `target_batches=1` gives the 80-frame comparison.
@@ -44,6 +53,11 @@ Switching from the critic head initializes a new actor head because their
 feature spaces differ. Existing policy/critic weights and Adam state survive;
 the old critic head remains in the checkpoint but is inactive. Both JAX policy
 loaders restore the optional actor head, including the live evaluation loader.
+
+`scripts/win_probability_trace.py` plots a saved JAX actor head on a doubles
+replay using recorded inputs, checkpoint names, observation filtering and the
+actor's delay. It emits unsmoothed CSV predictions and a plotted trace; the two
+teams' forecasts are independent and are not forced to sum to one.
 
 `learner.value.win_probability` logs the pre-update prediction spread and both
 `outcome_target_fraction` and `one_batch_outcome_target_fraction` on the same

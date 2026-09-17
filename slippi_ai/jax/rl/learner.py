@@ -355,8 +355,21 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     initial = jax_utils.cast_floats_to_dtype(
         trajectory.initial_state, jax_utils.module_dtype(policy))
     outputs, _ = policy.network.unroll(frames.state_action, frames.is_resetting, initial)
-    predictions = jax.nn.sigmoid(win_lib.logits(policy.win_head, outputs))
+    predictions = jax.nn.sigmoid(win_lib.logits(
+        policy.win_head, outputs, game=frames.state_action.state))
     return jnp.zeros_like(predictions), predictions
+
+  def _predict_win_from_prefix(self, policy, trajectory, policy_outputs):
+    """Finish the forecast sequence using PPO's existing recurrent prefix."""
+    frames = get_delayed_frames(trajectory)
+    start = policy_outputs.outputs.shape[0]
+    tail, _ = policy.network.unroll(
+        jax.tree.map(lambda x: x[start:], frames.state_action),
+        frames.is_resetting[start:], policy_outputs.final_state)
+    outputs = jnp.concatenate((policy_outputs.outputs, tail), axis=0)
+    predictions = jax.lax.stop_gradient(jax.nn.sigmoid(win_lib.logits(
+        policy.win_head, outputs, game=frames.state_action.state)))
+    return predictions, win_lib.targets(predictions, trajectory.outcome, trajectory.is_resetting)
 
   def unroll(
       self,
@@ -420,6 +433,12 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     initial_state = jax_utils.cast_floats_to_dtype(
         trajectory.initial_state, policy_dtype)
     policy_outputs = policy.unroll_with_outputs(policy_frames, initial_state)
+    compute_win_targets = self._policy_win and not win_targets
+    if compute_win_targets:
+      if self._config.win_probability.target_batches != 1:
+        raise ValueError('Computing win targets within PPO requires one-batch targets')
+      win_predictions, win_targets = self._predict_win_from_prefix(
+          policy, trajectory, policy_outputs)
     new_logits = policy_outputs.distances.logits
     new_log_probs = -policy_outputs.imitation_loss
 
@@ -474,7 +493,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         win_valid &= remove_last(trajectory.loss_weights.value[:-1]) > 0
       config = self._config.win_probability
       logits = win_lib.logits(policy.win_head, policy_outputs.outputs,
-                              config.trunk_gradient_scale)
+          config.trunk_gradient_scale,
+          game=jax.tree.map(lambda x: x[:-1], policy_frames.state_action.state))
       win_loss = optax.sigmoid_binary_cross_entropy(logits, jax.lax.stop_gradient(labels))
       win_loss = jnp.where(win_valid, win_loss, 0)
       if trajectory.loss_weights:
@@ -483,6 +503,9 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       metrics['win_probability'] = dict(
           loss=win_loss, valid_fraction=win_valid.astype(jnp.float32),
           outcome_target_fraction=(known & win_valid).astype(jnp.float32))
+      if compute_win_targets:
+        metrics['_win_predictions'] = win_predictions
+        metrics['_win_targets'] = win_targets
     return loss, metrics
 
   def ppo_epoch(
@@ -623,7 +646,12 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     timings['vf'] = time.perf_counter() - start
 
     win_targets = ()
-    if self._policy_win:
+    reuse_win_predictions = (self._policy_win and num_epochs > 0 and
+        self._config.win_probability.target_batches == 1 and
+        not self._config.win_probability.advantage_weight)
+    if reuse_win_predictions:
+      timings['win_prediction'] = 0.  # Remaining forecast work runs inside PPO.
+    if self._policy_win and not reuse_win_predictions:
       start = time.perf_counter()
       if jit:
         predictions = [self.predict_win(t)[0] for t in trajectories]
@@ -636,11 +664,6 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       win_targets = win_lib.batch_targets(
           predictions, outcomes, resets, self._config.win_probability.target_batches)
       short_targets = win_lib.batch_targets(predictions, outcomes, resets, 1)
-      value_metrics['win_probability'] = dict(
-          outcome_target_fraction=jnp.stack([x[1] for x in win_targets]).mean(),
-          one_batch_outcome_target_fraction=jnp.stack([x[1] for x in short_targets]).mean(),
-          prediction=jnp.stack(win_predictions).mean(),
-          prediction_std=jnp.stack(win_predictions).std())
       if self._config.win_probability.advantage_weight:
         advantages = [a + self._config.win_probability.advantage_weight *
                       jnp.where(v, label - p, 0)
@@ -657,8 +680,22 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     for i in range(num_epochs):
       start = time.perf_counter()
       epoch_metrics = ppo_epoch(advantages, teacher_logits, trajectories, win_targets, train=True)
+      if reuse_win_predictions and i == 0:
+        predictions = jnp.split(epoch_metrics.pop('_win_predictions'), len(trajectories), axis=1)
+        win_predictions = [p[:-1] for p in predictions]
+        parts = [jnp.split(x, len(trajectories), axis=1)
+                 for x in epoch_metrics.pop('_win_targets')]
+        win_targets = list(zip(*parts))
+        short_targets = win_targets
       per_epoch_metrics.append(epoch_metrics)
       timings[f'ppo_{i}'] = time.perf_counter() - start
+
+    if self._policy_win:
+      value_metrics['win_probability'] = dict(
+          outcome_target_fraction=jnp.stack([x[1] for x in win_targets]).mean(),
+          one_batch_outcome_target_fraction=jnp.stack([x[1] for x in short_targets]).mean(),
+          prediction=jnp.stack(win_predictions).mean(),
+          prediction_std=jnp.stack(win_predictions).std())
 
     # Final eval epoch (no gradient update) to measure post-update KL.
     start = time.perf_counter()

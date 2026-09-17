@@ -1,6 +1,7 @@
 import pickle
 import dataclasses
 import unittest
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -13,6 +14,7 @@ from slippi_ai import data, flag_utils
 from slippi_ai.evaluators import GameOutcome, LossWeights, Trajectory
 from slippi_ai.jax import controller_heads, embed, jax_utils, networks, policies, saving, tf_checkpoint, train_lib, value_function
 from slippi_ai.jax import win_probability as win
+from slippi_ai.jax.agents import DType
 from slippi_ai.jax.rl import learner
 from slippi_ai.sim_env.observations import OUTCOME_DTYPE, TEAM_IDS, write_outcomes
 
@@ -21,23 +23,128 @@ def outcome(shape):
   return GameOutcome(np.zeros(shape, np.float32), np.zeros(shape, bool), np.zeros(shape, bool))
 
 
-def make_learner(enabled, source='critic', delay=0, batches=1):
+def make_learner(enabled, source='critic', delay=0, batches=1, direct_state=False,
+                 recurrent=False, dtype=DType.FP32):
   embedding = embed.EmbedConfig()
   config = dict(name='mlp', mlp=dict(depth=1, width=4), embed=dict(name='simple', simple={}))
+  if recurrent:
+    config = dict(name='tx_like', tx_like=dict(hidden_size=8, num_layers=1,
+        ffw_multiplier=2, recurrent_layer='lstm', activation='gelu'),
+        embed=dict(name='simple', simple={}))
   network = networks.build_embed_network(nnx.Rngs(1), embedding, 1, config)
   policy = policies.Policy(network, controller_heads.Independent(
       nnx.Rngs(2), network.output_size, embedding.make_controller_embedding()),
-      delay=delay, win_probability=enabled and source == 'policy')
+      delay=delay, win_probability=enabled and source == 'policy',
+      win_probability_state=direct_state)
   vf = value_function.ValueFunction(nnx.Rngs(3), config, 1, embedding,
                                     win_probability=enabled)
   return learner.Learner(
       learner.LearnerConfig(
+          policy_dtype=dtype, teacher_dtype=dtype, value_dtype=dtype,
           win_probability=win.Config(enabled=enabled, source=source, target_batches=batches),
           ppo=learner.PPOConfig(num_batches=batches), microbatch_size=1),
       policy, nnx.clone(policy), vf)
 
 
 class WinProbabilityTest(unittest.TestCase):
+  def test_ppo_reuses_forecast_prefix_and_freezes_targets_across_epochs(self):
+    for dtype, delay in ((DType.FP32, 0), (DType.FP16, 2)):
+      with self.subTest(dtype=dtype, delay=delay):
+        agent = make_learner(True, source='policy', delay=delay, batches=2,
+                             direct_state=True, recurrent=True, dtype=dtype)
+        # Forecasts must depend on the recurrent features to expose bad carries.
+        head = agent.policy.win_head.layers[2]
+        head.kernel[...] = jax.random.normal(jax.random.key(4), head.kernel.shape) * .03
+        agent._config.win_probability.target_batches = 1
+        agent._config.optimizer_burnin_epochs = 0
+        agent._config.value_burnin_epochs = 0
+        trajectories = []
+        for index in range(2):
+          shape = (12, 2)
+          actions = agent.policy.controller_head.dummy_sample_outputs(shape)
+          game = agent.policy.network.dummy(shape).state
+          game.p0.percent[:] = np.arange(24).reshape(shape) * (index + 1)
+          resets = np.zeros(shape, bool)
+          resets[6, 0] = True
+          end = outcome(shape)
+          end.terminal[5, 0] = True
+          end.result[5, 0] = index
+          end.truncated[-1, 1] = True
+          weights = np.ones(shape, np.float32)
+          weights[:2, 1] = 0
+          trajectories.append(Trajectory(
+              states=game, name=np.zeros(shape, np.int32), actions=actions,
+              rewards=np.full((11, 2), .01 * (index + 1), np.float32),
+              is_resetting=resets, outcome=end,
+              initial_state=jax.tree.map(lambda x: jnp.full_like(x, .2),
+                                        agent.policy.initial_state(2)),
+              delayed_actions=[jax.tree.map(lambda x: x[-1], actions)] * delay,
+              loss_weights=LossWeights(weights, weights)))
+        forecasts = [agent.predict_win(t)[0] for t in trajectories]
+        expected = [win.targets(p, t.outcome, t.is_resetting)
+                    for p, t in zip(forecasts, trajectories)]
+        epoch = agent.jit_ppo_epoch
+        calls = []
+
+        def check_epoch(advantages, teacher_logits, batch, targets, train):
+          calls.append(train)
+          if len(calls) == 1:
+            self.assertEqual(targets, ())
+          else:
+            jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, atol=2e-6),
+                         list(targets), expected)
+          result = epoch(advantages, teacher_logits, batch, targets, train=train)
+          if len(calls) == 1:
+            combined = jnp.concatenate(forecasts, axis=1)
+            np.testing.assert_allclose(result['_win_predictions'], combined, atol=2e-6)
+          return result
+
+        before = jax.tree.map(np.array, agent.policy.get_state())
+        with mock.patch.object(agent, 'jit_ppo_epoch', side_effect=check_epoch), \
+             mock.patch.object(agent, 'predict_win', side_effect=AssertionError('Repeated forecast')):
+          _, metrics = agent._ppo(trajectories, agent.initial_state(2), 2, jit=True)
+        self.assertEqual(calls, [True, True, False])
+        self.assertTrue(all(np.isfinite(x).all() for x in jax.tree.leaves(metrics)))
+        self.assertTrue(any(np.any(a != b) for a, b in zip(
+            jax.tree.leaves(before), jax.tree.leaves(agent.policy.get_state()))))
+
+  def test_direct_state_preserves_forecasts_and_learns_without_trunk_gradient(self):
+    old = win.make_head(4, nnx.Rngs(2))
+    new = win.make_head(4, nnx.Rngs(2), direct_state=True)
+    for head in (old, new):
+      head.layers[2].kernel[...] = jnp.ones((128, 1)) * .01
+    game = make_learner(False).policy.network.dummy((3, 1)).state
+    game.p0.stocks_left[:] = 4
+    game.p0.percent[:] = 80
+    features = jnp.ones((3, 1, 4))
+    np.testing.assert_array_equal(win.logits(old, features), win.logits(new, features, game=game))
+    gradient = nnx.grad(lambda h: jax.nn.softplus(
+        -win.logits(h, features, game=game)).mean())(new)
+    self.assertGreater(float(jnp.linalg.norm(gradient.state_projection.kernel[...])), 0)
+    new.state_projection.kernel[...] -= .1 * gradient.state_projection.kernel[...]
+    self.assertGreater(float(jnp.max(jnp.abs(
+        win.logits(old, features) - win.logits(new, features, game=game)))), 0)
+    np.testing.assert_array_equal(jax.grad(
+        lambda x: win.logits(new, x, game=game).sum())(features), 0)
+
+  def test_direct_state_retains_player_attributes_and_opponent_symmetry(self):
+    game = make_learner(False).policy.network.dummy((2, 1)).state
+    for i, player in enumerate((game.p0, game.p1, game.p2, game.p3)):
+      player.stocks_left[:] = i + 1
+      player.percent[:] = 40 * i
+      player.character[:] = i
+    features = win.state_features(game)
+    self.assertEqual(features.shape, (2, 1, win.STATE_SIZE))
+    np.testing.assert_array_equal(features, win.state_features(game._replace(p2=game.p3, p3=game.p2)))
+    np.testing.assert_allclose(features[0, 0, 33:36], [.25, 0, 1])
+    np.testing.assert_allclose(features[0, 0, 69:72], [.5, .4, 1])
+    game.p1.stocks_left[:] = 0
+    absent = win.state_features(game)
+    np.testing.assert_array_equal(absent[..., 36:72], 0)
+    game.p1.percent[:] = 999
+    game.p1.character[:] = 31
+    np.testing.assert_array_equal(absent, win.state_features(game))
+
   def test_long_targets_cross_rollout_boundaries_but_not_episode_boundaries(self):
     p = np.linspace(.1, .9, 241, dtype=np.float32)[:, None]
     end = outcome(p.shape)
@@ -73,11 +180,17 @@ class WinProbabilityTest(unittest.TestCase):
     jax.tree.map(np.testing.assert_array_equal, grads[0], grads[2])
 
   def test_policy_head_graft_preserves_policy_and_optimizer(self):
+    self.check_policy_graft(False)
+
+  def test_direct_state_head_graft_preserves_policy_and_optimizer(self):
+    self.check_policy_graft(True)
+
+  def check_policy_graft(self, direct_state):
     old = make_learner(True)
     gradients = jax.tree.map(jnp.ones_like, nnx.state(old.policy, nnx.Param))
     old.policy_optimizer.update(old.policy, gradients)
     original = old.get_state()
-    grafted = make_learner(True, source='policy')
+    grafted = make_learner(True, source='policy', direct_state=direct_state)
     grafted.restore_from_imitation(original)
     restored = grafted.get_state()
     for path, leaf in jax.tree_util.tree_flatten_with_path(original)[0]:
@@ -93,7 +206,7 @@ class WinProbabilityTest(unittest.TestCase):
     a = old.policy.unroll(frames, old.policy.initial_state(1))
     b = grafted.policy.unroll(frames, grafted.policy.initial_state(1))
     jax.tree.map(np.testing.assert_array_equal, a, b)
-    resumed = make_learner(True, source='policy')
+    resumed = make_learner(True, source='policy', direct_state=direct_state)
     resumed.restore_from_imitation(pickle.loads(pickle.dumps(restored)))
     jax.tree.map(np.testing.assert_array_equal, restored, resumed.get_state())
 
@@ -101,6 +214,7 @@ class WinProbabilityTest(unittest.TestCase):
     config.update(max_names=1, network=dict(name='mlp', mlp=dict(depth=1, width=4),
                                            embed=dict(name='simple', simple={})))
     config['policy']['win_probability'] = True
+    config['policy']['win_probability_state'] = direct_state
     config['controller_head'] = dict(name='independent', independent={})
     checkpoint = dict(config=config, state=restored)
     for loader in (saving.load_policy_from_state, tf_checkpoint.load_policy_from_tf_state):
@@ -108,7 +222,13 @@ class WinProbabilityTest(unittest.TestCase):
       jax.tree.map(np.testing.assert_array_equal, grafted.policy.get_state(), loaded.get_state())
 
   def test_policy_head_ppo_uses_state_time_targets_with_action_delay(self):
-    agent = make_learner(True, source='policy', delay=2, batches=3)
+    self.check_policy_ppo(False)
+
+  def test_direct_state_policy_ppo_with_action_delay(self):
+    self.check_policy_ppo(True)
+
+  def check_policy_ppo(self, direct_state):
+    agent = make_learner(True, source='policy', delay=2, batches=3, direct_state=direct_state)
     policy = agent.policy
     actions = policy.controller_head.dummy_sample_outputs((6, 2))
     delayed = [jax.tree.map(lambda x: x[-1], actions)] * 2
@@ -262,7 +382,7 @@ class WinProbabilityTest(unittest.TestCase):
     end.terminal[-1] = True
     end.result[-1] = 1
     state = vf.initial_state(1, nnx.Rngs(0))
-    plain, _ = vf.loss(frames, state, .5)
+    plain, _ = vf.loss(frames, state, .5, outcome=end)
     enabled, _ = vf.loss(frames, state, .5, outcome=end, win_config=win.Config(enabled=True))
     np.testing.assert_array_equal(enabled.advantages, plain.advantages)
     np.testing.assert_array_equal(enabled.returns, plain.returns)
