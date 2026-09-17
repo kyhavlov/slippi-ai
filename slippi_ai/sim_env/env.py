@@ -27,6 +27,7 @@ import numpy as np
 
 from slippi_ai import dolphin, utils
 from slippi_ai.envs import EnvOutput
+from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE, Matchmaker
 from slippi_ai.sim_env.observations import (
     GameBatchBuffer, copy_controller_slice as _copy_controller_slice,
     game_for_port, GameBatch, build_trajectory_buffer, TEAM_IDS, write_reward_frames,
@@ -88,6 +89,7 @@ class SimBatchedEnvironment:
       endgame_bank=None,
       action_delay: int = 0,
       collect_combat_stats: bool = False,
+      matchmaking=None,
   ):
     self._num_envs = num_envs
     self._frame_buffer_length = frame_buffer_length
@@ -128,11 +130,9 @@ class SimBatchedEnvironment:
         raise ValueError(f'SimBatchedEnvironment currently supports {SUPPORTED_STAGES}.')
     self._stage_by_env = np.asarray(stages, dtype=object)
 
-    # Default to the explicit player matchup for each lane. If a pool is
-    # supplied, cycle lanes through the ordered singles matchup matrix. Resets
-    # keep each lane's initial matchup until we intentionally add randomized
-    # reset-time assignment later.
-    if character_pool is None:
+    # Static lanes use explicit rosters or cycle through the supplied pool.
+    # Dynamic matchmaking replaces these rosters before native initialization.
+    if character_pool is None or matchmaking is not None:
       character_assignments = tuple(
           tuple(_coerce_character(player_map[port].character)
                 for port in self._ports)
@@ -159,10 +159,22 @@ class SimBatchedEnvironment:
       character_assignments = tuple(
           matrix[i % len(matrix)] for i in range(self._num_envs))
 
-    # Seed with the global env index so a process-sharded batch plays out
-    # identically to a single-process batch with the same configs. (Without an
-    # explicit seed the native env seeds each match with its local lane index,
-    # which differs across shardings.)
+    self.matchmaking = matchmaking
+    self._matchmaker = None
+    self._assignments = np.empty((num_envs, self._num_players), ASSIGNMENT_DTYPE)
+    self._assignments['character'] = [[c.value for c in cs] for cs in character_assignments]
+    self._assignments['name'] = -1
+    self._episode_active_frames = np.zeros((num_envs, self._num_players), np.int64)
+    if matchmaking is not None:
+      self._matchmaker = Matchmaker(matchmaking, num_envs, self._num_players, seed_offset)
+      self._matchmaker.reset(np.arange(num_envs), self._episode_active_frames,
+                            np.zeros(num_envs))
+      self._assignments = self._matchmaker.assignments
+      character_assignments = [[melee.Character(int(c)) for c in row]
+                               for row in self._assignments['character']]
+
+    # Native seeds use the global env index; static rosters are reproducible
+    # across process partitions. Dynamic matchmaking has worker-local history.
     match_configs = [
         melee_sim.MatchConfig(
             stage=_MELEE_TO_SIM_STAGE[stage],
@@ -221,15 +233,18 @@ class SimBatchedEnvironment:
       from melee_sim import dtypes
       from slippi_ai.sim_env.endgames import Recorder, Receiver
       if self._num_players == 4:
-        self._recorder = Recorder(self._env, endgame_bank)
+        self._recorder = Recorder(self._env, endgame_bank, self._assignments)
         self._recorded_input = np.empty(num_envs, dtypes.controller_input_dtype())
       elif self._num_players == 3:
         self._receiver = Receiver(self._env, endgame_bank, action_delay, seed_offset)
-        self._last_controllers[4] = neutral_controllers(num_envs)
-        self._logical_action = np.zeros(num_envs, dtypes.controller_input_dtype())
-        for field in ('main_stick_x', 'main_stick_y', 'c_stick_x', 'c_stick_y'):
-          self._logical_action['players'][field] = .5
-        self._receiver.reset(self._env, np.arange(num_envs))
+    if self._receiver is not None:
+      from melee_sim import dtypes
+      self._last_controllers[4] = neutral_controllers(num_envs)
+      self._logical_action = np.zeros(num_envs, dtypes.controller_input_dtype())
+      for field in ('main_stick_x', 'main_stick_y', 'c_stick_x', 'c_stick_y'):
+        self._logical_action['players'][field] = .5
+      self._receiver.reset(self._env, np.arange(num_envs))
+      self._restore_assignments(np.arange(num_envs))
     self._observation_frame = self._env.current_frame
     self._refresh_observation()
 
@@ -245,6 +260,26 @@ class SimBatchedEnvironment:
   def write_replay_inputs(self, output, env_slice=None):
     if self._receiver is not None:
       self._receiver.write_inputs(output, self._last_controllers, env_slice)
+
+  def write_assignments(self, output, env_slice=None):
+    env_slice = slice(0, self._num_envs) if env_slice is None else env_slice
+    output.reshape(self._num_players, -1)[:, env_slice] = self._assignments.T
+
+  def _prepare_matchups(self, ids):
+    if self._matchmaker is not None and ids.size:
+      self._matchmaker.reset(ids, self._episode_active_frames[ids], self._episode_frames[ids])
+      self._env.match_config_view['players']['character'][ids, :self._num_players] = (
+          self._assignments['character'][ids])
+
+  def _restore_assignments(self, ids):
+    restored = ids[self._receiver.restored[ids]]
+    if not restored.size:
+      return
+    assignments = self._receiver.assignments[restored, :self._num_players]
+    if self._matchmaker is not None:
+      self._matchmaker.restore(restored, assignments)
+    else:
+      self._assignments[restored] = assignments
 
   def write_reward_data(self, output, needs_reset, env_slice=None):
     if env_slice is None:
@@ -299,13 +334,16 @@ class SimBatchedEnvironment:
     )
 
   def reset(self, env_ids: tp.Sequence[int] | np.ndarray | None = None) -> np.ndarray:
-    ids = np.arange(self._num_envs, dtype=np.int64) if env_ids is None else np.asarray(env_ids, dtype=np.int64)
+    ids = (np.arange(self._num_envs, dtype=np.int64) if env_ids is None else
+           np.unique(np.asarray(env_ids, dtype=np.int64).reshape(-1)))
     if np.any(ids < 0) or np.any(ids >= self._num_envs):
       raise ValueError('env_ids contains an out-of-range env index')
+    self._prepare_matchups(ids)
     self._env.reset_matches(ids)
     self._finish_reset(ids)
     if self._receiver is not None:
       self._receiver.reset(self._env, ids)
+      self._restore_assignments(ids)
     self._refresh_observation()
     needs_reset = np.zeros(self._num_envs, dtype=np.bool_)
     needs_reset[ids] = True
@@ -313,8 +351,14 @@ class SimBatchedEnvironment:
 
   def _finish_reset(self, ids: np.ndarray):
     """Episode bookkeeping for envs whose matches were just reset."""
+    if self._matchmaker is None:
+      self._assignments['character'][ids] = (
+          self._env.match_config_view['players']['character'][ids, :self._num_players])
+      self._assignments['name'][ids] = -1
     self._episode_ids[ids] += 1
     self._episode_frames[ids] = 0
+    self._episode_active_frames[ids] = 0
+    self._last_step_info.terminal['done'][ids] = False
     self._prepare_start_percents(ids)
     if ids.size:
       neutral = neutral_controllers(ids.size)
@@ -405,6 +449,10 @@ class SimBatchedEnvironment:
       hold = None
     if self._recorder is not None:
       np.copyto(self._recorded_input.view(np.uint8), native_action.view(np.uint8))
+    # The previous terminal frame has already been published. Configure only
+    # those lanes immediately before the native owner performs their reset.
+    if self._matchmaker is not None:
+      self._prepare_matchups(np.flatnonzero(self._last_step_info.terminal['done']))
     is_resetting, terminal = self._env.step_and_reset(
         None if hold is None or not np.any(hold) else ~hold)
     terminal = terminal.copy()
@@ -417,7 +465,18 @@ class SimBatchedEnvironment:
       self._finish_reset(ids)
       if self._receiver is not None:
         self._receiver.reset(self._env, ids)
+        self._restore_assignments(ids)
       self._refresh_observation()
+    if self._matchmaker is not None:
+      valid = ~is_resetting if hold is None else ~is_resetting & ~hold
+      slots = [_slot_for_source(self._observation_frame['slots'], p)
+               for p in range(self._num_players)]
+      for port, slot in enumerate(slots):
+        active = slot['stocks'] > 0
+        for teammate, team in enumerate(TEAM_IDS[self._num_players]):
+          if teammate != port and team == TEAM_IDS[self._num_players][port]:
+            active |= slots[teammate]['stocks'] > 1
+        self._episode_active_frames[:, port] += active & valid
     if self._recorder is not None:
       self._recorder.update(self._env, self._recorded_input, is_resetting, terminal)
     return is_resetting
@@ -459,6 +518,7 @@ class SimBatchedEnvironment:
           'team_stocks': team_stocks,
           'team_percents': team_percents,
           'characters': tuple(int(slot['char_id'][env_id]) for slot in slots),
+          'assigned_characters': self._assignments['character'][env_id].tolist(),
           'stocks': stocks,
           'percents': percents,
           'match_ended': bool(terminal_row['match_ended']),
@@ -469,32 +529,15 @@ class SimBatchedEnvironment:
         self._completed_games[-1]['combat'] = [
             {name: player[name].item() for name in combat.dtype.names}
             for player in combat[env_id, :self._num_players]]
+      if self.matchmaking is not None:
+        self._completed_games[-1]['names'] = [self.matchmaking.names[int(n)]
+                                              for n in self._assignments['name'][env_id]]
 
 class CompatSimBatchedEnvironment(SimBatchedEnvironment):
   """Presents an interface compatible with slippi_ai.envs.BatchedEnvironment"""
 
-  def __init__(
-      self,
-      num_envs: int,
-      players: PlayerConfigs | tp.Sequence[PlayerConfigs] | None = None,
-      *,
-      frame_buffer_length: int = 128,
-      stage: melee.Stage | tp.Sequence[melee.Stage] = melee.Stage.FINAL_DESTINATION,
-      character_pool: CharacterPool | None = None,
-      max_frame_id: int = -1,
-      data_dir: str | None = None,
-      fake: bool = False,
-  ):
-    super().__init__(
-        num_envs=num_envs,
-        players=players,
-        frame_buffer_length=frame_buffer_length,
-        stage=stage,
-        character_pool=character_pool,
-        max_frame_id=max_frame_id,
-        data_dir=data_dir,
-        fake=fake,
-    )
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
 
     # Old (slower) async interface.
     # Match the existing env push/pop contract by seeding an initial observation.
@@ -534,39 +577,8 @@ class CompatSimBatchedEnvironment(SimBatchedEnvironment):
 class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
   """Synchronously implements new async interface."""
 
-  def __init__(
-      self,
-      num_envs: int,
-      players: PlayerConfigs | tp.Sequence[PlayerConfigs] | None = None,
-      *,
-      frame_buffer_length: int = 128,
-      stage: melee.Stage | tp.Sequence[melee.Stage] = melee.Stage.FINAL_DESTINATION,
-      character_pool: CharacterPool | None = None,
-      max_frame_id: int = -1,
-      data_dir: str | None = None,
-      fake: bool = False,
-      seed_offset: int = 0,
-      stocks: int = 4,
-      endgame_bank=None,
-      action_delay: int = 0,
-      runahead: int = 0,  # number of extra actions that can be pushed
-      collect_combat_stats: bool = False,
-  ):
-    super().__init__(
-        num_envs=num_envs,
-        players=players,
-        frame_buffer_length=frame_buffer_length,
-        stage=stage,
-        character_pool=character_pool,
-        max_frame_id=max_frame_id,
-        data_dir=data_dir,
-        fake=fake,
-        seed_offset=seed_offset,
-        stocks=stocks,
-        endgame_bank=endgame_bank,
-        action_delay=action_delay,
-        collect_combat_stats=collect_combat_stats,
-    )
+  def __init__(self, *args, runahead: int = 0, **kwargs):
+    super().__init__(*args, **kwargs)
 
     self._needs_reset = np.ones(self._num_envs, dtype=np.bool_)
 
@@ -577,21 +589,24 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     self._pushed_minus_popped = 1
     self._trajectory_buffer = build_trajectory_buffer(
         GameBatch,
-        batch_size=num_envs * self._num_players,
+        batch_size=self._num_envs * self._num_players,
         rollout_length=self._capacity,
     )
     self._game_batch_buffers = [
         GameBatchBuffer(game_batch, self._num_players)
         for game_batch in self._trajectory_buffer.slots
     ]
-    self._reward_buffer = np.empty((self._capacity, num_envs * self._num_players),
+    self._reward_buffer = np.empty((self._capacity, self._num_envs * self._num_players),
                                    native_reward.FRAME_DTYPE)
-    self._outcome_buffer = np.empty((self._capacity, num_envs * self._num_players),
+    self._outcome_buffer = np.empty((self._capacity, self._num_envs * self._num_players),
                                     OUTCOME_DTYPE)
+    self._assignment_buffer = np.empty((self._capacity, self._num_envs * self._num_players),
+                                       ASSIGNMENT_DTYPE)
     self.write_current_game(
         self._game_batch_buffers[self._write_index], self._needs_reset)
     self.write_reward_data(self._reward_buffer[self._write_index], self._needs_reset)
     self.write_outcomes(self._outcome_buffer[self._write_index], self._needs_reset)
+    self.write_assignments(self._assignment_buffer[self._write_index])
 
   def pop(self) -> GameBatch:
     self._pushed_minus_popped -= 1
@@ -601,6 +616,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     obs = self._trajectory_buffer.slots[self._read_index]
     self.reward_data = self._reward_buffer[self._read_index]
     self.outcome = self._outcome_buffer[self._read_index]
+    self.assignments = self._assignment_buffer[self._read_index]
     self._read_index = (self._read_index + 1) % self._capacity
     return obs
 
@@ -615,12 +631,14 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
         self._game_batch_buffers[self._write_index], self._needs_reset)
     self.write_reward_data(self._reward_buffer[self._write_index], self._needs_reset)
     self.write_outcomes(self._outcome_buffer[self._write_index], self._needs_reset)
+    self.write_assignments(self._assignment_buffer[self._write_index])
 
   def peek(self) -> GameBatch:
     if not (self._pushed_minus_popped > 0):
       raise RuntimeError('no observations available')
     self.reward_data = self._reward_buffer[self._read_index]
     self.outcome = self._outcome_buffer[self._read_index]
+    self.assignments = self._assignment_buffer[self._read_index]
     return self._trajectory_buffer.slots[self._read_index]
 
 

@@ -9,6 +9,7 @@ from slippi_ai import dolphin, reward, sim_env, utils
 from slippi_ai.sim_env.layout import Layout, mix_counts, loss_weights
 from slippi_ai.sim_env.endgames import EndgameBank, REPLAY_DTYPE, ReplayInputs, copy_controller, replay_inputs
 from slippi_ai.sim_env.observations import build_trajectory_buffer
+from slippi_ai.sim_env.matchmaking import Matchmaking
 from slippi_ai.types import Game
 
 
@@ -78,6 +79,38 @@ class MixedLayoutTest(unittest.TestCase):
 
 
 class MixedEnvironmentTest(unittest.TestCase):
+  def test_endgame_restores_survivors_names_with_their_characters(self):
+    config = Matchmaking.build((melee.Character.FOX,),
+        ('ALL:Master Player,Cody',) * 2, ((), ()))
+    bank = EndgameBank(mp.get_context('spawn'), 1, 32)
+    source = sim_env.SimBatchedEnvironment(num_envs=1,
+        players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 5)},
+        stocks=1, matchmaking=config, endgame_bank=bank, frame_buffer_length=16)
+    receiver = None
+    try:
+      controls = {p: sim_env.neutral_controllers(1) for p in range(1, 5)}
+      controls[4].main_stick.x[:] = 1
+      for _ in range(3000):
+        source.advance(controls)
+        if bank.stats()['admitted']:
+          break
+      self.assertEqual(bank.stats()['admitted'], 1)
+      entry = bank.sample(np.random.default_rng(0))
+      receiver = sim_env.SimBatchedEnvironment(num_envs=1,
+          players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 4)},
+          stocks=1, matchmaking=config, endgame_bank=bank, action_delay=21,
+          frame_buffer_length=16)
+      expected = entry.assignments[entry.sources[:3]]
+      live = {p: sim_env.neutral_controllers(1) for p in range(1, 4)}
+      for _ in range(40):
+        np.testing.assert_array_equal(receiver._assignments[0], expected)
+        self.assertFalse(receiver.advance(live).any())
+      np.testing.assert_array_equal(receiver._matchmaker.live_names.sum(axis=(1, 2)), 1)
+    finally:
+      if receiver is not None:
+        receiver.stop()
+      source.stop()
+
   def test_fresh_three_player_percents_change_only_when_each_lane_resets(self):
     env = sim_env.SimBatchedEnvironment(num_envs=2,
         players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 4)},
@@ -120,9 +153,9 @@ class MixedEnvironmentTest(unittest.TestCase):
             if bank.stats()['admitted']:
               break
           self.assertEqual(bank.stats()['admitted'], 1)
-          _, frames, recorded, sources = bank.sample(np.random.default_rng(0))
+          _, frames, recorded, sources, assignments = bank.sample(np.random.default_rng(0))
           receiver = sim_env.SimBatchedEnvironment(
-              num_envs=1, players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 4)},
+              num_envs=1, players={p: dolphin.AI(melee.Character.MARTH) for p in range(1, 4)},
               stocks=1, endgame_bank=bank, action_delay=3, frame_buffer_length=16)
           snapshot = source._env.current_frame.copy()
           np.testing.assert_array_equal(snapshot, receiver._env.current_frame)
@@ -148,6 +181,13 @@ class MixedEnvironmentTest(unittest.TestCase):
             source.advance(original_controls)
             receiver.advance(live)
             np.testing.assert_array_equal(source._env.current_frame, receiver._env.current_frame)
+          np.testing.assert_array_equal(receiver._assignments['character'], melee.Character.FOX.value)
+          # An empty bank sends the next reset back to this lane's fresh roster.
+          bank.counts[0] = 0
+          receiver.reset()
+          np.testing.assert_array_equal(receiver._assignments['character'], melee.Character.MARTH.value)
+          self.assertEqual(receiver.current_state().gamestates[1].p0.character[0],
+                           melee.Character.MARTH.value)
         finally:
           if receiver is not None:
             receiver.stop()

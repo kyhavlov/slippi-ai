@@ -68,6 +68,8 @@ if __name__ == '__main__':
   CHARACTER_POOL = flags.DEFINE_string('character_pool', 'fox,falco', 'Sim character pool.')
   STAGE_POOL = flags.DEFINE_string('stage_pool', '', 'Comma-separated sim stages; empty uses dolphin.stage.')
   NAME_POOL = flags.DEFINE_string('name_pool', '', 'Balanced shuffled names per port; empty uses agent.name.')
+  TRAINED_NAMES = flags.DEFINE_boolean('trained_names', False, 'Use each checkpoint\'s trained character/name rules.')
+  NAME_ALLOWLIST = flags.DEFINE_string('name_allowlist', '', 'Restrict both checkpoints to these legal character/name pairs.')
   NUM_GAMES = flags.DEFINE_integer('num_games', 128, 'Total recorded sim games across assignments.')
   SWAP_SIDES = flags.DEFINE_boolean('swap_sides', True, 'Evaluate both model/team assignments.')
   PARALLEL_SIDES = flags.DEFINE_boolean('parallel_sides', False, 'Batch both model/team assignments in one pass.')
@@ -210,6 +212,17 @@ if __name__ == '__main__':
     layout_count = num_envs // 2 if parallel_sides else num_envs
     assignments = balanced_assignments(rng, range(len(pool)), layout_count, num_players)
     name_assignments = None
+    model_names = None
+    name_rules = None
+    if sum(bool(x) for x in (TRAINED_NAMES.value, NAME_POOL.value, NAME_ALLOWLIST.value)) > 1:
+      raise ValueError('Choose one of --trained_names, --name_pool, or --name_allowlist')
+    if TRAINED_NAMES.value or NAME_ALLOWLIST.value:
+      from slippi_ai.sim_env.matchmaking import checkpoint_names
+      rosters = np.asarray([c.value for c in pool])[assignments]
+      sampled = [checkpoint_names(rng, kwargs['state'], rosters, kwargs['name'],
+                                  allowlist=NAME_ALLOWLIST.value or None) for kwargs in configs]
+      model_names = [names for names, _ in sampled]
+      name_rules = [rules for _, rules in sampled]
     if NAME_POOL.value:
       names = tuple(name.strip() for name in NAME_POOL.value.split(','))
       if not all(names) or len(set(names)) != len(names):
@@ -227,6 +240,8 @@ if __name__ == '__main__':
       stage_indices = np.tile(stage_indices, 2)
       if name_assignments is not None:
         name_assignments = np.concatenate([name_assignments, name_assignments])
+      if model_names is not None:
+        model_names = [np.concatenate([names, names]) for names in model_names]
     environments = [dict(dolphin_kwargs, stage=stages[stage_index], players={
         port: dolphin.AI(pool[index]) for port, index in enumerate(assignment, 1)
     }) for assignment, stage_index in zip(assignments, stage_indices)]
@@ -237,6 +252,9 @@ if __name__ == '__main__':
     for model_a_team in range(1 if parallel_sides else rounds):
       lane_teams = (np.repeat([0, 1], num_envs // 2) if parallel_sides
                     else np.full(num_envs, model_a_team))
+      if model_names is not None:
+        owner_is_a = np.asarray(TEAM_IDS[num_players])[None, :] == lane_teams[:, None]
+        name_assignments = np.where(owner_is_a, model_names[0], model_names[1])
       indices = side_indices(TEAM_IDS[num_players], lane_teams) if parallel_sides else None
       agent_kwargs = {}
       for team in (0, 1):
@@ -300,6 +318,9 @@ if __name__ == '__main__':
         character_pool=CHARACTER_POOL.value, seed=SEED.value,
         stage_pool=STAGE_POOL.value,
         name_pool=NAME_POOL.value,
+        trained_names=TRAINED_NAMES.value,
+        name_allowlist=NAME_ALLOWLIST.value,
+        name_rules=name_rules,
         max_game_frames=MAX_GAME_FRAMES.value, swap_sides=SWAP_SIDES.value,
         parallel_sides=parallel_sides,
         games=len(records), wins=wins, losses=losses, ties=ties,

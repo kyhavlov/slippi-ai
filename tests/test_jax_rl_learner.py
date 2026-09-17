@@ -18,6 +18,16 @@ from slippi_ai.jax.rl import learner, run_lib
 
 
 class JaxRlLearnerTest(unittest.TestCase):
+  def test_dynamic_agent_config_restores_expanded_character_domain(self):
+    characters = [melee.Character.FOX, melee.Character.SHEIK]
+    config = run_lib.AgentConfig(name=['Darkatma'], name_allowlist='ALL:Darkatma')
+    with mock.patch.object(run_lib.eval_lib, 'allowed_characters', return_value=characters):
+      config.check_allowed_chars({'config': {}})
+    restored = flag_utils.dataclass_from_dict(run_lib.AgentConfig, dataclasses.asdict(config))
+    self.assertEqual(restored, config)
+    with self.assertRaisesRegex(ValueError, 'Number of characters'):
+      run_lib.AgentConfig(name=['Darkatma'], char=characters)
+
   def test_fp16_value_scaling_preserves_small_batched_gradients(self):
     class Critic(nnx.Module):
       def __init__(self):

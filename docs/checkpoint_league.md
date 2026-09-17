@@ -13,6 +13,20 @@ Raw evaluator JSON, worker logs, configuration, and summaries live under
 `reports/checkpoint_league/runs/<run-id>/`. These generated files are ignored by
 Git; preserve the bank directory when cleaning local reports.
 
+Use this existing bank for subsequent strength assessments. Register immutable
+snapshots and retain fixed historical opponents alongside newer candidates.
+New comparisons automatically preserve every game and update their profile's
+ratings. Cross-generation comparisons need fresh matches with a shared
+supported character/name protocol and simulator; ratings from different
+profiles are not a common scale. Preserve the models at their registered paths
+as well as the database and raw results.
+
+The completed v34/v35 baseline comparisons, bank audit, and registration of
+the older `v21-step1000` anchor are documented in
+`reports/triage/rl_v34_v35_20260910/report.md`. The imported v33 head-probe result
+has unmeasured combat statistics, represented as null in its summary and
+absent keys in the game-stat JSON; these are not zero-damage observations.
+
 ## Run a comparison
 
 Use `.linuxvenv`, the canonical simulator checkout, and a current native build:
@@ -41,20 +55,19 @@ The imitation model is registered as `imitation-v21`, with RL step zero.
 `latest.pkl` is rejected. Archive labels are for convenience; model identity is
 the checkpoint's content hash.
 
-Run the next comparison in a named tmux session. The local evaluation exception
-retains the repository's Discord priority guard. With the activity endpoint on
-training-host, forward it locally once:
+Run the next comparison in a named tmux session. Local evaluations use the
+workstation's 4090s and run independently of Discordbot on training-host. Do not
+forward or consult training-host's activity endpoint to gate local evaluation.
+Workloads running on training-host still use its Discord priority guard.
 
 ```bash
-ssh -f -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18765:127.0.0.1:8765 training-host
 tmux new -s checkpoint-league
 ```
 
 Inside that session, with the environment above activated:
 
 ```bash
-python scripts/with_discord_priority.py --status-url=http://127.0.0.1:18765/activity -- \
-  python scripts/checkpoint_league.py run imitation-v21 v21-step4000 --games=128 --gpus=0,1
+python scripts/checkpoint_league.py run imitation-v21 v21-step4000 --games=128 --gpus=0,1
 ```
 
 Paths can also be supplied directly to `run`, using `--label-a`, `--label-b`,
@@ -64,7 +77,7 @@ with the same seed reuses its existing job instead of double-counting evidence.
 
 For larger samples with randomized name conditioning, the following runs all
 512 games in one batch on GPU 0. An independent pairing can run on GPU 1 at the
-same time. Use the same priority guard around these workload commands:
+same time:
 
 ```bash
 python scripts/checkpoint_league.py run v21-step3000 v21-step3500 \
@@ -78,6 +91,23 @@ The same character/stage/name assignment appears under both model/team
 assignments, with independently seeded native environments. Per-game `names`
 are retained in the raw records for auditing. Name pools are part of the
 evaluation profile, so fixed-name and randomized-name ratings stay separate.
+
+For character-specific conditioning experiments, use `--trained-names` instead
+of `--name-pool`. Each checkpoint uses its own saved RL character/name rules,
+balancing names within each character and port. Thus an unrestricted baseline
+can use twenty pairings while a restricted model uses eight. The character and
+stage layouts are shared and tested with both team assignments; global name
+frequencies can differ between models. Older RL checkpoints use their saved
+`agent.name`; IL checkpoints without RL rules fall back to `--agent-name`.
+
+To compare both checkpoints using the same restricted pairs, replace
+`--trained-names` with
+`--name-allowlist='ALL:Master Player,FOX:Cody,FALCO:Ralph,SHEIK:Darkatma,MARTH:Dragunov'`.
+The requested pairs must be allowed by both checkpoints. This rule is saved in
+the evaluation profile and result provenance. The direct evaluator spells the
+flag `--name_allowlist`. It is mutually exclusive with the other name modes.
+Choose a character pool supported by both checkpoints. Resolved rules and game
+names are retained in the results. See [dynamic_character_names.md](dynamic_character_names.md).
 
 `resume <run-id>` restarts an interrupted job and reuses completed shard JSON.
 Incomplete jobs do not update ratings. Completed games and ratings are committed

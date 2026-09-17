@@ -39,6 +39,10 @@ other, with independent uniform integer starting percents from 0 through 100
 `sim_character_pool` independently per slot when the environment pool is built;
 fresh resets reuse those rosters.
 
+With `config.agent.name_allowlist`, fresh resets instead use the
+[dynamic character/name sampler](dynamic_character_names.md), which balances
+character exposure and chooses only names permitted for that character.
+
 Natural 2v2 games supply replay starts when four surviving players become three.
 The lone survivor must have one stock, so its eliminated teammate cannot borrow
 a stock and require a fourth controller. The other team's stock sharing remains
@@ -46,6 +50,7 @@ available. Each entry keeps the complete native state and 128 frames of public
 observations and controller history. It preserves original characters, stocks,
 percents, positions and character-specific state; restoring does not transplant
 characters. Restored games never feed the bank.
+Dynamic conditioning names follow their original survivors through restoration.
 
 The bank keeps the latest 32 events and samples them uniformly on 2v1 resets.
 Set `--config.actor.sim_endgame_capacity=0` for fresh starts only, or change the

@@ -26,7 +26,8 @@ def tree_hash(paths):
   digest = hashlib.sha256()
   for root in paths:
     root = Path(root)
-    files = sorted(root.rglob('*.py')) if root.is_dir() else [root]
+    files = (sorted(p for p in root.rglob('*') if p.suffix in ('.py', '.c', '.so', '.pyd'))
+             if root.is_dir() else [root])
     for path in files:
       digest.update(str(path.relative_to(root) if root.is_dir() else path.name).encode())
       digest.update(bytes.fromhex(league.file_hash(path)))
@@ -34,7 +35,7 @@ def tree_hash(paths):
 
 
 def source_hash(sim_root):
-  return tree_hash([ROOT / 'slippi_ai', ROOT / 'scripts/run_evaluator.py',
+  return tree_hash([ROOT / 'slippi_ai', ROOT / 'slippi_db', ROOT / 'scripts/run_evaluator.py',
                     Path(__file__), sim_root / 'melee_sim'])
 
 
@@ -78,7 +79,9 @@ def prepare(db, bank, args):
       version=1, native_sha256=library_hash, source_sha256=source_hash(sim_root),
       raw_data_sha256=data_digest.hexdigest(), characters=args.characters,
       stages=args.stages, max_game_frames=args.max_game_frames,
-      agent_name=args.agent_name, name_pool=args.name_pool, dtype='float16', batch_steps=8,
+      agent_name=args.agent_name, name_pool=args.name_pool, trained_names=args.trained_names,
+      name_allowlist=args.name_allowlist,
+      dtype='float16', batch_steps=8,
       packages={name: version(name) for name in ('jax', 'jaxlib', 'numpy', 'trueskill')},
       num_players=4, parallel_sides=True, trueskill_tau=0, trueskill_draw_probability=.01)
   profile = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()[:16]
@@ -111,6 +114,7 @@ def run_shard(config, shard, output):
   if output.exists():
     return json.loads(output.read_text())
   env = dict(os.environ, CUDA_VISIBLE_DEVICES=shard['gpu'], JAX_PLATFORMS='cuda',
+             PYTHONUNBUFFERED='1',
              XLA_PYTHON_CLIENT_PREALLOCATE='false',
              MSL_CORE_LIBRARY=config['library'], MSL_DATA_DIR=config['data'],
              PYTHONPATH=os.pathsep.join((str(ROOT), config['sim_root'])),
@@ -124,6 +128,8 @@ def run_shard(config, shard, output):
       f"--max_game_frames={config['max_game_frames']}",
       f"--character_pool={config['characters']}", f"--stage_pool={config['stages']}",
       f"--name_pool={config.get('name_pool', '')}",
+      f"--trained_names={config.get('trained_names', False)}",
+      f"--name_allowlist={config.get('name_allowlist', '')}",
       f"--agent.path={config['path_a']}", '--agent.platform=jax',
       '--agent.jax_param_dtype=float16', f"--agent.name={config['agent_name']}",
       '--opponent.type=ai', f"--opponent.ai.path={config['path_b']}",
@@ -131,7 +137,13 @@ def run_shard(config, shard, output):
       f"--opponent.ai.name={config['agent_name']}", f'--output_json={output}']
   print(f"GPU {shard['gpu']}: {shard['games']} games; log={output.with_suffix('.log')}", flush=True)
   with output.with_suffix('.log').open('w') as log:
-    subprocess.run(command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
+    with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, bufsize=1) as process:
+      for line in process.stdout:
+        log.write(line)
+        print(f"GPU {shard['gpu']}: {line}", end='', flush=True)
+      if process.wait():
+        raise subprocess.CalledProcessError(process.returncode, command)
   return json.loads(output.read_text())
 
 
@@ -192,7 +204,10 @@ def main():
   run.add_argument('--characters', default=CHARACTERS)
   run.add_argument('--stages', default=STAGES)
   run.add_argument('--agent-name', default='Master Player')
-  run.add_argument('--name-pool', default='', help='Comma-separated names, balanced and shuffled per port')
+  names = run.add_mutually_exclusive_group()
+  names.add_argument('--name-pool', default='', help='Comma-separated names, balanced and shuffled per port')
+  names.add_argument('--trained-names', action='store_true', help='Use each checkpoint\'s own character/name rules')
+  names.add_argument('--name-allowlist', default='', help='Restrict both checkpoints to these legal character/name pairs')
   run.add_argument('--library')
   run.add_argument('--seed', type=int)
   resume = commands.add_parser('resume', help='Resume a job, reusing completed shards')

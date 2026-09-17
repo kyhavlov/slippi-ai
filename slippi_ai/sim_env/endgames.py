@@ -7,6 +7,7 @@ from melee_sim import dtypes
 import numpy as np
 
 from slippi_ai import utils
+from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE
 from slippi_ai.types import BoolArray, Buttons, Controller, Stick
 
 
@@ -23,6 +24,14 @@ REPLAY_DTYPE = np.dtype([
     ('previous', dtypes.controller_player_dtype()),
     ('future', dtypes.controller_player_dtype()),
 ])
+
+
+class Endgame(tp.NamedTuple):
+  state: bytes
+  frames: np.ndarray
+  controllers: np.ndarray
+  sources: np.ndarray
+  assignments: np.ndarray
 
 
 def replay_inputs(raw):
@@ -58,11 +67,12 @@ class EndgameBank:
     self.controllers = context.RawArray(ctypes.c_uint8, capacity * (prefix + 1) * dtypes.sizes()['controller_input'])
     self.lengths = context.RawArray(ctypes.c_uint32, capacity)
     self.sources = context.RawArray(ctypes.c_uint8, capacity * 4)
+    self.assignments = context.RawArray(ctypes.c_uint8, capacity * 4 * ASSIGNMENT_DTYPE.itemsize)
     self.counts = context.RawArray(ctypes.c_uint64, 3)  # admitted, drawn, fallback
     # ponytail: a single lock protects rare event copies; shard only if measured contention matters.
     self.lock = context.Lock()
 
-  def offer(self, state: bytes, frames, controllers, sources):
+  def offer(self, state: bytes, frames, controllers, sources, assignments=None):
     if not 0 < len(state) <= self.state_bytes:
       raise ValueError(f'Endgame state exceeds {self.state_bytes} bytes')
     if frames.shape != (self.prefix + 1,) or controllers.shape != (self.prefix + 1,):
@@ -71,12 +81,21 @@ class EndgameBank:
       raise ValueError('Endgame history must use the native observation and controller layouts')
     if sorted(sources) != [0, 1, 2, 3]:
       raise ValueError('Endgame sources must be a permutation of the four original players')
+    if assignments is None:
+      assignments = np.empty(4, ASSIGNMENT_DTYPE)
+      assignments['name'] = -1
+      for source in range(4):
+        slots = frames[-1]['slots']
+        assignments['character'][source] = slots[slots['source_player'] == source]['char_id'][0]
+    if assignments.shape != (4,) or assignments.dtype != ASSIGNMENT_DTYPE:
+      raise ValueError('Endgame assignments must describe the four physical players')
     with self.lock:
       slot = self.counts[0] % self.capacity
       np.frombuffer(self.states, np.uint8).reshape(self.capacity, -1)[slot, :len(state)] = np.frombuffer(state, np.uint8)
       np.frombuffer(self.frames, frames.dtype).reshape(self.capacity, -1)[slot] = frames
       np.frombuffer(self.controllers, controllers.dtype).reshape(self.capacity, -1)[slot] = controllers
       np.frombuffer(self.sources, np.uint8).reshape(self.capacity, 4)[slot] = sources
+      np.frombuffer(self.assignments, ASSIGNMENT_DTYPE).reshape(self.capacity, 4)[slot] = assignments
       self.lengths[slot] = len(state)
       self.counts[0] += 1
 
@@ -91,8 +110,9 @@ class EndgameBank:
       frames = np.frombuffer(self.frames, dtypes.gamestate_dtype()).reshape(self.capacity, -1)[slot].copy()
       controllers = np.frombuffer(self.controllers, dtypes.controller_input_dtype()).reshape(self.capacity, -1)[slot].copy()
       sources = np.frombuffer(self.sources, np.uint8).reshape(self.capacity, 4)[slot].copy()
+      assignments = np.frombuffer(self.assignments, ASSIGNMENT_DTYPE).reshape(self.capacity, 4)[slot].copy()
       self.counts[1] += 1
-      return state, frames, controllers, sources
+      return Endgame(state, frames, controllers, sources, assignments)
 
   def stats(self):
     with self.lock:
@@ -102,8 +122,9 @@ class EndgameBank:
 
 
 class Recorder:
-  def __init__(self, env, bank):
+  def __init__(self, env, bank, assignments):
     self.bank = bank
+    self.assignments = assignments
     self.frames = np.empty((bank.prefix + 1, env.batch_size), dtypes.gamestate_dtype())
     self.controllers = np.zeros((bank.prefix + 1, env.batch_size), dtypes.controller_input_dtype())
     self.age = np.zeros(env.batch_size, np.int64)
@@ -142,7 +163,7 @@ class Recorder:
       sources = [int(solo['source_player']), *sorted(map(int, opponents['source_player'])), int(dead[0]['source_player'])]
       order = (np.arange(len(self.frames)) + self.cursor + 1) % len(self.frames)
       self.bank.offer(env.save(int(lane)), self.frames[order, lane],
-                      self.controllers[order, lane], sources)
+                      self.controllers[order, lane], sources, self.assignments[lane])
 
 
 def copy_controller(dst: Controller, src):
@@ -171,6 +192,7 @@ class Receiver:
     self.output = np.empty(env.batch_size, dtypes.gamestate_dtype())
     self.rngs = [np.random.default_rng(seed + i) for i in range(env.batch_size)]
     self.restored = np.zeros(env.batch_size, bool)
+    self.assignments = np.empty((env.batch_size, 4), ASSIGNMENT_DTYPE)
 
   @property
   def warmup(self):
@@ -184,9 +206,10 @@ class Receiver:
       self.restored[lane] = entry is not None
       if entry is None:
         continue
-      state, frames, controllers, sources = entry
+      state, frames, controllers, sources, assignments = entry
       env.restore(int(lane), state)
       self.sources[lane] = sources
+      self.assignments[lane] = assignments[sources]
       self.frames[:, lane] = frames
       self.controllers[:, lane] = controllers['players'][:, sources]
       self.slot_order[lane] = [int(np.flatnonzero(frames[-1]['slots']['source_player'] == source)[0])

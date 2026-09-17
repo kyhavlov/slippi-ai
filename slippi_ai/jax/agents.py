@@ -120,21 +120,23 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
         initial_state: policies.RecurrentState,
     ) -> tuple[list[SampleOutputs[ControllerType]], policies.RecurrentState]:
 
-      @nnx.scan(in_axes=(0, 0, nnx.Carry), out_axes=(0, nnx.Carry))
+      @nnx.scan(in_axes=(0, 0, 0, nnx.Carry), out_axes=(0, nnx.Carry))
       def scan_fn(
           rngs: nnx.Rngs,
           state_and_reset: tuple[Game, jax.Array],
+          current_name: jax.Array,
           prev_action_and_state: tuple[ControllerType, policies.RecurrentState],
       ) -> tuple[SampleOutputs[ControllerType], tuple[ControllerType, policies.RecurrentState]]:
         prev_action, prev_state = prev_action_and_state
         sample_outputs, new_state = sample(
-            policy, rngs, state_and_reset, name_code, prev_action, prev_state)
+            policy, rngs, state_and_reset, current_name, prev_action, prev_state)
         return sample_outputs, (sample_outputs.controller_state, new_state)
 
       length = states_and_resets[1].shape[0]
 
       stacked_sample_outputs, (_, final_state) = scan_fn(
-          rngs.fork(split=length), states_and_resets, (prev_action, initial_state))
+          rngs.fork(split=length), states_and_resets, name_code,
+          (prev_action, initial_state))
 
       sample_outputs = [
           utils.map_nt(lambda t: t[i], stacked_sample_outputs)
@@ -241,13 +243,20 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
   def multi_step_encoded(
       self,
       states_and_resets: tuple[Game, agents.BoolArray],
+      name_codes=None,
   ) -> list[SampleOutputs[ControllerType]]:
+    if name_codes is None:
+      name_codes = np.broadcast_to(self._name_code, states_and_resets[1].shape)
+    if name_codes.shape != states_and_resets[1].shape:
+      raise ValueError('Batched name codes must have the same [time, batch] shape as resets')
+    # CPU JAX can retain host storage while the caller refills its next chunk.
+    name_codes = np.array(name_codes, copy=True)
     # Keep hidden state and _prev_controller on device.
     multi_sample_fn = self._jitted_multi_sample if self._compile else self._multi_sample
     if self._compile and len(states_and_resets) == 4:
       multi_sample_fn = self._jitted_recorded_sample
     sample_outputs, self._hidden_state = multi_sample_fn(
-        states_and_resets, self._name_code, self._prev_controller, self._hidden_state)
+        states_and_resets, name_codes, self._prev_controller, self._hidden_state)
 
     for output in sample_outputs:
       jax.copy_to_host_async(output.controller_state)

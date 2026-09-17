@@ -23,6 +23,7 @@ import numpy as np
 from slippi_ai import utils
 from slippi_ai.sim_env import env as sim_env
 from slippi_ai.sim_env.layout import Layout, Group
+from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE
 from slippi_ai.sim_env.observations import (
     GameBatchBuffer,
     GameBatch,
@@ -187,6 +188,7 @@ class MultiprocessSimEnvironment:
       endgame_warmup: int = 128,
       action_delay: int = 0,
       collect_combat_stats: bool = False,
+      matchmaking=None,
   ):
     self._num_envs = num_envs
     self._inner_batch_size = inner_batch_size
@@ -230,6 +232,8 @@ class MultiprocessSimEnvironment:
         (self._env_runahead, num_players), native_reward.FRAME_DTYPE)
     self._outcome_buffer = self._misc_owner.array(
         (self._env_runahead, num_players), sim_env.OUTCOME_DTYPE)
+    self._assignment_buffer = self._misc_owner.array(
+        (self._env_runahead, num_players), ASSIGNMENT_DTYPE)
 
     # Parent sets the target trajectory frame before releasing workers. Workers
     # fill their shard of that frame, then parent marks it current after the
@@ -289,6 +293,7 @@ class MultiprocessSimEnvironment:
               endgame_bank=self.endgame_bank,
               action_delay=action_delay,
               collect_combat_stats=collect_combat_stats,
+              matchmaking=matchmaking,
               players=players[start:stop],
               stages=stage[start:stop],
               frame_buffer_length=frame_buffer_length,
@@ -355,6 +360,7 @@ class MultiprocessSimEnvironment:
     game_batch = self._obs_buffer.slots[self._obs_index]
     self.reward_data = self._reward_buffer[self._obs_index]
     self.outcome = self._outcome_buffer[self._obs_index]
+    self.assignments = self._assignment_buffer[self._obs_index]
     if self._replay_raw is not None:
       self.replay_inputs = self._replay_buffer.slots[self._obs_index]
       self.replay_frame = self._replay_raw[self._obs_index]
@@ -391,6 +397,7 @@ class MultiprocessSimEnvironment:
     self._wait_obs_written(self._obs_index, clear=False)
     self.reward_data = self._reward_buffer[self._obs_index]
     self.outcome = self._outcome_buffer[self._obs_index]
+    self.assignments = self._assignment_buffer[self._obs_index]
     if self._replay_raw is not None:
       self.replay_inputs = self._replay_buffer.slots[self._obs_index]
       self.replay_frame = self._replay_raw[self._obs_index]
@@ -438,6 +445,7 @@ def _worker_main(
     endgame_bank,
     action_delay: int,
     collect_combat_stats: bool,
+    matchmaking,
     players: tp.Sequence[sim_env.PlayerConfigs],
     stages: tp.Sequence[melee.Stage],
     frame_buffer_length: int,
@@ -476,6 +484,8 @@ def _worker_main(
         (env_runahead, obs_buffer.slots[0].needs_reset.size), native_reward.FRAME_DTYPE)
     outcome_slots = misc_attacher.array(
         (env_runahead, obs_buffer.slots[0].needs_reset.size), sim_env.OUTCOME_DTYPE)
+    assignment_slots = misc_attacher.array(
+        (env_runahead, obs_buffer.slots[0].needs_reset.size), ASSIGNMENT_DTYPE)
     replay_slots = None
     if endgame_bank is not None:
       from slippi_ai.sim_env.endgames import REPLAY_DTYPE, replay_inputs
@@ -495,6 +505,7 @@ def _worker_main(
         endgame_bank=endgame_bank,
         action_delay=action_delay,
         collect_combat_stats=collect_combat_stats,
+        matchmaking=matchmaking,
     )
     del frame_buffer_length  # don't confuse with env runahead
     env_slice = slice(offset, offset + batch_size)
@@ -525,6 +536,8 @@ def _worker_main(
       env.write_outcomes(
           outcome_slots[index, group.player_slice], local_reset,
           slice(offset - group.start, offset - group.start + batch_size))
+      env.write_assignments(assignment_slots[index, group.player_slice],
+                            slice(offset - group.start, offset - group.start + batch_size))
       if replay_slots is not None:
         env.write_replay_inputs(replay_slots[index],
                                 slice(offset - group.start, offset - group.start + batch_size))

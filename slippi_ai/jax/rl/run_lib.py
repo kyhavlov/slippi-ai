@@ -13,6 +13,7 @@ import typing as tp
 
 import melee
 import numpy as np
+import wandb
 import jax
 import jax.numpy as jnp
 from flax import nnx
@@ -90,13 +91,14 @@ class AgentConfig:
   path: tp.Optional[str] = None  # Only used for static opponents
   compile: bool = True
   name: list[str] = field(lambda: [nametags.DEFAULT_NAME])
+  name_allowlist: str = ''  # Native reset-time sampling, e.g. ALL:Master Player,FOX:Cody
   char: tp.Optional[list[melee.Character]] = None
   batch_steps: int = 0
   async_inference: bool = False
   jax: JaxAgentConfig = field(JaxAgentConfig)
 
   def __post_init__(self):
-    if self.char is not None and len(self.char) != len(self.name):
+    if not self.name_allowlist and self.char is not None and len(self.char) != len(self.name):
       raise ValueError(
           f'Number of characters {len(self.char)} does not match '
           f'number of names {len(self.name)}')
@@ -332,6 +334,8 @@ def concise_name(name: str) -> str:
   return name
 
 def run(config: Config):
+  if (config.agent.name_allowlist or config.opponent.other.name_allowlist) and not config.actor.use_sim_envs:
+    raise ValueError('Dynamic character/name assignment requires native simulator environments')
   if config.actor.sim_env_mix and not config.actor.use_sim_envs:
     raise ValueError('sim_env_mix requires use_sim_envs=True')
   if config.actor.use_sim_envs:
@@ -496,6 +500,7 @@ def run(config: Config):
   ENEMY_PORT = 2
 
   batch_size = config.actor.num_envs
+  matchmaking = None
 
   main_players = [dolphin_lib.AI() for _ in range(batch_size)]
   if config.opponent.type == OpponentType.CPU:
@@ -611,6 +616,17 @@ def run(config: Config):
     allowed = eval_lib.allowed_characters(rl_state['config'])
     if allowed is not None and any(character not in allowed for character in pool):
       raise ValueError('sim_character_pool is outside the policy character domain')
+    other_config = config.agent if config.opponent.type == OpponentType.SELF else config.opponent.other
+    team_configs = (config.agent, other_config)
+    if config.agent.name_allowlist or other_config.name_allowlist:
+      from slippi_ai.sim_env.matchmaking import Matchmaking
+      matchmaking = Matchmaking.build(pool,
+          tuple(c.name_allowlist for c in team_configs),
+          tuple(c.name for c in team_configs))
+      for team, agent_config in enumerate(team_configs):
+        agent_config.name = list(dict.fromkeys(matchmaking.names[n]
+            for names in matchmaking.allowed[team] for n in names))
+      logging.info('Dynamic character/name assignment: %s', dataclasses.asdict(matchmaking))
     rng = np.random.default_rng(config.actor.seed)
     stocks = []
     offset = 0
@@ -635,6 +651,9 @@ def run(config: Config):
     for key, rows in indices.items():
       kwargs = agent_kwargs[key].copy()
       kwargs['name'] = row_names[rows].tolist()
+      if matchmaking is not None:
+        kwargs['name'] = [matchmaking.names[matchmaking.allowed[int(team)][0][0]]
+                          for team in sim_layout.teams[rows]]
       rollout_agent_kwargs[key] = kwargs
     logging.info('Sim environment counts (players, environments): %s; policy batch: %d',
                  counts, sim_layout.num_players)
@@ -653,6 +672,7 @@ def run(config: Config):
           keep_agent_outputs_on_device=True,
           seed=config.actor.seed,
           stocks=stocks if config.actor.async_envs else stocks[0],
+          matchmaking=matchmaking,
           endgame_capacity=(config.actor.sim_endgame_capacity
                             if {3, 4}.issubset(dict(counts)) else 0),
           endgame_warmup=config.actor.sim_endgame_warmup_frames,
@@ -749,7 +769,7 @@ def run(config: Config):
         states.p0, states.p2, states.stage,
         stalling_threshold=config.learner.reward.stalling_threshold)
 
-    if config.opponent.type == OpponentType.SELF and not config.actor.sim_env_mix:
+    if config.opponent.type == OpponentType.SELF and not config.actor.sim_env_mix and matchmaking is None:
       deduplicated_states = utils.map_single_structure(
           lambda x: x[:, :, :batch_size], states)
       metrics['by_name'] = get_name_matchup_stats(deduplicated_states)
@@ -811,6 +831,8 @@ def run(config: Config):
   maybe_flush = utils.Periodically(flush, config.runtime.log_interval)
 
   rl_config_dict = dataclasses.asdict(config)
+  if matchmaking is not None and wandb.run is not None:
+    wandb.config.update(rl_config_dict, allow_val_change=True)
 
   def save(step: int, policy_updates: int | None = None):
     combined_state = dict(

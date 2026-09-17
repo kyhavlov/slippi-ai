@@ -667,7 +667,9 @@ class JaxDelayedAgent:
       self._output_queue.put(sampled_controller)
       return game
 
-    inputs = (self._policy.network.encode_game(game), needs_reset)
+    # Names are observation-time inputs: a buffered inference chunk can span
+    # several games with different conditioning in the same batch lane.
+    inputs = (self._policy.network.encode_game(game), needs_reset, self.name_code)
     if self._input_buffers is None:
       self._input_buffers = self._map_fn(
           lambda x: np.empty((self._batch_steps, *x.shape), x.dtype), inputs)
@@ -686,7 +688,7 @@ class JaxDelayedAgent:
       self._forced_buffers[1][self._input_index] = False
     self._input_index += 1
     if self._input_index == self._batch_steps:
-      inputs = self._input_buffers
+      inputs = self._input_buffers[:2]
       if self._forced_buffers is not None and (
           not self._forced_compiled or np.any(self._forced_buffers[1])):
         # Compile recorded inference once at startup, then use ordinary
@@ -694,7 +696,8 @@ class JaxDelayedAgent:
         inputs += self._forced_buffers
         self._forced_compiled = True
       with self.step_profiler:
-        sample_outputs = self._agent.multi_step_encoded(inputs)
+        sample_outputs = self._agent.multi_step_encoded(
+            inputs, name_codes=self._input_buffers[2])
       for output in sample_outputs:
         self._output_queue.put(output)
       self._input_index = 0

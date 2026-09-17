@@ -120,6 +120,36 @@ class CheckpointLeagueTest(unittest.TestCase):
     saved = json.loads(self.db.execute('SELECT record FROM games LIMIT 1').fetchone()[0])
     self.assertEqual(saved['names'], ['Cody', 'Ralph', 'Cody', 'Ralph'])
 
+  def test_trained_name_selection_is_part_of_the_evaluation_protocol(self):
+    result = self.result()
+    result['trained_names'] = True
+    with self.assertRaisesRegex(ValueError, 'name selection'):
+      league.finish_run(self.db, 'first', [result])
+    self.config['trained_names'] = True
+    with self.db:
+      self.db.execute('UPDATE runs SET config = ? WHERE id = ?',
+                      (json.dumps(self.config), 'first'))
+    with self.assertRaisesRegex(ValueError, 'conditioning names'):
+      league.finish_run(self.db, 'first', [result])
+    for game in result['game_records']:
+      game['names'] = ['a', 'b', 'b', 'a']
+    league.finish_run(self.db, 'first', [result])
+
+  def test_common_allowlist_is_part_of_the_evaluation_protocol(self):
+    self.config['name_allowlist'] = 'ALL:Master Player,FOX:Cody,FALCO:Ralph'
+    with self.db:
+      self.db.execute('UPDATE runs SET config = ? WHERE id = ?',
+                      (json.dumps(self.config), 'first'))
+    result = self.result()
+    with self.assertRaisesRegex(ValueError, 'name allowlist'):
+      league.finish_run(self.db, 'first', [result])
+    result['name_allowlist'] = self.config['name_allowlist']
+    with self.assertRaisesRegex(ValueError, 'conditioning names'):
+      league.finish_run(self.db, 'first', [result])
+    for game in result['game_records']:
+      game['names'] = ['Cody', 'Ralph', 'Master Player', 'Master Player']
+    league.finish_run(self.db, 'first', [result])
+
 
 if __name__ == '__main__':
   unittest.main()

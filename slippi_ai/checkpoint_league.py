@@ -146,7 +146,14 @@ def finish_run(db, run_id, results):
       expected['parallel_sides'] = config['parallel_sides']
     if any(result.get(key) != value for key, value in expected.items()):
       raise ValueError('Evaluation shard does not match its scheduled job')
+    if result.get('trained_names', False) != config.get('trained_names', False):
+      raise ValueError('Evaluation name selection does not match its scheduled job')
+    if result.get('name_allowlist', '') != config.get('name_allowlist', ''):
+      raise ValueError('Evaluation name allowlist does not match its scheduled job')
     games = result['game_records']
+    if (config.get('trained_names') or config.get('name_allowlist')) and any(
+        len(game.get('names') or []) != 4 for game in games):
+      raise ValueError('Game records must include the trained conditioning names')
     identities = {(g['round'], g['env_id'], g['episode_id']) for g in games}
     if len(games) != shard['games'] or len(identities) != len(games):
       raise ValueError('Wrong game count or duplicate games in evaluation shard')

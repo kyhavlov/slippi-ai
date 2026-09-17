@@ -24,13 +24,14 @@ exec python scripts/with_discord_priority.py \
   --config.dolphin.infinite_time=False \
   --config.actor.num_players=4 \
   --config.actor.sim_env_mix="${SIM_ENV_MIX:-}" \
-  --config.actor.sim_character_pool=fox,peach \
+  --config.actor.sim_character_pool="${CHARACTER_POOL:-fox,peach}" \
   --config.actor.num_envs="${NUM_ENVS:-2048}" \
   --config.actor.rollout_length=80 \
   --config.actor.async_envs="${ASYNC_ENVS:-True}" \
   --config.actor.inner_batch_size="${INNER_BATCH_SIZE:-64}" \
   --config.agent.batch_steps="${BATCH_STEPS:-8}" \
   --config.agent.name='Master Player' \
+  --config.agent.name_allowlist="${NAME_ALLOWLIST:-}" \
   --config.agent.jax.dtype="$DTYPE" \
   --config.learner.policy_dtype="$DTYPE" \
   --config.learner.teacher_dtype="$DTYPE" \

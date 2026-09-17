@@ -1,11 +1,47 @@
 import unittest
 
 import numpy as np
+import melee
 
 from scripts.run_evaluator import balanced_assignments, names_for_ports, side_indices
+from slippi_ai.sim_env.matchmaking import checkpoint_names
 
 
 class AssignmentTest(unittest.TestCase):
+  def test_each_checkpoint_uses_its_own_training_pairings(self):
+    names = ['Master Player', 'Cody', 'Ralph', 'Darkatma', 'Dragunov']
+    actor = dict(use_sim_envs=True, sim_character_pool='fox,falco,sheik,marth')
+    baseline = dict(name_map=dict(zip(names, range(5))),
+                    rl_config=dict(actor=actor, agent=dict(name=names)))
+    restricted = dict(name_map=baseline['name_map'], rl_config=dict(actor=actor, agent=dict(
+        name=names, name_allowlist='ALL:Master Player,FOX:Cody,FALCO:Ralph,SHEIK:Darkatma,MARTH:Dragunov')))
+    chars = [c.value for c in (melee.Character.FOX, melee.Character.FALCO,
+                               melee.Character.SHEIK, melee.Character.MARTH)]
+    rosters = balanced_assignments(np.random.default_rng(0), chars, 128, 4)
+    for state, expected_pairs in ((baseline, 20), (restricted, 8)):
+      assigned, rules = checkpoint_names(np.random.default_rng(1), state, rosters, None)
+      self.assertEqual(len(set(zip(rosters.flat, assigned.flat))), expected_pairs)
+      for port in range(4):
+        for character in chars:
+          chosen = assigned[rosters[:, port] == character, port]
+          values, counts = np.unique(chosen, return_counts=True)
+          self.assertEqual(set(values), set(rules[melee.Character(character).name.lower()]))
+          self.assertLessEqual(counts.max() - counts.min(), 1)
+    with self.assertRaisesRegex(ValueError, 'outside'):
+      checkpoint_names(np.random.default_rng(1), restricted,
+                       np.array([[melee.Character.PEACH.value] * 4]), None)
+
+    common = restricted['rl_config']['agent']['name_allowlist']
+    for state in (baseline, restricted):
+      assigned, rules = checkpoint_names(np.random.default_rng(1), state, rosters, None,
+                                          allowlist=common)
+      self.assertEqual(len(set(zip(rosters.flat, assigned.flat))), 8)
+      for character, name in zip(rosters.flat, assigned.flat):
+        self.assertIn(name, rules[melee.Character(character).name.lower()])
+    with self.assertRaisesRegex(ValueError, 'outside'):
+      checkpoint_names(np.random.default_rng(1), restricted, rosters, None,
+                       allowlist='ALL:Master Player,FOX:Ralph')
+
   def test_each_port_balances_names_reproducibly(self):
     names = ['Cody', 'Ralph', 'Darkatma', 'Amsa']
     assigned = balanced_assignments(np.random.default_rng(7), names, 128, 4)

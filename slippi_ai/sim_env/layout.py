@@ -16,6 +16,10 @@ class Group:
   player_start: int
 
   @property
+  def name(self):
+    return {2: '1v1', 3: '2v1', 4: '2v2'}[self.num_players]
+
+  @property
   def num_envs(self):
     return self.stop - self.start
 

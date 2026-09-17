@@ -15,11 +15,13 @@ import numpy as np
 
 from slippi_ai import observations
 from slippi_ai import eval_lib
+from slippi_ai import data
 from slippi_ai import reward
 from slippi_ai import sim_env
 from slippi_ai import utils
 from slippi_ai.sim_env.observations import OUTCOME_DTYPE, build_trajectory_buffer, trajectory_buffer_from_struct
 from slippi_ai.sim_env.layout import Layout, loss_weights
+from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE
 from slippi_ai.controller_heads import SampleOutputs
 from slippi_ai.evaluators import GameOutcome, Port, Timings, Trajectory
 from slippi_ai.jax.jax_utils import fast_map, slice_map, jit
@@ -35,6 +37,7 @@ class AgentInfo(tp.NamedTuple):
   env_slice: slice | np.ndarray
   env_to_port_slices: tuple[slice, ...]
   agent_to_port_slices: tuple[slice, ...]
+  name_lookup: np.ndarray | None = None
   # buffer: _TrajectoryStateBuffer
 
 @jit
@@ -73,6 +76,7 @@ class JaxSimRolloutWorker:
       endgame_capacity: int = 0,
       endgame_warmup: int = 128,
       collect_combat_stats: bool = False,
+      matchmaking=None,
   ):
     self._num_envs = num_envs
     initial_kwargs = dolphin_kwargs if isinstance(dolphin_kwargs, dict) else dolphin_kwargs[0]
@@ -84,6 +88,7 @@ class JaxSimRolloutWorker:
     self._per_agent_outputs = per_agent_outputs
     self._copy_data = copy_data
     self._keep_agent_outputs_on_device = keep_agent_outputs_on_device
+    self.matchmaking = matchmaking
 
     self._batch_slice_by_port = {
         port: slice(i * self._num_envs, (i + 1) * self._num_envs)
@@ -163,12 +168,22 @@ class JaxSimRolloutWorker:
         env_to_port_slices = (env_slice,)
         agent_to_port_slices = (slice(0, len(indices)),)
 
+      name_lookup = None
+      if matchmaking is not None:
+        name_map = kwargs['state']['name_map']
+        name_lookup = np.array([eval_lib.get_name_code(kwargs['state'], name)
+                               if name in name_map else -1 for name in matchmaking.names], np.int32)
+        for team in np.unique(self.layout.teams[env_slice]):
+          required = {n for names in matchmaking.allowed[int(team)] for n in names}
+          if any(name_lookup[n] < 0 for n in required):
+            raise ValueError('Character/name allowlist references a name absent from the checkpoint')
       self._agents.append(AgentInfo(
           agent=agent,
           ports=ports,
           env_slice=env_slice,
           env_to_port_slices=env_to_port_slices,
           agent_to_port_slices=agent_to_port_slices,
+          name_lookup=name_lookup,
       ))
 
     if not self._flat_actions and given_ports != set(self.ports):
@@ -230,6 +245,7 @@ class JaxSimRolloutWorker:
         seed_offset=seed,
         stocks=stocks,
         collect_combat_stats=collect_combat_stats,
+        matchmaking=matchmaking,
     )
 
     self._replay_history = None
@@ -262,6 +278,8 @@ class JaxSimRolloutWorker:
                                  native_reward.FRAME_DTYPE)
     self._outcomes = np.empty((self._rollout_length + 1, self._num_players),
                               OUTCOME_DTYPE)
+    self._names = np.empty((self._rollout_length + 1, self._num_players), data.NAME_DTYPE)
+    self._assignments = np.empty((self._rollout_length + 1, self._num_players), ASSIGNMENT_DTYPE)
 
     # Start env runahead
     for _ in range(self._env_runahead):
@@ -385,6 +403,17 @@ class JaxSimRolloutWorker:
       fast_map(np.copyto, state_buffer.slots[t], game_batch)
       np.copyto(self._reward_data[t], self._env.reward_data)
       np.copyto(self._outcomes[t], self._env.outcome)
+      np.copyto(self._assignments[t], self._env.assignments)
+      for info in self._agents:
+        names = info.agent.name_code
+        if info.name_lookup is not None:
+          ids = self._assignments[t]['name'][info.env_slice]
+          if np.any(ids < 0) or np.any(ids >= len(info.name_lookup)):
+            raise RuntimeError('Simulator published an invalid conditioning name ID')
+          names = info.name_lookup[ids]
+          if np.any(names < 0):
+            raise RuntimeError('Simulator assigned a name missing from this player checkpoint')
+        self._names[t, info.env_slice] = names
       if self._replay_history is not None:
         np.copyto(self._replay_raw[t].view(np.uint8), self._env.replay_frame.view(np.uint8))
 
@@ -413,6 +442,8 @@ class JaxSimRolloutWorker:
         # into its own internal state if it needs to reference them later, e.g.
         # if it batches steps across time.
         push_start = time.perf_counter()
+        if agent_info.name_lookup is not None:
+          agent.set_name_code(self._names[t, agent_info.env_slice])
         if self._replay_history is None:
           filtered_game = agent.push(agent_inputs.game, agent_inputs.needs_reset)
         else:
@@ -480,9 +511,7 @@ class JaxSimRolloutWorker:
         states = fast_map(slice_trajectory, state_buffer.time_major)
         trajectory = Trajectory(
             states=encode_game(states.game),
-            name=np.broadcast_to(
-                agent.name_code,
-                [num_steps + 1, len(agent.name_code)]),
+            name=slice_trajectory(self._names),
             actions=actions,
             rewards=rewards[:, env_slice].astype(np.float32),
             is_resetting=states.needs_reset,
@@ -516,13 +545,9 @@ class JaxSimRolloutWorker:
             slice_trajectory = lambda x: x[:, env_to_port_slice]
 
           states = fast_map(slice_trajectory, state_buffer.time_major)
-          batch_size = agent_to_port_slice.stop - agent_to_port_slice.start
-
           trajectories[port] = Trajectory(
               states=encode_game(states.game),
-              name=np.broadcast_to(
-                  agent.name_code[agent_to_port_slice],
-                  [num_steps + 1, batch_size]),
+              name=slice_trajectory(self._names),
               actions=slice_map((slice(None), agent_to_port_slice), actions),
               rewards=rewards[:, env_to_port_slice].astype(np.float32),
               is_resetting=states.needs_reset,
@@ -557,6 +582,22 @@ class JaxSimRolloutWorker:
       damage += np.sum(np.maximum(np.diff(packet['players']['percent'], axis=0), 0) * active)
       handoff_damage += np.sum(packet['players']['handoff_damage'][1:] * active)
       eligible_frames += np.sum(eligible)
+    assignment_stats = {}
+    if self.matchmaking is not None:
+      changed = self._assignments[1:] != self._assignments[:-1]
+      if np.any(changed & ~state_buffer.time_major.needs_reset[1:]):
+        raise RuntimeError('Character/name assignment changed without an episode reset')
+      assignment_stats['changed_player_slots'] = int(changed.sum())
+      for group in self.layout.groups:
+        mode = group.name
+        assigned = self._assignments[:-1, group.player_slice]
+        group_stats = {}
+        for index, character in enumerate(self.matchmaking.characters):
+          for name in sorted({n for team in self.matchmaking.allowed for n in team[index]}):
+            selected = (assigned['character'] == character) & (assigned['name'] == name)
+            label = f'{melee.Character(character).name.lower()}/{self.matchmaking.names[name]}'
+            group_stats[label] = dict(frames=int(selected.sum()), fraction=float(selected.mean()))
+        assignment_stats[mode] = group_stats
     bank = getattr(self._env, 'endgame_bank', None)
     return trajectories, {
         'modes': mode_stats,
@@ -565,6 +606,7 @@ class JaxSimRolloutWorker:
             handoff_damage_per_game_frame=float(handoff_damage / max(eligible_frames, 1)),
             handoff_damage_fraction=float(handoff_damage / max(damage, 1e-6))),
         'endgames': {} if bank is None else bank.stats(),
+        'matchmaking': assignment_stats,
         'live_env_fraction': 1 - warm_frames / (num_steps * self._num_envs),
         'timing': timing,
         'unexpected_reset': np.concatenate([
