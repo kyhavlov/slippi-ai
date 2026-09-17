@@ -24,7 +24,7 @@ import pyarrow.parquet as pq
 
 import melee
 
-from slippi_ai import reward, utils, nametags, paths
+from slippi_ai import reward, utils, nametags, paths, observations
 from slippi_db import file_layout, metadata_db
 from slippi_ai.types import Game, game_array_to_nt, Controller, NAME_DTYPE, Rank2
 
@@ -579,12 +579,15 @@ class TrajectoryManager:
       overlap: int = 1,
       compressed: bool = True,
       game_filter: Optional[Callable[[Game], bool]] = None,
+      observation_config: Optional[observations.ObservationConfig] = None,
   ):
     self.source = source
     self.compressed = compressed
     self.unroll_length = unroll_length
     self.overlap = overlap
     self.game_filter = game_filter or (lambda _: True)
+    self.observation_filter = observations.build_observation_filter(
+        observation_config or observations.NULL_OBSERVATION_CONFIG)
 
     self.game: Game = None
     self.frame: int = None
@@ -616,7 +619,8 @@ class TrajectoryManager:
 
       assert not was_nan'''
 
-    return game
+    self.observation_filter.reset()
+    return self.observation_filter.filter_time(game)
 
   def find_game(self):
     while True:
@@ -697,6 +701,7 @@ class DataSource:
       name_map: Optional[dict[str, int]] = None,
       num_workers: int = 1,
       replay_queue: Optional[queue.Queue] = None,
+      observation_config: Optional[observations.ObservationConfig] = None,
   ):
     self.replays = replays
     self.batch_size = batch_size
@@ -728,7 +733,8 @@ class DataSource:
             unroll_length=self.chunk_size,
             overlap=extra_frames,
             compressed=compressed,
-            game_filter=self.is_allowed)
+            game_filter=self.is_allowed,
+            observation_config=observation_config)
         for _ in range(batch_size)]
 
     self.allowed_characters = _charset(allowed_characters)

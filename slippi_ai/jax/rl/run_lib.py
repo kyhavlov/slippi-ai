@@ -17,6 +17,7 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
+from slippi_ai import observations
 from slippi_ai import (
     dolphin as dolphin_lib,
     eval_lib,
@@ -469,6 +470,10 @@ def run(config: Config):
   if config.override_delay is not None:
     for state in [rl_state, teacher_state]:
       state['config']['policy']['delay'] = config.override_delay
+
+  if (observations.config_from_checkpoint(teacher_state['config']) !=
+      observations.config_from_checkpoint(rl_state['config'])):
+    raise ValueError('Actor and teacher observation configurations must match')
 
   teacher = jax_saving.load_policy_from_state(teacher_state)
   if policy_win:

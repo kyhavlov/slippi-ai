@@ -12,6 +12,7 @@ import numpy as np
 from flax import nnx
 
 from slippi_ai import (
+    observations,
     dolphin as dolphin_lib,
     eval_lib,
     evaluators,
@@ -150,6 +151,10 @@ class AgentManager:
       rl_state = teacher_state
       self.save_path = None
       self.step = 0
+
+    if (observations.config_from_checkpoint(teacher_state['config']) !=
+        observations.config_from_checkpoint(rl_state['config'])):
+      raise ValueError('Actor and teacher observation configurations must match')
 
     teacher_config_dict = jax_saving.upgrade_config(teacher_state['config'])
 

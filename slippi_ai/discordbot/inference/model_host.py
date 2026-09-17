@@ -15,6 +15,7 @@ from typing import Any, Optional
 import numpy as np
 import ray
 
+from slippi_ai import observations
 from slippi_ai.discordbot.domain import DelayPlan, ModelDescriptor
 from slippi_ai.discordbot.inference.protocol import (
     InferenceRequest,
@@ -33,6 +34,7 @@ class _PolicyState:
     runtime_state: Any
     name_code: np.ndarray
     actual_batch_size: int
+    observation_filter: observations.ObservationFilter
 
 
 @dataclasses.dataclass
@@ -218,6 +220,8 @@ class ModelHost:
                 embed.NAME_DTYPE,
             ),
             actual_batch_size=actual_batch_size,
+            observation_filter=observations.ObservationFilter(
+                observations.config_from_checkpoint(model.state['config'])),
         )
         model.registered_sessions += 1
         return PolicyRegistration(
@@ -256,6 +260,7 @@ class ModelHost:
                     dtype=np.bool_,
                 ),
             ))
+        game = session.observation_filter.filter(game, needs_reset)
         session.runtime_state = session.runner.step(
             game, session.runtime_state, session.name_code, needs_reset)
         decoded = self._slice_batch(

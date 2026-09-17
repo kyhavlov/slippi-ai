@@ -4,7 +4,7 @@ import jax
 import numpy as np
 from flax import nnx
 
-from slippi_ai import data, eval_lib, utils
+from slippi_ai import data, eval_lib, utils, observations
 from slippi_ai.jax import agents, controller_heads, embed, jax_utils, networks, policies
 
 
@@ -22,6 +22,7 @@ class AgentBatchTest(unittest.TestCase):
       reference = agents.BasicAgent(
           nnx.clone(policy), 2, 0, seed=3, pack_args=True, dtype=dtype)
       delayed = eval_lib.JaxDelayedAgent.__new__(eval_lib.JaxDelayedAgent)
+      delayed.observation_filter = observations.ObservationFilter(observations.NULL_OBSERVATION_CONFIG)
       delayed._agent = agents.BasicAgent(
           nnx.clone(policy), 2, 0, seed=3, pack_args=True, dtype=dtype)
       delayed._policy = delayed._agent._policy
@@ -61,6 +62,7 @@ class AgentBatchTest(unittest.TestCase):
         residual_size=8, component_depth=0))
     agent = agents.BasicAgent(policy, 2, 0, seed=3)
     delayed = eval_lib.JaxDelayedAgent.__new__(eval_lib.JaxDelayedAgent)
+    delayed.observation_filter = observations.ObservationFilter(observations.NULL_OBSERVATION_CONFIG)
     delayed._agent = agents.BasicAgent(nnx.clone(policy), 2, 0, seed=3)
     delayed._policy = delayed._agent._policy
     delayed._batch_steps = 4

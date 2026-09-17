@@ -37,12 +37,16 @@ class ModelHostTest(unittest.TestCase):
                     exchange.observation_slots[0].mark(1, 1, -123)
                 self.assertEqual(warm.call_count, 1)
 
+            self.assertIsNot(host._sessions['0'].observation_filter,
+                             host._sessions['1'].observation_filter)
             untouched = host._sessions['1'].runtime_state.previous_controller
+            self.assertFalse(host._sessions['1'].observation_filter._state)
             result = host.infer(InferenceRequest(
                 '0', ObservationToken(0, 1, 1, -123), 0, 1,
                 np.ones(1, dtype=np.bool_)))
             exchanges[0].action_slots[result.action.slot].validate(1, 1, -123)
             self.assertIs(host._sessions['1'].runtime_state.previous_controller, untouched)
+            self.assertFalse(host._sessions['1'].observation_filter._state)
             host.infer(InferenceRequest(
                 '1', ObservationToken(0, 1, 1, -123), 0, 1,
                 np.ones(2, dtype=np.bool_)))
@@ -58,7 +62,10 @@ class ModelHostTest(unittest.TestCase):
         from slippi_ai.jax import embed, jax_utils, tf_checkpoint
         from slippi_ai.discordbot.inference.backends import JaxRunner
 
+        from slippi_ai import observations
+
         config = dict(
+            observation=dataclasses.asdict(observations.ObservationConfig()),
             embed=dataclasses.asdict(embed.EmbedConfig()), max_names=1,
             policy=dict(delay=21),
             network=dict(name='lstm', lstm=dict(hidden_size=8),

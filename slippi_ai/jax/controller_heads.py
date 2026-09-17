@@ -115,7 +115,7 @@ class Independent(ControllerHead[ControllerType]):
     logits = self.controller_prediction(inputs, prev_controller_state)
 
     sample = self.embed_controller.map(
-        lambda e, l: e.sample(rngs, l, temperature=temperature), logits)
+        lambda e, l: e.sample(rngs(), l, temperature=temperature), logits)
     return SampleOutputs(controller_state=sample, logits=logits)
 
   def distance(self, inputs, prev_controller_state, target_controller_state):

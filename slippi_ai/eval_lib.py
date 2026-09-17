@@ -11,6 +11,7 @@ import tensorflow as tf
 
 import melee
 
+from slippi_ai import observations
 from slippi_ai import (
   embed, policies, dolphin, saving, data, utils, tf_utils, nametags
 )
@@ -328,6 +329,8 @@ class DelayedAgent:
       legacy_controller_compat: bool = True,
       **agent_kwargs,
   ):
+    self.observation_filter = observations.ObservationFilter(
+        observations.config_from_checkpoint(state['config']))
     policy = saving.load_policy_from_state(state)
 
     self._batch_steps = batch_steps
@@ -390,6 +393,7 @@ class DelayedAgent:
       needs_reset: np.ndarray,
   ) -> SampleOutputs:
     """Sample immediately when the caller already supplied delayed observations."""
+    game = self.observation_filter.filter(game, needs_reset)
     with self.step_profiler:
       return self._agent.step(game, needs_reset)
 
@@ -402,11 +406,12 @@ class DelayedAgent:
 
   # Present the same interface as the async agent.
   def push(self, game: embed.Game, needs_reset: np.ndarray):
+    game = self.observation_filter.filter(game, needs_reset)
     if self._batch_steps == 0:
       with self.step_profiler:
         sampled_controller = self._agent.step(game, needs_reset)
       self._output_queue.put(sampled_controller)
-      return
+      return game
 
     self._input_queue.append((game, needs_reset))
     if len(self._input_queue) == self._batch_steps:
@@ -415,6 +420,7 @@ class DelayedAgent:
       for output in sample_outputs:
         self._output_queue.put(output)
       self._input_queue = []
+    return game
 
   @contextlib.contextmanager
   def run(self):
@@ -468,7 +474,9 @@ class ThreadedDelayedAgent(DelayedAgent):
   def push(self, game: embed.Game, needs_reset: np.ndarray):
     if self._worker_thread is None:
       raise RuntimeError('ThreadedDelayedAgent must be started before use.')
+    game = self.observation_filter.filter(game, needs_reset)
     self._input_queue.put((game, needs_reset))
+    return game
 
   def step(
       self,
@@ -558,6 +566,8 @@ class JaxDelayedAgent:
     from slippi_ai.jax import jax_utils
     from slippi_ai.jax import tf_checkpoint
 
+    self.observation_filter = observations.ObservationFilter(
+        observations.config_from_checkpoint(state['config']))
     policy = tf_checkpoint.load_policy_from_tf_state(
         state, param_dtype='float32')
 
@@ -636,6 +646,7 @@ class JaxDelayedAgent:
       game: embed.Game,
       needs_reset: np.ndarray,
   ) -> SampleOutputs:
+    game = self.observation_filter.filter(game, needs_reset)
     with self.step_profiler:
       return _sample_outputs_to_numpy(self._agent.step(game, needs_reset))
 
@@ -649,11 +660,12 @@ class JaxDelayedAgent:
   def push(self, game: embed.Game, needs_reset: np.ndarray, forced=None):
     if forced is not None and self._batch_steps == 0:
       raise ValueError("Forced replay inputs require batched JAX inference")
+    game = self.observation_filter.filter(game, needs_reset)
     if self._batch_steps == 0:
       with self.step_profiler:
         sampled_controller = self._agent.step(game, needs_reset)
       self._output_queue.put(sampled_controller)
-      return
+      return game
 
     inputs = (self._policy.network.encode_game(game), needs_reset)
     if self._input_buffers is None:
@@ -686,6 +698,8 @@ class JaxDelayedAgent:
       for output in sample_outputs:
         self._output_queue.put(output)
       self._input_index = 0
+
+    return game
 
   @contextlib.contextmanager
   def run(self):
@@ -755,6 +769,8 @@ class AsyncDelayedAgent:
       legacy_controller_compat: bool = True,
       **agent_kwargs,
   ):
+    self.observation_filter = observations.ObservationFilter(
+        observations.config_from_checkpoint(state['config']))
     self._state = state
     self._batch_size = batch_size
     self._batch_steps = batch_steps
@@ -834,7 +850,9 @@ class AsyncDelayedAgent:
       self.stop()
 
   def push(self, game: embed.Game, needs_reset: np.ndarray):
+    game = self.observation_filter.filter(game, needs_reset)
     self._state_queue.put((game, needs_reset))
+    return game
 
   def step(self, game: embed.Game, needs_reset: np.ndarray) -> SampleOutputs:
     self.push(game, needs_reset)

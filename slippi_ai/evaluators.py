@@ -412,8 +412,19 @@ class RolloutWorker:
         env_output: env_lib.EnvOutput,
         prev_agent_outputs: dict[Port, SampleOutputs],
     ):
-      for port in self._ports:
+      filtered = None
+      if (self._fused_agent is not None and
+          self._fused_agent.observation_filter.config.animation.mask):
+        filtered = self._fused_agent.observation_filter.filter(
+            self._pack_states(env_output.gamestates),
+            self._pack_needs_reset(env_output.needs_reset), advance=False)
+      for i, port in enumerate(self._ports):
         game = env_output.gamestates[port]
+        if self._fused_agent is None:
+          game = self._agents[port].observation_filter.filter(
+              game, env_output.needs_reset, advance=False)
+        elif filtered is not None:
+          game = utils.map_nt(lambda x: x[i*self._num_envs:(i+1)*self._num_envs], filtered)
         gamestates[port].append(game)
         sample_outputs[port].append(prev_agent_outputs[port])
       is_resetting.append(env_output.needs_reset)
@@ -837,10 +848,16 @@ class MixedFusedRolloutWorker:
         outputs: list[env_lib.EnvOutput],
         prev_outputs: list[dict[Port, SampleOutputs]],
     ):
+      filtered = None
+      if self._fused_agent.observation_filter.config.animation.mask:
+        filtered = self._fused_agent.observation_filter.filter(
+            self._pack_states(outputs), self._pack_needs_reset(outputs), advance=False)
       for group_index, (group, output, prev) in enumerate(
           zip(self._groups, outputs, prev_outputs)):
         for port in group.spec.ports:
-          gamestates[group_index][port].append(output.gamestates[port])
+          game = output.gamestates[port] if filtered is None else utils.map_nt(
+              lambda x: x[group.batch_slices[port]], filtered)
+          gamestates[group_index][port].append(game)
           sample_outputs[group_index][port].append(prev[port])
         is_resetting[group_index].append(output.needs_reset)
 

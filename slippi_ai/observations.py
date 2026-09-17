@@ -1,264 +1,133 @@
-import abc
+"""Checkpoint-defined observation transforms shared by replay and live inputs."""
+
 import dataclasses
-import typing as tp
 
 import numpy as np
-
-import melee
 from melee.enums import Action
 
-from slippi_ai import types
-from slippi_ai import utils
+from slippi_ai import flag_utils, types
 
-Game0 = types.Game[tuple[()]]
-Game1 = types.Game[tuple[int]]
 
-class ObservationFilter(abc.ABC):
+TECH_ACTIONS = tuple(a.value for a in (
+    Action.TECH_MISS_UP, Action.TECH_MISS_DOWN,
+    Action.NEUTRAL_TECH, Action.FORWARD_TECH, Action.BACKWARD_TECH,
+    Action.WALL_TECH, Action.WALL_TECH_JUMP, Action.CEILING_TECH,
+))
+GETUP_ACTIONS = tuple(a.value for a in (
+    Action.GROUND_GETUP, Action.GROUND_ATTACK_UP,
+    Action.GROUND_ROLL_FORWARD_UP, Action.GROUND_ROLL_BACKWARD_UP,
+    Action.NEUTRAL_GETUP, Action.GETUP_ATTACK,
+    Action.GROUND_ROLL_FORWARD_DOWN, Action.GROUND_ROLL_BACKWARD_DOWN,
+))
+LEDGE_ACTIONS = tuple(a.value for a in (
+    Action.EDGE_GETUP_SLOW, Action.EDGE_GETUP_QUICK,
+    Action.EDGE_ATTACK_SLOW, Action.EDGE_ATTACK_QUICK,
+    Action.EDGE_ROLL_SLOW, Action.EDGE_ROLL_QUICK,
+    Action.EDGE_JUMP_1_SLOW, Action.EDGE_JUMP_2_SLOW,
+    Action.EDGE_JUMP_1_QUICK, Action.EDGE_JUMP_2_QUICK,
+))
+STARTUP_FRAMES = 4
 
-  def reset(self):
-    """Reset the filter state."""
-    pass
-
-  @abc.abstractmethod
-  def filter(self, game: Game0) -> Game0:
-    """Filter a single unbatched frame."""
-
-  @abc.abstractmethod
-  def filter_time(self, game: Game1) -> Game1:
-    """Filter a time-batched game."""
-
-class ChainObservationFilter(ObservationFilter):
-
-  def __init__(self, filters: list[ObservationFilter]):
-    self.filters = filters
-
-  def reset(self):
-    for filter in self.filters:
-      filter.reset()
-
-  def filter(self, game: Game0) -> Game0:
-    for filter in self.filters:
-      game = filter.filter(game)
-    return game
-
-  def filter_time(self, game: Game1) -> Game1:
-    for filter in self.filters:
-      game = filter.filter_time(game)
-    return game
-
-ActionDType = np.uint16
-assert types.Player.__annotations__['action'].__args__[1].__args__[0] is ActionDType
-
-# TODO: what about missed tech?
-N_TECH, F_TECH, B_TECH = [
-    ActionDType(action.value) for action in
-    [Action.NEUTRAL_TECH, Action.FORWARD_TECH, Action.BACKWARD_TECH]
-]
-
-# A set of actions indistinguishable for the first N frames.
-ActionSet = tuple[tuple[ActionDType, ...], int]
-
-# Every character has a list of ActionSets from less to more specific.
-# Note: the frame count is 1-indexed.
-INDISTINGUISHABLE_ACTIONS: dict[int, list[ActionSet]] = {
-    # https://www.fightcore.gg/characters/224/fox/moves/1901/neutraltech/
-    melee.Character.FOX.value: [
-        ((N_TECH, F_TECH, B_TECH), 4),
-        ((N_TECH, F_TECH), 7),
-    ],
-    # https://www.fightcore.gg/characters/218/falco/moves/1902/neutraltech/
-    melee.Character.FALCO.value: [
-        ((N_TECH, F_TECH, B_TECH), 4),
-        ((N_TECH, F_TECH), 7),
-    ],
-    # https://www.fightcore.gg/characters/222/marth/moves/1900/neutraltech/
-    melee.Character.MARTH.value: [
-        ((N_TECH, F_TECH, B_TECH), 7),
-    ],
-    # https://www.fightcore.gg/characters/260/sheik/moves/1897/neutraltech/
-    melee.Character.SHEIK.value: [
-        ((N_TECH, F_TECH, B_TECH), 3),
-        ((N_TECH, B_TECH), 7),
-    ],
-    # https://www.fightcore.gg/characters/227/captainfalcon/moves/1879/neutraltech/
-    melee.Character.CPTFALCON.value: [
-        ((N_TECH, F_TECH, B_TECH), 7),
-    ],
-    # https://www.fightcore.gg/characters/214/jigglypuff/moves/1899/neutraltech/
-    melee.Character.JIGGLYPUFF.value: [
-        ((N_TECH, F_TECH, B_TECH), 7),
-    ],
-    # https://www.fightcore.gg/characters/240/peach/moves/1896/neutraltech/
-    # TODO: the data looks a bit weird, some frames are exact duplicates
-    melee.Character.PEACH.value: [
-        ((N_TECH, F_TECH, B_TECH), 2),
-        ((N_TECH, F_TECH), 8),
-    ],
-    # https://www.fightcore.gg/characters/209/iceclimbers/moves/1894/neutraltech/
-    melee.Character.POPO.value: [
-        ((N_TECH, F_TECH, B_TECH), 7),
-    ],
-    # https://www.fightcore.gg/characters/211/yoshi/moves/1893/neutraltech/
-    melee.Character.YOSHI.value: [
-        ((N_TECH, F_TECH, B_TECH), 8),
-    ],
-    # https://www.fightcore.gg/characters/212/samus/moves/1898/neutraltech/
-    # The one could be 7 or 8.
-    melee.Character.SAMUS.value: [
-        ((N_TECH, F_TECH, B_TECH), 7),
-    ],
-    # https://www.fightcore.gg/characters/237/pikachu/moves/1895/neutraltech/
-    melee.Character.DK.value: [
-        ((N_TECH, F_TECH, B_TECH), 7),
-        ((N_TECH, F_TECH), 9),
-    ],
-    # https://www.fightcore.gg/characters/215/drmario/moves/1891/neutraltech/
-    melee.Character.DOC.value: [
-        ((N_TECH, F_TECH, B_TECH), 7),
-        ((N_TECH, F_TECH), 8),
-    ],
-}
-
-DEFAULT_TECH_MASK_WINDOW = 7
-TECH_ACTIONS = (N_TECH, F_TECH, B_TECH)
-
-# TODO: fill in data for all characters
-DEFAULT_ACTION_DATA = [(TECH_ACTIONS, DEFAULT_TECH_MASK_WINDOW)]
-
-def get_masks(action_data: list[ActionSet]):
-  action_to_masked: dict[ActionDType, list[ActionDType]] = {}
-
-  for action_set, num_frames in action_data:
-    for action in action_set:
-      masked = action_to_masked.setdefault(action, [])
-      masked.extend([action_set[0]] * (num_frames - len(masked)))
-
-  return action_to_masked
-
-DEFAULT_MASKS = get_masks(DEFAULT_ACTION_DATA)
-
-ACTION_MASKS = {
-    char: get_masks(action_data) for char, action_data
-    in INDISTINGUISHABLE_ACTIONS.items()
-}
-ACTION_MASKS = {}
-
-def mask_tech_action(char: int, action: ActionDType, frame: int) -> ActionDType:
-  """Mask actions that are indistinguishable.
-
-  For every set of indistinguishable actions, we return an arbitrary member of
-  the set (for now, this is always NEUTRAL_TECH). We could also randomize or
-  create a new unique action id for each set.
-  """
-  masks = ACTION_MASKS.get(char, DEFAULT_MASKS).get(action, None)
-
-  if masks is None or frame >= len(masks):
-    return action
-
-  return masks[frame]
-
-class AnimationFilter(ObservationFilter):
-  """Obscures tech animations that look the same for the first N frames."""
-
-  def __init__(self):
-    self.reset()
-
-  def reset(self):
-    self.prev_action = ActionDType(0)
-    self.count = 0
-
-  def update(self, char: int, action: ActionDType) -> ActionDType:
-    if action == self.prev_action:
-      self.count += 1
-    else:
-      self.count = 0
-      self.prev_action = action
-
-    return mask_tech_action(char, action, self.count)
-
-  def filter(self, game: Game0) -> Game0:
-    masked_action = self.update(game.p1.character, game.p1.action)
-    if masked_action != game.p1.action:
-      return utils.replace_nt(game, ['p1', 'action'], masked_action)
-    return game
-
-  def filter_time(self, game: Game1) -> Game1:
-    actions = np.concatenate([np.full([1], self.prev_action), game.p1.action])
-
-    same_action = actions[:-1] == actions[1:]
-    cumsum = np.cumsum(same_action) + self.count
-    reset_values = np.maximum.accumulate(np.where(same_action, 0, cumsum))
-    action_frames = cumsum - reset_values
-    self.count = action_frames[-1]
-
-    # TODO: re-enable per-character masking
-    is_tech_action = np.isin(game.p1.action, TECH_ACTIONS)
-    should_mask = is_tech_action & (action_frames <= DEFAULT_TECH_MASK_WINDOW)
-
-    masked_actions = np.where(
-        should_mask, TECH_ACTIONS[0], game.p1.action)
-
-    return utils.replace_nt(game, ['p1', 'action'], masked_actions)
-
-def floor_mod(a: np.ndarray, b: int) -> np.ndarray:
-  """Replaces each x with the largest multiple of b less than or equal to x."""
-  return a - np.mod(a, b)
-
-class FrameSkipFilter(ObservationFilter):
-  """Keeps only every N-th frame, except for the controller."""
-
-  def __init__(self, skip: int):
-    self.skip = skip
-    self.reset()
-
-  def reset(self):
-    self.index = 0
-
-  def filter(self, game: types.Game) -> types.Game:
-
-    if self.index % self.skip == 0:
-      self.last_state = game
-      self.index += 1
-      return game
-
-    self.index += 1
-    return utils.replace_nt(
-        self.last_state, ['p0', 'controller'], game.p0.controller)
-
-  def filter_time(self, game: types.Game) -> types.Game:
-    game_len = len(game.stage)
-    indices = floor_mod(np.arange(game_len), self.skip)
-    frame_skipped = utils.map_nt(lambda arr: arr[indices], game)
-    return utils.replace_nt(
-        frame_skipped, ['p0', 'controller'], game.p0.controller)
-
-field = lambda x: dataclasses.field(default_factory=x)
 
 @dataclasses.dataclass
 class AnimationConfig:
   mask: bool = True
 
+
 @dataclasses.dataclass
 class FrameSkipConfig:
   skip: int = 0
 
+
 @dataclasses.dataclass
 class ObservationConfig:
-  animation: AnimationConfig = field(AnimationConfig)
-  frame_skip: FrameSkipConfig = field(FrameSkipConfig)
-
-# Mimics behavior pre-observation filtering
-NULL_OBSERVATION_CONFIG = ObservationConfig(
-    animation=AnimationConfig(mask=False),
-)
+  animation: AnimationConfig = dataclasses.field(default_factory=AnimationConfig)
+  frame_skip: FrameSkipConfig = dataclasses.field(default_factory=FrameSkipConfig)
+  version: int = 1
 
 
-def build_observation_filter(
-    config: ObservationConfig,
-) -> ObservationFilter:
-  filters = []
-  if config.animation.mask:
-    filters.append(AnimationFilter())
-  if config.frame_skip.skip > 1:
-    filters.append(FrameSkipFilter(skip=config.frame_skip.skip))
-  return ChainObservationFilter(filters)
+NULL_OBSERVATION_CONFIG = ObservationConfig(animation=AnimationConfig(mask=False))
+
+
+def config_from_checkpoint(config: dict) -> ObservationConfig:
+  observation = config.get('observation', {})
+  # Earlier fork checkpoints saved upstream flags without applying the filter.
+  if not observation.get('version'):
+    return dataclasses.replace(NULL_OBSERVATION_CONFIG)
+  return flag_utils.dataclass_from_dict(ObservationConfig, observation)
+
+
+class ObservationFilter:
+  def __init__(self, config: ObservationConfig):
+    if config.version != 1:
+      raise ValueError(f'Unsupported observation version: {config.version}')
+    if config.frame_skip.skip > 1:
+      raise ValueError('Frameskip is not supported by the delayed doubles pipeline')
+    self.config = config
+    self.reset()
+
+  def reset(self):
+    self._state = {}
+
+  def _actions(self, player, key, resets, time_major, advance):
+    actions = np.asarray(player.action)
+    active = (np.asarray(player.exists) if isinstance(player, types.Nana)
+              else (~np.asarray(player.is_dead) & (np.asarray(player.stocks_left) > 0)))
+    actions = actions if time_major else actions[None]
+    active = active if time_major else active[None]
+    resets = np.broadcast_to(resets, actions.shape)
+    # Ledge jump's second action state continues the same startup window.
+    animation = np.where(actions == Action.EDGE_JUMP_2_SLOW.value,
+                         Action.EDGE_JUMP_1_SLOW.value, actions)
+    animation = np.where(animation == Action.EDGE_JUMP_2_QUICK.value,
+                         Action.EDGE_JUMP_1_QUICK.value, animation)
+    animation = np.where(active, animation, -1)
+    previous, count = self._state.get(key, (np.full(actions.shape[1:], -1),
+                                          np.zeros(actions.shape[1:], dtype=np.int64)))
+    same = animation == np.concatenate([previous[None], animation[:-1]], axis=0)
+    same &= ~resets & active
+    indices = np.arange(len(actions)).reshape((-1,) + (1,) * (actions.ndim - 1))
+    starts = np.maximum.accumulate(np.where(same, -count - 1, indices), axis=0)
+    age = indices - starts
+    canonical = np.where(np.isin(actions, TECH_ACTIONS), Action.NEUTRAL_TECH.value,
+                         np.where(np.isin(actions, LEDGE_ACTIONS),
+                                  Action.EDGE_GETUP_QUICK.value, actions))
+    canonical = np.where(np.isin(actions, GETUP_ACTIONS),
+                         Action.NEUTRAL_GETUP.value, canonical)
+    masked = np.where(active & (age < STARTUP_FRAMES), canonical, actions).astype(actions.dtype)
+    if advance and len(actions):
+      self._state[key] = (animation[-1].copy(), age[-1].copy())
+    return masked if time_major else masked[0]
+
+  def _filter(self, game, resets, time_major, advance):
+    if not self.config.animation.mask or (time_major and len(game.stage) == 0):
+      return game
+    players = {}
+    # Keep self-state and action targets intact; all other player slots are masked.
+    for slot in ('p1', 'p2', 'p3'):
+      player = getattr(game, slot)
+      fields = dict(action=self._actions(player, slot, resets, time_major, advance))
+      if isinstance(player.nana, types.Nana):
+        fields['nana'] = player.nana._replace(action=self._actions(
+            player.nana, slot + '.nana', resets, time_major, advance))
+      players[slot] = player._replace(**fields)
+    return game._replace(**players)
+
+  def filter(self, game, needs_reset=False, *, advance=True):
+    return self._filter(game, np.asarray(needs_reset, dtype=bool)[None], False, advance)
+
+  def filter_time(self, game, needs_reset=False, *, advance=True):
+    return self._filter(game, np.asarray(needs_reset, dtype=bool), True, advance)
+
+
+def build_observation_filter(config: ObservationConfig) -> ObservationFilter:
+  return ObservationFilter(config)
+
+
+def copy_filtered_actions(destination, source, index):
+  """Copy only transformed leaves into an owned rollout buffer."""
+  for slot in ('p1', 'p2', 'p3'):
+    dst, src = getattr(destination, slot), getattr(source, slot)
+    dst.action[index] = src.action
+    if isinstance(src.nana, types.Nana):
+      dst.nana.action[index] = src.nana.action

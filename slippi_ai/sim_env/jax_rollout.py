@@ -13,6 +13,7 @@ import melee
 from melee_sim import reward as native_reward
 import numpy as np
 
+from slippi_ai import observations
 from slippi_ai import eval_lib
 from slippi_ai import reward
 from slippi_ai import sim_env
@@ -129,7 +130,6 @@ class JaxSimRolloutWorker:
       if kwargs.get('async_inference', False):
         raise ValueError('Sim rollout pipelines inference directly; set async_inference=False.')
 
-      # TODO: use agent's observation_config
       # TODO: check that agent's character matches the env
       agent = eval_lib.build_delayed_agent(
           console_delay=0,
@@ -414,14 +414,18 @@ class JaxSimRolloutWorker:
         # if it batches steps across time.
         push_start = time.perf_counter()
         if self._replay_history is None:
-          agent.push(agent_inputs.game, agent_inputs.needs_reset)
+          filtered_game = agent.push(agent_inputs.game, agent_inputs.needs_reset)
         else:
           replay = slice_map(agent_info.env_slice, self._env.replay_inputs)
           from slippi_ai.sim_env.endgames import encode_selected
           recorded = encode_selected(agent.embed_controller, replay.future, replay.forced,
                                      self._forced_buffers[agent_index])
-          agent.push(agent_inputs.game, agent_inputs.needs_reset,
+          filtered_game = agent.push(agent_inputs.game, agent_inputs.needs_reset,
                      forced=(recorded, replay.forced))
+
+        if agent.observation_filter.config.animation.mask:
+          observations.copy_filtered_actions(
+              state_buffer.slots[t].game, filtered_game, agent_info.env_slice)
 
         elapsed = time.perf_counter() - push_start
         elapsed_per_port = elapsed / len(agent_info.ports)
@@ -434,6 +438,13 @@ class JaxSimRolloutWorker:
     # Capture the T+1 terminal observation and assemble the learner trajectory
     # trees expected by the existing PPO path.
     record_state(self._env.peek(), self._prev_agent_outputs[0], num_steps)
+    for info in self._agents:
+      if info.agent.observation_filter.config.animation.mask:
+        endpoint = slice_map(info.env_slice, self._env.peek())
+        filtered = info.agent.observation_filter.filter(
+            endpoint.game, endpoint.needs_reset, advance=False)
+        observations.copy_filtered_actions(
+            state_buffer.slots[num_steps].game, filtered, info.env_slice)
 
     build_start = time.perf_counter()
     rewards = reward.ko_diff(state_buffer.time_major.game)

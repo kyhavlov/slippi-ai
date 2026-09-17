@@ -25,7 +25,8 @@ def upgrade_config(config: dict):
 
   if version == 1:
     add_missing_embed(config['network'])
-    add_missing_embed(config['value_function']['network'])
+    if 'value_function' in config:
+      add_missing_embed(config['value_function']['network'])
 
     if 'train_value_head' in config['policy']:
       del config['policy']['train_value_head']

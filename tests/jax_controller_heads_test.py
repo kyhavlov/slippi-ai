@@ -9,6 +9,14 @@ from slippi_ai.jax import controller_heads, embed, jax_utils
 
 
 class DecoderTest(unittest.TestCase):
+  def test_independent_head_samples_with_nnx_rng_stream(self):
+    head = controller_heads.Independent(nnx.Rngs(0), 4, embed.EmbedConfig().make_controller_embedding())
+    previous = head.controller_embedding.dummy((2,))
+    rngs = nnx.Rngs(1)
+    result = nnx.jit(lambda model, rng: model.sample(rng, jnp.zeros((2, 4)), previous))(head, rngs)
+    self.assertEqual(result.controller_state.buttons.A.shape, (2,))
+    self.assertTrue(all(np.isfinite(x).all() for x in jax.tree.leaves(result.logits)))
+
   def test_repeated_controller_values_have_correct_fp16_gradients(self):
     component = controller_heads.AutoRegressiveComponent(
         nnx.Rngs(0), embed.OneHotEmbedding('test', 17), residual_size=8)

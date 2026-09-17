@@ -75,6 +75,8 @@ class EvalLibTest(unittest.TestCase):
 
   def _threaded_agent(self, worker_agent, delay):
     agent = object.__new__(eval_lib.ThreadedDelayedAgent)
+    agent.observation_filter = eval_lib.observations.ObservationFilter(
+        eval_lib.observations.NULL_OBSERVATION_CONFIG)
     agent._agent = worker_agent
     agent._inference_lock = None
     agent._input_queue = eval_lib.queue.Queue()
