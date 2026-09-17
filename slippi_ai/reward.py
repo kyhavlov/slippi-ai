@@ -1,7 +1,7 @@
 """C reward integration and descriptive gameplay statistics."""
 
 import dataclasses
-from typing import Sequence
+from typing import Optional, Sequence
 
 import numpy as np
 
@@ -155,6 +155,8 @@ class RewardConfig:
   singles_scale: float | None = None
   doubles_scale: float | None = None
   weight_deaths_by_percent: bool = True
+  offstage_teammate_hit_bonus: Optional[float] = None
+  handoff_damage_ratio: Optional[float] = None
 
 
 def reward_frames(game: Game, is_resetting=None) -> np.ndarray:
@@ -190,6 +192,8 @@ def compute_rewards(
     singles_scale: float | None = None,
     doubles_scale: float | None = None,
     weight_deaths_by_percent: bool = True,
+    offstage_teammate_hit_bonus: float | None = None,
+    handoff_damage_ratio: float | None = None,
     *,
     is_resetting=None,
     components: bool = False,
@@ -197,8 +201,9 @@ def compute_rewards(
   """C reward for ports 0/1 versus 2/3; last two team stocks are undiscounted.
 
   Native rollouts carry separate reward frames with full-precision percent and
-  exact handoff damage. Replay/model states without those events have no inferred
-  handoff bonus. Their available percent precision is preserved when packing.
+  exact accepted-hit events. Replay/model states without those events have no
+  inferred handoff bonus or offstage-teammate exemption. Their available percent
+  precision is preserved when packing.
   """
   return native_reward.compute(
       reward_frames(game, is_resetting), damage_ratio=damage_ratio,
@@ -206,7 +211,9 @@ def compute_rewards(
       stalling_penalty=stalling_penalty, stalling_threshold=stalling_threshold,
       zelda_penalty=zelda_penalty, team_size_normalization=team_size_normalization,
       singles_scale=singles_scale, doubles_scale=doubles_scale,
-      weight_deaths_by_percent=weight_deaths_by_percent, components=components)
+      weight_deaths_by_percent=weight_deaths_by_percent,
+      offstage_teammate_hit_bonus=offstage_teammate_hit_bonus,
+      handoff_damage_ratio=handoff_damage_ratio, components=components)
 
 def ko_diff(game: Game) -> np.ndarray:
   """Team-normalized KO difference without shaping or percent weighting."""

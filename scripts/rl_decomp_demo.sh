@@ -41,7 +41,7 @@ exec python scripts/with_discord_priority.py \
   --config.learner.policy_gradient_weight=3 \
   --config.learner.kl_teacher_weight=1e-3 \
   --config.learner.ppo.max_mean_actor_kl=0.01 \
-  --config.learner.reward_halflife=8 \
+  --config.learner.reward_halflife=4 \
   --config.learner.reward.damage_ratio=0.01 \
   --config.learner.reward.stalling_penalty=0.1 \
   --config.learner.reward.stalling_threshold=50 \

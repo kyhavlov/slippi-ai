@@ -274,6 +274,8 @@ class JaxSimRolloutWorker:
         sim_env.GameBatch,
         batch_size=self._num_players,
         rollout_length=self._rollout_length + 1)
+    self._team_passes = np.empty((rollout_length + 1, self._num_envs), np.uint32)
+    self._team_pass_frames = np.empty_like(self._team_passes)
     self._reward_data = np.empty((self._rollout_length + 1, self._num_players),
                                  native_reward.FRAME_DTYPE)
     self._outcomes = np.empty((self._rollout_length + 1, self._num_players),
@@ -404,6 +406,8 @@ class JaxSimRolloutWorker:
       np.copyto(self._reward_data[t], self._env.reward_data)
       np.copyto(self._outcomes[t], self._env.outcome)
       np.copyto(self._assignments[t], self._env.assignments)
+      self._team_passes[t] = self._env.team_pass_data[:, 0]
+      self._team_pass_frames[t] = self._env.team_pass_data[:, 1]
       for info in self._agents:
         names = info.agent.name_code
         if info.name_lookup is not None:
@@ -564,14 +568,19 @@ class JaxSimRolloutWorker:
     mode_stats = {}
     warm_frames = 0
     damage = handoff_damage = eligible_frames = 0.0
+    offstage_teammate_damage = offstage_teammate_hits = 0.0
     for group in self.layout.groups:
       warm = (0 if self._replay_history is None else
               int(self._replay_history.time_major.warmup[:num_steps,
                   group.player_start:group.player_start + group.num_envs].sum()))
       warm_frames += warm
-      mode_stats[{2: '1v1', 3: '2v1', 4: '2v2'}[group.num_players]] = dict(
+      mode_stats[group.name] = dict(
           envs=group.num_envs, inference_players=group.num_envs * group.num_players,
           warmup_fraction=warm / (num_steps * group.num_envs))
+      passes = int(self._team_passes[1:, group.start:group.stop].sum())
+      pass_frames = int(self._team_pass_frames[1:, group.start:group.stop].sum())
+      mode_stats[group.name].update(team_passes=passes, team_pass_frames=pass_frames,
+          team_passes_per_minute=3600 * passes / max(pass_frames, 1))
       # One perspective per physical game avoids counting doubles events four times.
       lanes = slice(group.player_start, group.player_start + group.num_envs)
       packet = self._reward_data[:, lanes]
@@ -581,6 +590,8 @@ class JaxSimRolloutWorker:
       active = (packet['players']['stocks'][:-1] > 0) & eligible[..., None]
       damage += np.sum(np.maximum(np.diff(packet['players']['percent'], axis=0), 0) * active)
       handoff_damage += np.sum(packet['players']['handoff_damage'][1:] * active)
+      offstage_teammate_damage += np.sum(packet['players']['offstage_teammate_damage'][1:] * active)
+      offstage_teammate_hits += np.sum(packet['players']['offstage_teammate_hits'][1:] * active)
       eligible_frames += np.sum(eligible)
     assignment_stats = {}
     if self.matchmaking is not None:
@@ -604,7 +615,9 @@ class JaxSimRolloutWorker:
         'reward': dict(
             damage_per_game_frame=float(damage / max(eligible_frames, 1)),
             handoff_damage_per_game_frame=float(handoff_damage / max(eligible_frames, 1)),
-            handoff_damage_fraction=float(handoff_damage / max(damage, 1e-6))),
+            handoff_damage_fraction=float(handoff_damage / max(damage, 1e-6)),
+            offstage_teammate_damage_per_game_frame=float(offstage_teammate_damage / max(eligible_frames, 1)),
+            offstage_teammate_hits_per_minute=float(3600 * offstage_teammate_hits / max(eligible_frames, 1))),
         'endgames': {} if bank is None else bank.stats(),
         'matchmaking': assignment_stats,
         'live_env_fraction': 1 - warm_frames / (num_steps * self._num_envs),

@@ -214,6 +214,8 @@ class MixedEnvironmentTest(unittest.TestCase):
         expected = utils.map_nt(lambda *xs: np.concatenate(xs), *[env.pop() for env in refs])
         actual = mixed.pop()
         utils.map_nt(np.testing.assert_array_equal, expected, actual)
+        np.testing.assert_array_equal(mixed.team_pass_data,
+                                      np.concatenate([env.team_pass_data for env in refs]))
         for group, env in zip(mixed.layout.groups, refs):
           env.push(utils.map_nt(lambda x: x[group.player_slice], controllers))
         mixed.push(controllers)

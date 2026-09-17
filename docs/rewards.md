@@ -17,7 +17,9 @@ coefficients. This change does not retune coefficients or the learner's discount
   applies to singles too: 3→2 remains discounted; 2→1 and 1→0 do not. Team-size
   normalization still applies, and there are no additional final-stock bonuses.
 - Damage normally costs `damage_ratio * damage`. An eligible teammate handoff
-  adds that amount again, making the affected damage worth 2×.
+  adds that amount again by default, making the affected damage worth 2×.
+  `handoff_damage_ratio` overrides only the additional coefficient; set it to
+  `0` to disable the bonus while preserving normal damage and handoff statistics.
 - Team-size normalization uses each team's players with stocks at the start of
   the transition, preserving the last KO's divisor. Singles and doubles mode
   scales remain available; three-player teams use the doubles scale.
@@ -27,6 +29,42 @@ coefficients. This change does not retune coefficients or the learner's discount
   grab. Offstage geometry uses the current frame's stage.
 - Transitions into reset observations yield zero; the preceding terminal
   transition retains its reward.
+
+## Offstage teammate-hit exception
+
+`config.learner.reward.offstage_teammate_hit_bonus` is disabled by default
+(`None`). Setting it to `0` removes the damage cost for qualifying teammate hits;
+setting it to a positive value also adds that coefficient per accepted hit.
+The planned full-roster run uses `0.03`.
+
+A hit qualifies when its recipient is alive, airborne, and strictly beyond the
+left or right main-stage ledge at accepted contact, before the hit reaction.
+There is no distance limit, hit cap, move restriction, or requirement to face
+toward the stage. Exactly-on-ledge, grounded, onstage, self-inflicted and enemy
+hits do not qualify. Each positive accepted damage event counts separately,
+including fighter-owned projectiles; percent-capped damage credits only its
+accepted amount. Nana remains outside these player-percent metrics.
+
+Only the qualifying damage is exempted, so an enemy hit in the same frame still
+costs damage reward. KO costs remain unchanged, including if a qualifying hit
+ultimately kills the teammate. The bonus follows ordinary team-size and mode
+normalization: coefficient `0.03` gives `+0.015` shared team reward with two living
+teammates and default doubles scale. Rewards remain zero-sum. This is a save-
+attempt incentive, not a measured successful recovery; repeated offstage hits
+can earn repeated bonuses by the experiment's chosen rule.
+
+The native match owns exact per-victim handoff damage, qualifying teammate
+damage and qualifying hit counts. One `msl_batch_reward_events` packet publishes
+them through `EnvBatch.buffers.reward_events`. Restored player mappings permute
+all fields together, and held/warmup frames cannot repeat an event. The scalar
+kernel exposes an `offstage_teammate_hit` component. Rollout metrics include
+`offstage_teammate_damage_per_game_frame` and `offstage_teammate_hits_per_minute`.
+Recorded/model states cannot infer this exception from percent and position alone.
+
+Rebuild the native library with its Python bindings: the reward frame/config
+layouts and event accessor changed on 2026-09-11. Policy checkpoints remain
+loadable; native game-state snapshots require the matching match layout. Existing
+pinned libraries/source snapshots are retained for their historical runs.
 
 ## Teammate handoffs
 
@@ -64,7 +102,7 @@ change at the next planned reward deployment. Editing Python or restarting with
 that same pinned library does not activate it.
 
 Install/build the updated `melee-sim-light` package in the environment running
-Slippi-AI. The C library must export the reward kernel and handoff accessor;
+Slippi-AI. The C library must export the reward kernel and reward-event accessor;
 an older library cannot run this reward code. For a local source checkout:
 
 ```bash

@@ -206,6 +206,8 @@ class SimBatchedEnvironment:
     self._prepare_start_percents(np.arange(num_envs))
     self._env.reset_all()
     self._prepare_start_percents(np.arange(num_envs))
+    self.team_passes = np.zeros(num_envs, np.uint32)
+    self.team_pass_frames = np.zeros(num_envs, np.uint8)
 
     # Previous-controller observations are policy-visible, so they live beside
     # the native env and are reset for lanes as games finish.
@@ -284,11 +286,11 @@ class SimBatchedEnvironment:
   def write_reward_data(self, output, needs_reset, env_slice=None):
     if env_slice is None:
       env_slice = slice(0, self._num_envs)
-    handoffs = self._env.buffers.handoff_damage[self._env.t - 1]
+    events = self._env.buffers.reward_events[self._env.t - 1]
     if self._receiver is not None:
-      handoffs = np.take_along_axis(handoffs, self._receiver.sources, axis=1)
-      handoffs[self._receiver.age <= self._receiver.bank.prefix] = 0
-    write_reward_frames(self._observation_frame, handoffs, needs_reset,
+      events = np.take_along_axis(events, self._receiver.sources, axis=1)
+      events[self._receiver.age <= self._receiver.bank.prefix] = 0
+    write_reward_frames(self._observation_frame, events, needs_reset,
                         output, self._num_players, env_slice)
 
   def stop(self):
@@ -340,6 +342,7 @@ class SimBatchedEnvironment:
       raise ValueError('env_ids contains an out-of-range env index')
     self._prepare_matchups(ids)
     self._env.reset_matches(ids)
+    self.team_passes[ids] = self.team_pass_frames[ids] = 0
     self._finish_reset(ids)
     if self._receiver is not None:
       self._receiver.reset(self._env, ids)
@@ -456,6 +459,8 @@ class SimBatchedEnvironment:
     is_resetting, terminal = self._env.step_and_reset(
         None if hold is None or not np.any(hold) else ~hold)
     terminal = terminal.copy()
+    self.team_pass_frames[:] = ~is_resetting if hold is None else ~is_resetting & ~hold
+    self.team_passes[:] = self._env.buffers.team_passes[self._env.t - 1].sum(axis=1) * self.team_pass_frames
     self._episode_frames += (~is_resetting if hold is None else ~is_resetting & ~hold)
     self._last_step_info = SimStepInfo(terminal=terminal, step_t=self._env.t - 1)
     self._refresh_observation()
@@ -600,6 +605,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
                                    native_reward.FRAME_DTYPE)
     self._outcome_buffer = np.empty((self._capacity, self._num_envs * self._num_players),
                                     OUTCOME_DTYPE)
+    self._team_pass_buffer = np.zeros((self._capacity, self._num_envs, 2), np.uint32)
     self._assignment_buffer = np.empty((self._capacity, self._num_envs * self._num_players),
                                        ASSIGNMENT_DTYPE)
     self.write_current_game(
@@ -607,6 +613,8 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     self.write_reward_data(self._reward_buffer[self._write_index], self._needs_reset)
     self.write_outcomes(self._outcome_buffer[self._write_index], self._needs_reset)
     self.write_assignments(self._assignment_buffer[self._write_index])
+    self._team_pass_buffer[self._write_index, :, 0] = self.team_passes
+    self._team_pass_buffer[self._write_index, :, 1] = self.team_pass_frames
 
   def pop(self) -> GameBatch:
     self._pushed_minus_popped -= 1
@@ -617,6 +625,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     self.reward_data = self._reward_buffer[self._read_index]
     self.outcome = self._outcome_buffer[self._read_index]
     self.assignments = self._assignment_buffer[self._read_index]
+    self.team_pass_data = self._team_pass_buffer[self._read_index]
     self._read_index = (self._read_index + 1) % self._capacity
     return obs
 
@@ -632,6 +641,8 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     self.write_reward_data(self._reward_buffer[self._write_index], self._needs_reset)
     self.write_outcomes(self._outcome_buffer[self._write_index], self._needs_reset)
     self.write_assignments(self._assignment_buffer[self._write_index])
+    self._team_pass_buffer[self._write_index, :, 0] = self.team_passes
+    self._team_pass_buffer[self._write_index, :, 1] = self.team_pass_frames
 
   def peek(self) -> GameBatch:
     if not (self._pushed_minus_popped > 0):
@@ -639,6 +650,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     self.reward_data = self._reward_buffer[self._read_index]
     self.outcome = self._outcome_buffer[self._read_index]
     self.assignments = self._assignment_buffer[self._read_index]
+    self.team_pass_data = self._team_pass_buffer[self._read_index]
     return self._trajectory_buffer.slots[self._read_index]
 
 

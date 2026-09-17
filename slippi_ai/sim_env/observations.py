@@ -59,7 +59,7 @@ def write_outcomes(frame, terminal, needs_reset, output, num_players, env_slice)
     row['truncated'] = truncated
 
 
-def write_reward_frames(frame, handoffs, needs_reset, output, num_players, env_slice):
+def write_reward_frames(frame, events, needs_reset, output, num_players, env_slice):
   """Pack native reward inputs without quantizing percent into model features."""
   rows = output.reshape(num_players, -1)[:, env_slice]
   rows.fill(0)
@@ -85,7 +85,8 @@ def write_reward_frames(frame, handoffs, needs_reset, output, num_players, env_s
         player[reward_field] = slot[native_field]
       player['team'] = index // 2
       player['is_zelda'] = slot['char_id'] == melee.Character.ZELDA.value
-      player['handoff_damage'] = handoffs[:, observed_source]
+      for field in events.dtype.names:
+        player[field] = events[field][:, observed_source]
 
 
 _SIM_TO_MELEE_STAGE = {

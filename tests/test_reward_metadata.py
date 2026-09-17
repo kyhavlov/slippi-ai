@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 from melee_sim import dtypes, reward as native_reward
@@ -9,11 +10,12 @@ from slippi_ai.jax.rl.learner import update_rewards
 from slippi_ai.sim_env.observations import (
     TEAM_IDS, build_trajectory_buffer, perspective_sources, write_reward_frames,
 )
+from slippi_ai.sim_env.env import SimBatchedEnvironment
 from slippi_ai.types import Game
 
 
 class RewardMetadataTest(unittest.TestCase):
-  def test_native_perspectives_preserve_fractional_damage_and_handoffs(self):
+  def test_native_perspectives_preserve_fractional_damage_and_events(self):
     for count in (2, 3, 4):
       with self.subTest(players=count):
         frame = np.zeros(2, dtypes.gamestate_dtype())
@@ -26,9 +28,12 @@ class RewardMetadataTest(unittest.TestCase):
         slots['action_id'] = 14
         slots['percent'] = np.arange(count) + .75
         slots['team_id'] = TEAM_IDS[count]
-        handoffs = np.tile(np.arange(4) + .25, (2, 1))
+        events = np.zeros((2, 4), native_reward.EVENT_DTYPE)
+        events['handoff_damage'] = np.arange(4) + .25
+        events['offstage_teammate_damage'] = np.arange(4) + .5
+        events['offstage_teammate_hits'] = np.arange(4) + 1
         out = np.empty(2 * count, native_reward.FRAME_DTYPE)
-        write_reward_frames(frame, handoffs, [False, True], out, count, slice(0, 2))
+        write_reward_frames(frame, events, [False, True], out, count, slice(0, 2))
         for source in range(count):
           rows = out[source * 2:source * 2 + 2]
           np.testing.assert_array_equal(rows['is_resetting'], [0, 1])
@@ -41,6 +46,8 @@ class RewardMetadataTest(unittest.TestCase):
             else:
               np.testing.assert_array_equal(player['percent'], identity + .75)
               np.testing.assert_array_equal(player['handoff_damage'], identity + .25)
+              np.testing.assert_array_equal(player['offstage_teammate_damage'], identity + .5)
+              np.testing.assert_array_equal(player['offstage_teammate_hits'], identity + 1)
               np.testing.assert_array_equal(player['team'], slot // 2)
 
   def test_worker_shard_does_not_touch_other_lanes(self):
@@ -53,7 +60,8 @@ class RewardMetadataTest(unittest.TestCase):
     frame['slots']['action_id'] = 14
     out = np.zeros(24, native_reward.FRAME_DTYPE)
     out['edge_x'] = -123
-    write_reward_frames(frame, np.zeros((2, 4)), np.zeros(2, bool), out, 4, slice(2, 4))
+    write_reward_frames(frame, np.zeros((2, 4), native_reward.EVENT_DTYPE),
+                        np.zeros(2, bool), out, 4, slice(2, 4))
     edges = out['edge_x'].reshape(4, 6)
     np.testing.assert_array_equal(edges[:, [0, 1, 4, 5]], -123)
     np.testing.assert_allclose(edges[:, 2:4], 88.47355)
@@ -97,6 +105,58 @@ class RewardMetadataTest(unittest.TestCase):
     native = native_reward.compute(packet)
     np.testing.assert_array_equal(native, reward.compute_rewards(game))
     self.assertEqual(native[-1, 1], -1)
+
+  def test_learner_applies_offstage_teammate_bonus_from_host_events(self):
+    game = build_trajectory_buffer(Game, 1, 2).time_major
+    utils.map_nt(lambda x: x.fill(0), game)
+    game.is_teams[:] = True
+    for player in (game.p0, game.p1, game.p2, game.p3):
+      player.stocks_left[:] = 4
+      player.action[:] = 14
+    packet = reward.reward_frames(game)
+    packet['players']['percent'][1, :, 1] = 6
+    packet['players']['offstage_teammate_damage'][1, :, 1] = 6
+    packet['players']['offstage_teammate_hits'][1, :, 1] = 2
+    trajectory = Trajectory(
+        states=game, name=np.zeros((2, 1), np.int32), actions=(),
+        rewards=np.zeros((1, 1), np.float32), is_resetting=np.zeros((2, 1), bool),
+        initial_state=(), delayed_actions=[], reward_data=packet)
+    updated = update_rewards(trajectory, reward.RewardConfig(offstage_teammate_hit_bonus=.03))
+    np.testing.assert_allclose(updated.rewards, [[.03]])
+    self.assertEqual(updated.reward_data, ())
+    np.testing.assert_array_equal(game.p1.percent, 0)
+
+  def test_restored_2v1_remaps_events_and_clears_warmup(self):
+    frame = np.zeros(2, dtypes.gamestate_dtype())
+    frame['stage_id'] = 32
+    frame['is_teams'] = 1
+    frame['slots']['source_player'] = np.arange(4)
+    frame['slots']['present'][:, :3] = 1
+    frame['slots']['stocks'][:, :3] = 1
+    frame['slots']['action_id'] = 14
+    events = np.zeros((1, 2, 4), native_reward.EVENT_DTYPE)
+    events['handoff_damage'] = np.arange(4) + .25
+    events['offstage_teammate_damage'] = np.arange(4) + .5
+    events['offstage_teammate_hits'] = np.arange(4) + 1
+    sources = np.array([[2, 0, 3, 1], [1, 3, 0, 2]])
+    env = object.__new__(SimBatchedEnvironment)
+    env._num_envs, env._num_players = 2, 3
+    env._observation_frame = frame
+    env._env = SimpleNamespace(t=1, buffers=SimpleNamespace(reward_events=events))
+    env._receiver = SimpleNamespace(sources=sources, age=np.array([128, 129]),
+                                     bank=SimpleNamespace(prefix=128))
+    output = np.empty(6, native_reward.FRAME_DTYPE)
+    env.write_reward_data(output, np.zeros(2, bool))
+    rows = output.reshape(3, 2)
+    for source in range(3):
+      for index, observed in enumerate(perspective_sources(source, 3)):
+        observed = 3 if observed is None else observed
+        for field in native_reward.EVENT_DTYPE.names:
+          self.assertEqual(rows['players'][field][source, 0, index], 0)
+          self.assertEqual(rows['players'][field][source, 1, index],
+                           events[field][0, 1, sources[1, observed]])
+    # Remapping/masking must not overwrite the native producer's frame.
+    np.testing.assert_array_equal(events['offstage_teammate_hits'][0], [[1, 2, 3, 4]] * 2)
 
 
 if __name__ == '__main__':

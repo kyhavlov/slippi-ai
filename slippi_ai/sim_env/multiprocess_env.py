@@ -232,6 +232,7 @@ class MultiprocessSimEnvironment:
         (self._env_runahead, num_players), native_reward.FRAME_DTYPE)
     self._outcome_buffer = self._misc_owner.array(
         (self._env_runahead, num_players), sim_env.OUTCOME_DTYPE)
+    self._team_pass_buffer = self._misc_owner.array((self._env_runahead, num_envs, 2), np.uint32)
     self._assignment_buffer = self._misc_owner.array(
         (self._env_runahead, num_players), ASSIGNMENT_DTYPE)
 
@@ -361,6 +362,7 @@ class MultiprocessSimEnvironment:
     self.reward_data = self._reward_buffer[self._obs_index]
     self.outcome = self._outcome_buffer[self._obs_index]
     self.assignments = self._assignment_buffer[self._obs_index]
+    self.team_pass_data = self._team_pass_buffer[self._obs_index]
     if self._replay_raw is not None:
       self.replay_inputs = self._replay_buffer.slots[self._obs_index]
       self.replay_frame = self._replay_raw[self._obs_index]
@@ -398,6 +400,7 @@ class MultiprocessSimEnvironment:
     self.reward_data = self._reward_buffer[self._obs_index]
     self.outcome = self._outcome_buffer[self._obs_index]
     self.assignments = self._assignment_buffer[self._obs_index]
+    self.team_pass_data = self._team_pass_buffer[self._obs_index]
     if self._replay_raw is not None:
       self.replay_inputs = self._replay_buffer.slots[self._obs_index]
       self.replay_frame = self._replay_raw[self._obs_index]
@@ -484,6 +487,7 @@ def _worker_main(
         (env_runahead, obs_buffer.slots[0].needs_reset.size), native_reward.FRAME_DTYPE)
     outcome_slots = misc_attacher.array(
         (env_runahead, obs_buffer.slots[0].needs_reset.size), sim_env.OUTCOME_DTYPE)
+    team_pass_slots = misc_attacher.array((env_runahead, total_envs, 2), np.uint32)
     assignment_slots = misc_attacher.array(
         (env_runahead, obs_buffer.slots[0].needs_reset.size), ASSIGNMENT_DTYPE)
     replay_slots = None
@@ -538,6 +542,8 @@ def _worker_main(
           slice(offset - group.start, offset - group.start + batch_size))
       env.write_assignments(assignment_slots[index, group.player_slice],
                             slice(offset - group.start, offset - group.start + batch_size))
+      team_pass_slots[index, env_slice, 0] = env.team_passes
+      team_pass_slots[index, env_slice, 1] = env.team_pass_frames
       if replay_slots is not None:
         env.write_replay_inputs(replay_slots[index],
                                 slice(offset - group.start, offset - group.start + batch_size))
