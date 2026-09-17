@@ -16,8 +16,9 @@ import numpy as np
 from melee.slippstream import EnetDisconnected
 from melee import GameState, Stage, enums
 
+from slippi_ai import controller_nerfs as execution_lib
 from slippi_ai import dolphin, utils
-from slippi_ai.controller_lib import send_controller
+from slippi_ai.controller_lib import ControllerSender
 from slippi_ai.types import Controller, Game
 from slippi_ai import data
 from slippi_db.parse_libmelee import get_game
@@ -85,6 +86,7 @@ class Environment:
       legacy_observation_compat: bool = True,
       env_id: Optional[int] = None,
       scheduler = None,
+      controller_nerfs=None,
   ):
     players: dict[Port, dolphin.Player] = dolphin_kwargs['players']
     if len(players) not in (2, 3, 4):
@@ -104,6 +106,9 @@ class Environment:
     self._prefetched_assignment: Optional[Assignment] = None
     self._logical_ports = sorted(players.keys())
     self._players = players
+    execution_configs = controller_nerfs or {}
+    self._controller_senders = {p: ControllerSender(
+        execution_configs.get(p, execution_lib.Config()), port=p, seed_offset=env_id or 0) for p in players}
 
     if enable_singles and not self._is_singles:
       raise ValueError('enable_singles=True requires dolphin_kwargs.players to have exactly 2 ports.')
@@ -220,14 +225,11 @@ class Environment:
           if isinstance(player, dolphin.ScheduledAI) and getattr(player, '_next_character', None) is None:
             player.set_next_character(self._active_assignment.characters[idx])
 
-    if not self._is_singles:
-      for port, controller in controllers.items():
-        actual_port = self.port_to_actual[port]
-        send_controller(self._dolphin.controllers[actual_port], controller)
-    else:
-      for port, controller in controllers.items():
-        actual_port = self.port_to_actual[port]
-        send_controller(self._dolphin.controllers[actual_port], controller)
+    for port, controller in controllers.items():
+      actual_port = self.port_to_actual[port]
+      self._controller_senders[port].send(
+          self._dolphin.controllers[actual_port], controller,
+          -123 if self._prev_state is None else self._prev_state.frame)
 
     game_was_over = False if self._prev_state is None else match_reporting.match_is_over(self._prev_state)
 
@@ -454,6 +456,7 @@ class BatchedEnvironment:
       legacy_observation_compat: bool = True,
       env_ids: Optional[list[int]] = None,
       scheduler = None,
+      controller_nerfs=None,
   ):
     self._dolphin_kwargs = dolphin_kwargs
     slippi_ports = slippi_ports or utils.find_open_udp_ports(num_envs)
@@ -481,6 +484,7 @@ class BatchedEnvironment:
           enable_singles=enable_singles,
           include_controller_state=include_controller_state,
           legacy_observation_compat=legacy_observation_compat,
+          controller_nerfs=controller_nerfs,
       )
       envs.append(env)
 
@@ -1195,6 +1199,7 @@ class AsyncBatchedEnvironmentMP:
       agent_names: list[tuple[str, str]] = [],
       env_ids: Optional[list[int]] = None,
       scheduler = None,
+      controller_nerfs=None,
   ):
     if num_envs % inner_batch_size != 0:
       raise ValueError(
@@ -1241,6 +1246,7 @@ class AsyncBatchedEnvironmentMP:
           enable_singles=enable_singles,
           include_controller_state=include_controller_state,
           legacy_observation_compat=legacy_observation_compat,
+          controller_nerfs=controller_nerfs,
           agent_names=env_agent_names,
           env_ids=env_chunk_ids,
           scheduler=scheduler,

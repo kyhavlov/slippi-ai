@@ -33,7 +33,7 @@ import numpy as np
 
 from slippi_ai import eval_lib, flag_utils, utils
 from slippi_ai import dolphin as dolphin_lib
-from slippi_ai.controller_lib import send_controller
+from slippi_ai.controller_lib import ControllerSender
 from slippi_ai.rl import run_lib
 from slippi_db.parse_libmelee import get_game
 
@@ -165,7 +165,8 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
         'jit_compile=%s threaded_inference=%s',
         group_ports, len(group_ports), path, tag,
         agent_config.get('jit_compile'), threaded_inference)
-    agent_groups.append(dict(ports=group_ports, agent=agent))
+    senders = {p: ControllerSender.from_checkpoint(state['config'], port=p) for p in group_ports}
+    agent_groups.append(dict(ports=group_ports, agent=agent, senders=senders))
 
   dolphin = dolphin_lib.Dolphin(
       players=players,
@@ -219,7 +220,7 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
             continue
 
           action = utils.map_single_structure(lambda x: x[index], decoded)
-          send_controller(controller, action)
+          group['senders'][port].send(controller, action, gamestate.frame)
 
           teammate_port = teammate_ports[port]
           if _as_bool(game.p0.is_dead):

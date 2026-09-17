@@ -638,6 +638,7 @@ class SessionRuntime:
                         controller=current_policy.registration.initial_action,
                         game_epoch=coordinator.game_epoch,
                         frame=frame,
+                        controller_nerfs=current_policy.registration.controller_nerfs,
                     )
                 else:
                     delivery = completed_inference

@@ -101,9 +101,11 @@ def loss_weights(trajectory, layout: Layout, rows, delay: int, warmup=None):
   # Each group's mean contributes its fraction of environments, independent
   # of player count, eliminated actors, warmup length, or minibatch boundaries.
   for group in layout.groups:
-    columns = (rows >= group.player_slice.start) & (rows < group.player_slice.stop)
-    if not np.any(columns):
+    columns = np.flatnonzero((rows >= group.player_slice.start) & (rows < group.player_slice.stop))
+    if not columns.size:
       continue
+    if columns[-1] - columns[0] + 1 == columns.size:
+      columns = slice(columns[0], columns[-1] + 1)
     fraction = group.num_envs / layout.num_envs
     for dst, valid, length in ((result.policy, policy_valid, shape[0] - delay - 1),
                                (result.value, value_valid, shape[0] - 1)):

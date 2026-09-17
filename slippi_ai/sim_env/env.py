@@ -25,6 +25,7 @@ import melee_sim
 from melee_sim import reward as native_reward
 import numpy as np
 
+from slippi_ai import controller_nerfs as execution_lib
 from slippi_ai import dolphin, utils
 from slippi_ai.envs import EnvOutput
 from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE, Matchmaker
@@ -90,6 +91,7 @@ class SimBatchedEnvironment:
       action_delay: int = 0,
       collect_combat_stats: bool = False,
       matchmaking=None,
+      controller_nerfs=None,
   ):
     self._num_envs = num_envs
     self._frame_buffer_length = frame_buffer_length
@@ -117,6 +119,15 @@ class SimBatchedEnvironment:
     self._num_players = len(self._ports)
     if any(tuple(sorted(players)) != self._ports for players in self._players_by_env):
       raise ValueError('Every environment must have the same player ports.')
+
+    execution_configs = controller_nerfs or {}
+    if not isinstance(execution_configs, tp.Mapping):
+      if len(execution_configs) != num_envs or any(c != execution_configs[0] for c in execution_configs):
+        raise ValueError('Controller execution configurations must be constant within each simulator worker')
+      execution_configs = execution_configs[0]
+    if any(p not in self._ports for p in execution_configs):
+      raise ValueError('Controller execution ports must be present in the environment')
+    self._execution = execution_lib.Controllers.build(execution_configs, num_envs, seed_offset)
 
     # `stage` can be one value for every lane or an explicit per-env list.
     if isinstance(stage, melee.Stage):
@@ -231,14 +242,16 @@ class SimBatchedEnvironment:
     )
     self._game_batch_buffer = GameBatchBuffer(game_batch, self._num_players)
     self._recorder = self._receiver = None
+    self._requested_input = None
     if endgame_bank is not None:
       from melee_sim import dtypes
       from slippi_ai.sim_env.endgames import Recorder, Receiver
       if self._num_players == 4:
-        self._recorder = Recorder(self._env, endgame_bank, self._assignments)
+        self._recorder = Recorder(self._env, endgame_bank, self._assignments, self._execution)
         self._recorded_input = np.empty(num_envs, dtypes.controller_input_dtype())
+        self._requested_input = (np.empty_like(self._recorded_input) if self._execution is not None else None)
       elif self._num_players == 3:
-        self._receiver = Receiver(self._env, endgame_bank, action_delay, seed_offset)
+        self._receiver = Receiver(self._env, endgame_bank, action_delay, seed_offset, self._execution)
     if self._receiver is not None:
       from melee_sim import dtypes
       self._last_controllers[4] = neutral_controllers(num_envs)
@@ -247,6 +260,9 @@ class SimBatchedEnvironment:
         self._logical_action['players'][field] = .5
       self._receiver.reset(self._env, np.arange(num_envs))
       self._restore_assignments(np.arange(num_envs))
+    self._controller_writer = execution_lib.NativeWriter(
+        self._ports, self._last_controllers, self._execution, num_envs,
+        self._env.current_action_frame.dtype)
     self._observation_frame = self._env.current_frame
     self._refresh_observation()
 
@@ -354,6 +370,8 @@ class SimBatchedEnvironment:
 
   def _finish_reset(self, ids: np.ndarray):
     """Episode bookkeeping for envs whose matches were just reset."""
+    if self._execution is not None:
+      self._execution.reset(ids)
     if self._matchmaker is None:
       self._assignments['character'][ids] = (
           self._env.match_config_view['players']['character'][ids, :self._num_players])
@@ -420,21 +438,12 @@ class SimBatchedEnvironment:
                      for i, port in enumerate(self._ports)}
     native_action = self._env.current_action_frame
     action = self._logical_action if self._receiver is not None else native_action
-    for player_index, port in enumerate(self._ports):
-      controller = controllers[port]
-      player = action['players'][:, int(player_index)]
-      player['main_stick_x'][:] = controller.main_stick.x
-      player['main_stick_y'][:] = controller.main_stick.y
-      player['c_stick_x'][:] = controller.c_stick.x
-      player['c_stick_y'][:] = controller.c_stick.y
-      player['shoulder'][:] = controller.shoulder
-      for name in Buttons._fields:
-        player['buttons'][name][:] = getattr(controller.buttons, name)
-      _copy_controller_slice(
-          self._last_controllers[port],
-          controller,
-          slice(None),
-      )
+    active = None
+    if self._execution is not None:
+      active = ~self._last_step_info.terminal['done'].astype(bool)
+      if self._receiver is not None:
+        active &= ~self._receiver.warmup
+    self._controller_writer.write(action, controllers, active, self._requested_input)
     if self._fake:
       needs_reset = np.zeros(self._num_envs, dtype=np.bool_)
       return needs_reset
@@ -483,7 +492,8 @@ class SimBatchedEnvironment:
             active |= slots[teammate]['stocks'] > 1
         self._episode_active_frames[:, port] += active & valid
     if self._recorder is not None:
-      self._recorder.update(self._env, self._recorded_input, is_resetting, terminal)
+      self._recorder.update(self._env, self._recorded_input, is_resetting, terminal,
+                            requested=self._requested_input)
     return is_resetting
 
   def _record_completed_games(self, terminal: np.ndarray, frame: np.ndarray):

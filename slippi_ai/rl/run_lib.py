@@ -15,6 +15,7 @@ from collections import defaultdict
 from melee import Character
 
 from slippi_ai import (
+    controller_nerfs as execution_lib,
     data as data_lib,
     dolphin as dolphin_lib,
     eval_lib,
@@ -153,6 +154,7 @@ class Config:
   actor: ActorConfig = field(ActorConfig)
   agent: AgentConfig = field(AgentConfig)
   opponent: OpponentConfig = field(OpponentConfig)
+  controller_nerfs: execution_lib.Override = field(execution_lib.Override)
 
   # One of these should be set
   teacher: tp.Optional[str] = None
@@ -568,6 +570,8 @@ def run(config: Config):
 
   if config.override_delay is not None:
     teacher_state['config']['policy']['delay'] = config.override_delay
+
+  rl_state = execution_lib.configure_training(rl_state, config.controller_nerfs)
 
   # Make sure we don't train the teacher
   with tf_utils.non_trainable_scope():
@@ -1358,7 +1362,7 @@ def run(config: Config):
     # Note: this state is valid as an imitation state.
     combined_state = dict(
         state=learner.get_state(),
-        config=teacher_state['config'],
+        config=rl_state['config'],
         name_map=teacher_state['name_map'],
         step=step,
         rl_config=rl_config_jsonnable,

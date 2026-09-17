@@ -33,7 +33,7 @@ import fancyflags as ff
 
 from slippi_ai import eval_lib, flag_utils, utils
 from slippi_ai import dolphin as dolphin_lib
-from slippi_ai.controller_lib import send_controller
+from slippi_ai.controller_lib import ControllerSender
 from slippi_db.parse_libmelee import get_game
 
 PORTS = (1, 2)
@@ -123,7 +123,8 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
     logging.info(
         'Fused local singles eval ports=%s batch_size=%d path=%s tag=%s',
         group_ports, len(group_ports), path, tag)
-    agent_groups.append(dict(ports=group_ports, agent=agent))
+    senders = {p: ControllerSender.from_checkpoint(state['config'], port=p) for p in group_ports}
+    agent_groups.append(dict(ports=group_ports, agent=agent, senders=senders))
 
   dolphin = dolphin_lib.Dolphin(
       players=players,
@@ -161,8 +162,8 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
           if _is_game_over(game, gamestate):
             controller.release_all()
             continue
-          action = utils.map_single_structure(lambda x: x[index], decoded)
-          send_controller(controller, action)
+          action = utils.map_single_structure(lambda x: np.asarray(x)[index], decoded)
+          group['senders'][port].send(controller, action, gamestate.frame)
 
       if gamestate.frame > 0 and gamestate.frame % (15 * 60) == 0:
         logging.info(f'step_time: {step_timer.mean_time():.3f}')

@@ -13,7 +13,7 @@ import melee
 from melee_sim import reward as native_reward
 import numpy as np
 
-from slippi_ai import observations
+from slippi_ai import observations, controller_nerfs
 from slippi_ai import eval_lib
 from slippi_ai import data
 from slippi_ai import reward
@@ -46,7 +46,7 @@ def jax_stack(list_of_trees: list[T]) -> T:
   return utils.map_nt(lambda *xs: jnp.stack(xs, axis=0), *list_of_trees)
 
 @jit
-def physical_actions(sampled, recorded, mask):
+def replay_actions(sampled, recorded, mask):
   return jax.tree.map(lambda proposed, actual: jnp.where(mask, actual, proposed),
                       sampled, recorded)
 
@@ -118,6 +118,9 @@ class JaxSimRolloutWorker:
         raise ValueError('agent_indices must partition the complete player batch')
 
     self._agents: list[AgentInfo] = []
+    execution_configs = [{} for _ in range(num_envs)]
+    execution_ports = np.concatenate([np.repeat(np.arange(1, g.num_players + 1), g.num_envs)
+                                       for g in self.layout.groups])
     self._port_to_agent: dict[Port, Agent] = {}
     given_ports = set[Port]()
 
@@ -167,6 +170,10 @@ class JaxSimRolloutWorker:
                      if np.all(np.diff(indices) == 1) else indices)
         env_to_port_slices = (env_slice,)
         agent_to_port_slices = (slice(0, len(indices)),)
+
+      execution_config = controller_nerfs.config_from_checkpoint(kwargs['state']['config'])
+      for row in np.arange(self._num_players)[env_slice]:
+        execution_configs[self.layout.env_indices[row]][int(execution_ports[row])] = execution_config
 
       name_lookup = None
       if matchmaking is not None:
@@ -246,6 +253,7 @@ class JaxSimRolloutWorker:
         stocks=stocks,
         collect_combat_stats=collect_combat_stats,
         matchmaking=matchmaking,
+        controller_nerfs=execution_configs,
     )
 
     self._replay_history = None
@@ -258,8 +266,8 @@ class JaxSimRolloutWorker:
       if len(delays) != 1:
         raise ValueError('Endgame agents must have the same action delay')
       delay = delays.pop()
-      if endgame_warmup <= delay:
-        raise ValueError('Endgame warmup must exceed action delay')
+      if endgame_capacity and endgame_warmup < delay:
+        raise ValueError('Endgame warmup must cover action delay')
       self._env_kwargs.update(endgame_capacity=endgame_capacity,
                               endgame_warmup=endgame_warmup, action_delay=delay)
       from slippi_ai.sim_env.endgames import REPLAY_DTYPE, replay_inputs
@@ -267,6 +275,8 @@ class JaxSimRolloutWorker:
       self._replay_history = trajectory_buffer_from_struct(replay_inputs(self._replay_raw))
       self._forced_buffers = [info.agent.embed_controller.dummy((len(info.agent.name_code),))
                               for info in self._agents]
+      self._seed_buffers = [info.agent.embed_controller.dummy((len(info.agent.name_code),))
+                            for info in self._agents]
     self._build_env()
     self._needs_reset = np.ones(self._num_envs, dtype=np.bool_)
     # TODO: consider per-agent buffers to avoid some extra slicing
@@ -455,8 +465,10 @@ class JaxSimRolloutWorker:
           from slippi_ai.sim_env.endgames import encode_selected
           recorded = encode_selected(agent.embed_controller, replay.future, replay.forced,
                                      self._forced_buffers[agent_index])
+          seed = encode_selected(agent.embed_controller, replay.seed, replay.seed_forced,
+                                  self._seed_buffers[agent_index])
           filtered_game = agent.push(agent_inputs.game, agent_inputs.needs_reset,
-                     forced=(recorded, replay.forced))
+                     forced=(recorded, replay.forced, seed, replay.seed_forced))
 
         if agent.observation_filter.config.animation.mask:
           observations.copy_filtered_actions(
@@ -530,10 +542,13 @@ class JaxSimRolloutWorker:
           replay = slice_map((slice(None), env_slice), self._replay_history.time_major)
           warmup = replay.warmup
           trajectory = trajectory._replace(value_actions=actions.controller_state)
+          from slippi_ai.sim_env.endgames import encode_selected
+          trajectory = trajectory._replace(
+              policy_seed=encode_selected(agent.embed_controller, replay.seed, replay.seed_forced),
+              policy_seed_mask=replay.seed_forced)
           if np.any(replay.previous_forced):
-            from slippi_ai.sim_env.endgames import encode_selected
             recorded = encode_selected(agent.embed_controller, replay.previous, replay.previous_forced)
-            trajectory = trajectory._replace(value_actions=physical_actions(
+            trajectory = trajectory._replace(value_actions=replay_actions(
                 actions.controller_state, recorded, replay.previous_forced))
         if self._flat_actions or self._replay_history is not None:
           trajectory = trajectory._replace(loss_weights=loss_weights(

@@ -123,25 +123,16 @@ def get_delayed_frames(trajectory: Trajectory) -> data.Frames:
   """Gives time-major frames with delayed actions, for teacher/policy unroll."""
   delay = len(trajectory.delayed_actions)
 
-  if delay == 0:
-    return get_frames(trajectory)
-
-  # Extract controller states from delayed actions, each is [B, ...]
-  delayed_cs = [sa.controller_state for sa in trajectory.delayed_actions]
-
-  # Add time dimension: [B, ...] -> [1, B, ...]
-  delayed_cs_with_time = [
-      jax.tree.map(lambda t: t[np.newaxis], cs) for cs in delayed_cs
-  ]
-
-  # Concatenate: [T+1, B, ...] + D * [1, B, ...] -> [T+1+D, B, ...]
-  # Then take [delay:] to align -> [T+1, B, ...]
-  actions = jax.tree.map(
-      lambda *ts: jnp.concatenate(ts, axis=0),
-      trajectory.actions.controller_state,
-      *delayed_cs_with_time,
-  )
-  actions = jax.tree.map(lambda t: t[delay:], actions)
+  actions = get_frames(trajectory).state_action.action
+  if delay:
+    delayed_cs = [jax.tree.map(lambda t: t[np.newaxis], sa.controller_state)
+                  for sa in trajectory.delayed_actions]
+    actions = jax.tree.map(lambda *ts: jnp.concatenate(ts, axis=0)[delay:],
+                           trajectory.actions.controller_state, *delayed_cs)
+  if not (isinstance(trajectory.policy_seed, tuple) and not trajectory.policy_seed):
+    actions = jax.tree.map(
+        lambda current, seed: jnp.where(trajectory.policy_seed_mask, seed, current),
+        actions, trajectory.policy_seed)
 
   state_action = data.StateAction(
       state=trajectory.states,
@@ -442,7 +433,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     policy_frames = data.Frames(
         state_action=data.StateAction(
             state=jax.tree.map(remove_last, trajectory.states),
-            action=jax.tree.map(remove_first, trajectory.actions.controller_state),
+            action=jax.tree.map(remove_last, get_delayed_frames(trajectory).state_action.action),
             name=remove_last(trajectory.name),
         ),
         is_resetting=remove_last(trajectory.is_resetting),

@@ -5,15 +5,31 @@ import unittest
 import melee
 import numpy as np
 
-from slippi_ai import dolphin, reward, sim_env, utils
+from slippi_ai import dolphin, embed, reward, sim_env, utils
 from slippi_ai.sim_env.layout import Layout, mix_counts, loss_weights
-from slippi_ai.sim_env.endgames import EndgameBank, REPLAY_DTYPE, ReplayInputs, copy_controller, replay_inputs
+from slippi_ai.sim_env.endgames import EndgameBank, REPLAY_DTYPE, ReplayInputs, copy_controller, encode_selected, replay_inputs
 from slippi_ai.sim_env.observations import build_trajectory_buffer
 from slippi_ai.sim_env.matchmaking import Matchmaking
 from slippi_ai.types import Game
 
 
 class MixedLayoutTest(unittest.TestCase):
+  def test_selected_controller_encoding_preserves_unselected_strided_values(self):
+    rng = np.random.default_rng(17)
+    raw = np.zeros((6, 8), REPLAY_DTYPE)[::2, ::2]
+    source = replay_inputs(raw).future
+    def fill(value):
+      value[:] = rng.random(value.shape) if value.dtype.kind == 'f' else rng.integers(0, 2, value.shape)
+    utils.map_nt(fill, source)
+    embedding = embed.get_controller_embedding()
+    full = embedding.from_state(source)
+    for selected in (np.zeros(raw.shape, bool), np.ones(raw.shape, bool), rng.random(raw.shape) < .5):
+      out = embedding.dummy(raw.shape)
+      utils.map_nt(lambda value: value.fill(1), out)
+      expected = utils.map_nt(lambda value: np.where(selected, value, 1), full)
+      actual = encode_selected(embedding, source, selected, out)
+      utils.map_nt(np.testing.assert_array_equal, actual, expected)
+
   def test_packed_metadata_has_writable_controller_views(self):
     raw = np.zeros((4, 3), REPLAY_DTYPE)
     views = replay_inputs(raw)
@@ -43,6 +59,13 @@ class MixedLayoutTest(unittest.TestCase):
     for group in layout.groups:
       self.assertAlmostEqual(float(weights.policy[:, group.player_slice].sum()) / (3 * 18), 1/3)
       self.assertAlmostEqual(float(weights.value[:, group.player_slice].sum()) / (5 * 18), 1/3)
+
+    order = np.random.default_rng(3).permutation(18)
+    shuffled = SimpleNamespace(states=utils.map_nt(lambda x: x[:, order], game),
+                               is_resetting=trajectory.is_resetting[:, order])
+    shuffled_weights = loss_weights(shuffled, layout, order, 2, warmup[:, order])
+    np.testing.assert_array_equal(shuffled_weights.policy, weights.policy[:, order])
+    np.testing.assert_array_equal(shuffled_weights.value, weights.value[:, order])
 
   def test_worker_allocation_and_player_layout(self):
     self.assertEqual(mix_counts('1v1:2,2v1:1,2v2:2', 1280, 64, 2),
@@ -153,7 +176,7 @@ class MixedEnvironmentTest(unittest.TestCase):
             if bank.stats()['admitted']:
               break
           self.assertEqual(bank.stats()['admitted'], 1)
-          _, frames, recorded, sources, assignments = bank.sample(np.random.default_rng(0))
+          _, frames, recorded, sources, assignments, _ = bank.sample(np.random.default_rng(0))
           receiver = sim_env.SimBatchedEnvironment(
               num_envs=1, players={p: dolphin.AI(melee.Character.MARTH) for p in range(1, 4)},
               stocks=1, endgame_bank=bank, action_delay=3, frame_buffer_length=16)

@@ -189,8 +189,14 @@ class MultiprocessSimEnvironment:
       action_delay: int = 0,
       collect_combat_stats: bool = False,
       matchmaking=None,
+      controller_nerfs=None,
   ):
     self._num_envs = num_envs
+    if controller_nerfs is None or isinstance(controller_nerfs, tp.Mapping):
+      controller_nerfs = [controller_nerfs or {}] * num_envs
+    if len(controller_nerfs) != num_envs:
+      raise ValueError('Controller execution must describe every environment')
+    execution_enabled = any(c.enabled for configs in controller_nerfs for c in configs.values())
     self._inner_batch_size = inner_batch_size
     if self._num_envs % self._inner_batch_size:
       raise ValueError(
@@ -252,7 +258,8 @@ class MultiprocessSimEnvironment:
       raise ValueError('Endgame capacity cannot be negative')
     if endgame_capacity:
       from slippi_ai.sim_env.endgames import EndgameBank, REPLAY_DTYPE, replay_inputs
-      self.endgame_bank = EndgameBank(self._context, endgame_capacity, endgame_warmup)
+      self.endgame_bank = EndgameBank(self._context, endgame_capacity, endgame_warmup,
+                                       controller_nerfs=execution_enabled)
       self._replay_raw = self._misc_owner.array((self._env_runahead, num_players), REPLAY_DTYPE)
       self._replay_buffer = trajectory_buffer_from_struct(replay_inputs(self._replay_raw))
     self._obs_written_events = [
@@ -292,6 +299,7 @@ class MultiprocessSimEnvironment:
               group=group,
               stocks=stocks[start],
               endgame_bank=self.endgame_bank,
+              controller_nerfs=controller_nerfs[start:stop],
               action_delay=action_delay,
               collect_combat_stats=collect_combat_stats,
               matchmaking=matchmaking,
@@ -446,6 +454,7 @@ def _worker_main(
     group: Group,
     stocks: int,
     endgame_bank,
+    controller_nerfs,
     action_delay: int,
     collect_combat_stats: bool,
     matchmaking,
@@ -507,6 +516,7 @@ def _worker_main(
         seed_offset=seed_offset,
         stocks=stocks,
         endgame_bank=endgame_bank,
+        controller_nerfs=controller_nerfs,
         action_delay=action_delay,
         collect_combat_stats=collect_combat_stats,
         matchmaking=matchmaking,

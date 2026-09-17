@@ -11,6 +11,7 @@ import ray
 
 from slippi_ai import envs as env_lib
 from slippi_ai import (
+    controller_nerfs as execution_lib,
     embed,
     eval_lib,
     policies,
@@ -46,9 +47,11 @@ class Trajectory(tp.NamedTuple):
   initial_state: policies.RecurrentState  # [B]
   delayed_actions: list[SampleOutputs]  # [D, B]
   loss_weights: LossWeights | tuple = ()
-  value_actions: tp.Any = ()  # Actual previous inputs during recorded warmup
+  value_actions: tp.Any = ()  # Previous requested inputs during recorded warmup
   reward_data: np.ndarray | tuple = ()  # Native reward frames, before model quantization
   outcome: GameOutcome | tuple = ()
+  policy_seed: tp.Any = ()  # Previous future controller at an episode reset
+  policy_seed_mask: tp.Any = ()
 
   @classmethod
   def batch(cls, trajectories: list['Trajectory']) -> 'Trajectory':
@@ -71,6 +74,8 @@ class Trajectory(tp.NamedTuple):
         value_actions=1,
         reward_data=1,
         outcome=1,
+        policy_seed=1,
+        policy_seed_mask=1,
     )
 
 
@@ -102,7 +107,13 @@ def _build_env_instance(
     agent_names: list[tuple[str, ...]],
     scheduler: tp.Any,
     env_ids: list[int],
+    controller_nerfs=None,
 ):
+  env_kwargs = dict(env_kwargs)
+  if controller_nerfs and any(c.enabled for c in controller_nerfs.values()):
+    if use_fake_envs:
+      raise ValueError('Controller execution requires a real environment')
+    env_kwargs['controller_nerfs'] = controller_nerfs
   if use_ray_envs:
     return env_lib.RayBatchedEnvironment(
         num_envs, dolphin_kwargs, **env_kwargs)
@@ -146,6 +157,8 @@ class RolloutWorker:
       fuse_ports_inference: bool = False,
   ):
     self._ports = tuple(sorted(agent_kwargs))
+    self._execution_configs = {p: execution_lib.config_from_checkpoint(kwargs['state']['config'])
+                               for p, kwargs in agent_kwargs.items()}
     self._num_envs = num_envs
     if fuse_ports_inference and len(self._ports) > 1:
       self._init_fused_agents(
@@ -323,6 +336,7 @@ class RolloutWorker:
         agent_names=self._agent_names,
         scheduler=self._scheduler,
         env_ids=self._env_ids,
+        controller_nerfs=self._execution_configs,
     )
 
   def reset_env(self):
@@ -681,6 +695,8 @@ class MixedFusedRolloutWorker:
           agent_names=spec.agent_names,
           scheduler=spec.scheduler,
           env_ids=env_ids,
+          controller_nerfs={p: execution_lib.config_from_checkpoint(spec.agent_kwargs[p]['state']['config'])
+                                for p in spec.ports},
       )
       self._groups.append(_MixedGroupRuntime(
           spec=spec,
@@ -737,6 +753,8 @@ class MixedFusedRolloutWorker:
           agent_names=group.spec.agent_names,
           scheduler=group.spec.scheduler,
           env_ids=group.env_ids,
+          controller_nerfs={p: execution_lib.config_from_checkpoint(group.spec.agent_kwargs[p]['state']['config'])
+                                for p in group.spec.ports},
       )
       new_groups.append(_MixedGroupRuntime(
           spec=group.spec,

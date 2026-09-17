@@ -148,6 +148,8 @@ class DolphinWorker:
         self._dead_frames = 0
         self._pressed_start = False
         self._action_cache = FrameActionCache()
+        self._controller_sender = None
+        self._controller_sender_epoch = None
 
         if not bot_spec.account_path:
             raise ValueError(f'Bot slot {self.bot_slot} has no account path.')
@@ -312,16 +314,6 @@ class DolphinWorker:
         if gamestate is None or dolphin_lib.is_menu_state(gamestate):
             return
         validate_action_identity(delivery, target_game_epoch, target_frame)
-        if isinstance(delivery, InitialAction):
-            action = utils.map_single_structure(
-                lambda value: value[self.batch_row], delivery.controller)
-        else:
-            token = delivery.action
-            slot = self._exchange.action_slots[token.slot]
-            slot.validate(
-                token.generation, token.game_epoch, token.frame)
-            action = slot.read_row(self.batch_row)
-
         if (
             target_game_epoch != self._game_epoch
             or target_frame != int(gamestate.frame)
@@ -331,12 +323,31 @@ class DolphinWorker:
                 f'target=({target_game_epoch}, {target_frame}) '
                 f'worker=({self._game_epoch}, {gamestate.frame}).')
 
+        if isinstance(delivery, InitialAction):
+            config = delivery.controller_nerfs
+            if self._controller_sender_epoch != target_game_epoch:
+                if self._controller_sender is None or config != self._controller_sender.config:
+                    self._controller_sender = controller_lib.ControllerSender(config, seed_offset=self.bot_slot)
+                else:
+                    self._controller_sender.reset()
+                self._controller_sender_epoch = target_game_epoch
+            elif config != self._controller_sender.config:
+                raise ValueError('Controller execution configuration changed inside a game')
+            action = utils.map_single_structure(
+                lambda value: value[self.batch_row], delivery.controller)
+        else:
+            token = delivery.action
+            slot = self._exchange.action_slots[token.slot]
+            slot.validate(
+                token.generation, token.game_epoch, token.frame)
+            action = slot.read_row(self.batch_row)
+
         if self._is_game_over(gamestate):
             self._controller.release_all()
             return
         action = self._action_cache.action_for_frame(
             self._game_epoch, self.bot_slot, int(gamestate.frame), action)
-        controller_lib.send_controller(self._controller, action)
+        self._controller_sender.send(self._controller, action, int(gamestate.frame))
         self._maybe_stock_steal(
             self._player_stock(gamestate, self._player_order[0]) == 0,
             gamestate,

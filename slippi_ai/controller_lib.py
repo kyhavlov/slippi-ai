@@ -1,11 +1,12 @@
 import random
+import collections
 
 import numpy as np
 
 import melee
 
 from slippi_ai.types import Buttons, Controller, Stick
-from slippi_ai import types
+from slippi_ai import types, controller_nerfs
 
 # this will be the autoregressive order in embed.py
 LEGAL_BUTTONS = [
@@ -20,6 +21,7 @@ LEGAL_BUTTONS = [
 ]
 
 def send_controller(controller: melee.Controller, controller_state: Controller):
+  """Raw transport; policy callers use ControllerSender to honor model behavior."""
   for b in LEGAL_BUTTONS:
     if getattr(controller_state.buttons, b.value):
       controller.press_button(b)
@@ -30,6 +32,48 @@ def send_controller(controller: melee.Controller, controller_state: Controller):
   c_stick = controller_state.c_stick
   controller.tilt_analog(melee.Button.BUTTON_C, c_stick.x, c_stick.y)
   controller.press_shoulder(melee.Button.BUTTON_L, controller_state.shoulder)
+
+
+class ControllerSender:
+  """Shared policy-to-Dolphin boundary, including execution and rollback reuse."""
+
+  @classmethod
+  def from_checkpoint(cls, model_config, **kwargs):
+    return cls(controller_nerfs.config_from_checkpoint(model_config), **kwargs)
+
+  def __init__(self, config, port=1, seed_offset=0):
+    self.config = config
+    self.port = port
+    self.execution = controller_nerfs.Controllers.build({port: config}, 1, seed_offset)
+    self._cache = collections.OrderedDict() if self.execution is not None else None
+    self._last_frame = None
+
+  def reset(self):
+    if self.execution is not None:
+      self.execution.reset([0])
+      self._cache.clear()
+      self._last_frame = None
+
+  def send(self, controller, requested, frame):
+    executed = requested
+    if self.execution is not None:
+      if frame == -123 and self._last_frame != -123:
+        self.reset()
+      if frame not in self._cache:
+        if self._last_frame is not None and frame <= self._last_frame:
+          raise ValueError('Controller rollback exceeds the retained 512-frame execution history')
+        c = self.execution.apply({self.port: requested})[self.port]
+        executed = Controller(Stick(*(x[0] for x in c.main_stick)),
+            Stick(*(x[0] for x in c.c_stick)), c.shoulder[0],
+            Buttons(*(x[0] for x in c.buttons)))
+        self._cache[frame] = executed
+        self._last_frame = frame
+        if len(self._cache) > 512:
+          self._cache.popitem(last=False)
+      else:
+        executed = self._cache[frame]
+    send_controller(controller, executed)
+    return executed
 
 
 def neutral_controller(shape) -> Controller:

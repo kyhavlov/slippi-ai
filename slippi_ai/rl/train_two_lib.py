@@ -11,6 +11,7 @@ import numpy as np
 import tensorflow as tf
 
 from slippi_ai import (
+    controller_nerfs as execution_lib,
     data,
     dolphin as dolphin_lib,
     embed,
@@ -52,6 +53,7 @@ class RuntimeConfig:
 
 @dataclasses.dataclass
 class AgentConfig:
+  controller_nerfs: execution_lib.Override = field(execution_lib.Override)
   teacher: tp.Optional[str] = None
   name: list[str] = field(lambda: [nametags.DEFAULT_NAME])
 
@@ -150,8 +152,9 @@ class AgentManager:
       self.save_path = None
       self.step = 0
 
+    rl_state = execution_lib.configure_training(rl_state, agent_config.controller_nerfs)
     self.to_save = {
-        'config': teacher_state['config'],
+        'config': rl_state['config'],
         'name_map': teacher_state['name_map'],
         AGENT_CONFIG_KEY: dataclasses.asdict(agent_config),
     }

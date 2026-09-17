@@ -15,7 +15,7 @@ from slippi_ai import observations
 from slippi_ai import (
   embed, policies, dolphin, saving, data, utils, tf_utils, nametags
 )
-from slippi_ai.controller_lib import neutral_controller, send_controller
+from slippi_ai.controller_lib import neutral_controller, ControllerSender
 from slippi_ai.controller_heads import SampleOutputs
 from slippi_db.parse_libmelee import get_game
 
@@ -680,17 +680,19 @@ class JaxDelayedAgent:
       if self._forced_buffers is None:
         self._forced_buffers = self._map_fn(
             lambda x: np.zeros((self._batch_steps, *x.shape), x.dtype), forced)
-      self._forced_buffers[1][self._input_index] = forced[1]
-      if np.any(forced[1]):
-        self._map_fn(lambda dst, src: np.copyto(dst[self._input_index], src),
-                     self._forced_buffers[0], forced[0])
+      for i in range(0, len(forced), 2):
+        self._forced_buffers[i + 1][self._input_index] = forced[i + 1]
+        if np.any(forced[i + 1]):
+          self._map_fn(lambda dst, src: np.copyto(dst[self._input_index], src),
+                       self._forced_buffers[i], forced[i])
     elif self._forced_buffers is not None:
-      self._forced_buffers[1][self._input_index] = False
+      for mask in self._forced_buffers[1::2]:
+        mask[self._input_index] = False
     self._input_index += 1
     if self._input_index == self._batch_steps:
       inputs = self._input_buffers[:2]
       if self._forced_buffers is not None and (
-          not self._forced_compiled or np.any(self._forced_buffers[1])):
+          not self._forced_compiled or any(np.any(mask) for mask in self._forced_buffers[1::2])):
         # Compile recorded inference once at startup, then use ordinary
         # inference for batches with no recorded actions.
         inputs += self._forced_buffers
@@ -1047,6 +1049,7 @@ class Agent:
     # print("agent players: ", self._port, self.players)
 
     self.config = config
+    self._controller_sender = ControllerSender.from_checkpoint(state['config'], port=self._port)
     self.name_change_mode = name_change_mode
     self._pressed_start = False
     self._dead_frame = 0
@@ -1117,7 +1120,7 @@ class Agent:
       self._controller.release_all()
       return sample_outputs
 
-    send_controller(self._controller, action)
+    self._controller_sender.send(self._controller, action, gamestate.frame)
 
     # stock stealing hack
     if not self._is_singles:

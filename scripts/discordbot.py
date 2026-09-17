@@ -25,7 +25,7 @@ import tree
 from slippi_ai import controller_lib, data as data_lib
 from slippi_ai import flag_utils, eval_lib, nametags, shm_numpy, utils, envs as env_lib
 from slippi_ai import dolphin as dolphin_lib
-from slippi_ai.controller_lib import send_controller
+from slippi_ai.controller_lib import ControllerSender
 from slippi_db.parse_libmelee import get_game
 from slippi_ai.types import Game
 from melee.enums import Character
@@ -1365,6 +1365,7 @@ class DiscordDolphinIoWorker:
             _SharedGameSlot.attach(slot_spec, batch_size)
             for slot_spec in shared_slot_specs
         ]
+        self._controller_sender = ControllerSender.from_checkpoint(state_config, seed_offset=spec.logical_port)
 
         config = dataclasses.replace(dolphin_config)
         config.slippi_port = utils.find_open_udp_port()
@@ -1545,7 +1546,7 @@ class DiscordDolphinIoWorker:
 
         action = self._frame_action_cache.action_for_frame(
             self.logical_port, int(gamestate.frame), action)
-        send_controller(self._controller, action)
+        self._controller_sender.send(self._controller, action, int(gamestate.frame))
         self._maybe_stock_steal(
             self._player_stock(gamestate, self._player_order[0]) == 0,
             gamestate,
@@ -1824,6 +1825,8 @@ class DoublesSession:
     def _set_state_and_agent(self, source_agent_kwargs: dict):
         state, agent, label, gpu_serving_enabled = self._build_state_and_agent(source_agent_kwargs)
         self._state = state
+        self._controller_senders = {spec.logical_port: ControllerSender.from_checkpoint(
+            state['config'], seed_offset=spec.logical_port) for spec in self.bot_specs}
         self._agent = agent
         self._current_agent_label = label
         self._gpu_serving_enabled = gpu_serving_enabled
@@ -1906,6 +1909,8 @@ class DoublesSession:
             return
 
         self._state = state
+        self._controller_senders = {spec.logical_port: ControllerSender.from_checkpoint(
+            state['config'], seed_offset=spec.logical_port) for spec in self.bot_specs}
         self._agent = agent
         self._current_agent_label = label
         self._gpu_serving_enabled = gpu_serving_enabled
@@ -2568,7 +2573,7 @@ class DoublesSession:
             action = utils.map_single_structure(lambda x: x[index], decoded)
             action = self._frame_action_cache.action_for_frame(
                 logical_port, int(gamestate.frame), action)
-            send_controller(controller, action)
+            self._controller_senders[logical_port].send(controller, action, int(gamestate.frame))
             self._maybe_stock_steal(
                 logical_port,
                 self._player_stock(gamestate, self._player_orders[logical_port][0]) == 0,

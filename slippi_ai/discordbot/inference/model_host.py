@@ -15,7 +15,7 @@ from typing import Any, Optional
 import numpy as np
 import ray
 
-from slippi_ai import observations
+from slippi_ai import observations, controller_nerfs
 from slippi_ai.discordbot.domain import DelayPlan, ModelDescriptor
 from slippi_ai.discordbot.inference.protocol import (
     InferenceRequest,
@@ -228,6 +228,7 @@ class ModelHost:
             policy_session_id=request.policy_session_id,
             delay_plan=model.delay_plan,
             initial_action=initial_action,
+            controller_nerfs=controller_nerfs.config_from_checkpoint(model.state['config']),
         )
 
     def infer(self, request: InferenceRequest) -> InferenceResult:

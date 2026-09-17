@@ -12,7 +12,7 @@ import numpy as np
 from slippi_ai import dolphin as dolphin_lib
 from slippi_ai import eval_lib
 from slippi_ai import utils
-from slippi_ai.controller_lib import send_controller
+from slippi_ai.controller_lib import ControllerSender
 
 PORTS = (1, 2, 3, 4)
 TEAMMATE_PORTS = {1: 4, 2: 3, 3: 2, 4: 1}
@@ -64,6 +64,7 @@ def main():
   state = None
   inferred_names = ['Player']
   shared_agent = None
+  senders = {}
   players = {
       port: dolphin_lib.AI(melee.Character.FOX)
       for port in active_ports
@@ -137,6 +138,7 @@ def main():
       if args.mode == 'model':
         if shared_agent is None and gamestate.menu_state == melee.Menu.IN_GAME:
           state = eval_lib.load_state(path=args.model_path)
+          senders = {p: ControllerSender.from_checkpoint(state['config'], port=p) for p in active_ports}
           inferred_names = eval_lib.get_name_from_rl_state(state) or ['Player']
           shared_agent = eval_lib.build_delayed_agent(
               state=state,
@@ -170,7 +172,7 @@ def main():
         for idx, port in enumerate(active_ports):
           action = utils.map_nt(lambda x: x[idx], actions)
           action = shared_agent.embed_controller.decode(action)
-          send_controller(dolphin.controllers[port], action)
+          senders[port].send(dolphin.controllers[port], action, gamestate.frame)
       elif gamestate.menu_state == melee.Menu.IN_GAME:
         for port in active_ports:
           if port not in gamestate.players:

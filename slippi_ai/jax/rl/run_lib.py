@@ -18,7 +18,7 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
-from slippi_ai import observations
+from slippi_ai import observations, controller_nerfs as execution_lib
 from slippi_ai import (
     dolphin as dolphin_lib,
     eval_lib,
@@ -169,6 +169,7 @@ class Config:
   actor: ActorConfig = field(ActorConfig)
   agent: AgentConfig = field(AgentConfig)
   opponent: OpponentConfig = field(OpponentConfig)
+  controller_nerfs: execution_lib.Override = field(execution_lib.Override)
 
   # One of these must be set.
   teacher: tp.Optional[str] = None
@@ -428,6 +429,8 @@ def run(config: Config):
     step = 0
   else:
     raise ValueError('Must pass exactly one of "teacher" and "restore".')
+
+  rl_state = execution_lib.configure_training(rl_state, config.controller_nerfs)
 
   if not restore_path and config.value_function:
     vf_state = jax_saving.load_state_from_disk(config.value_function)

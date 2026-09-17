@@ -74,6 +74,11 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     ) -> tuple[SampleOutputs[ControllerType], policies.RecurrentState]:
       # Note: sample outputs are discretized by the controller_head.
       game, needs_reset, *forced = state_and_reset
+      if len(forced) == 4:
+        previous, previous_mask = forced[2:]
+        prev_action = jax.tree.map(
+            lambda old, recorded: jnp.where(previous_mask, recorded, old),
+            prev_action, previous)
       state_action = StateAction(
           state=game,
           action=prev_action,
@@ -82,7 +87,7 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       output, hidden = policy.sample(
           rngs, state_action, prev_state, needs_reset, **sample_kwargs)
       if forced:
-        controller, mask = forced
+        controller, mask = forced[:2]
         output = output._replace(controller_state=jax.tree.map(
             lambda chosen, recorded: jnp.where(mask, recorded, chosen),
             output.controller_state, controller))
@@ -253,7 +258,7 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     name_codes = np.array(name_codes, copy=True)
     # Keep hidden state and _prev_controller on device.
     multi_sample_fn = self._jitted_multi_sample if self._compile else self._multi_sample
-    if self._compile and len(states_and_resets) == 4:
+    if self._compile and len(states_and_resets) > 2:
       multi_sample_fn = self._jitted_recorded_sample
     sample_outputs, self._hidden_state = multi_sample_fn(
         states_and_resets, name_codes, self._prev_controller, self._hidden_state)

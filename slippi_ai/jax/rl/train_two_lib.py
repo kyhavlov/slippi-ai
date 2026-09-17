@@ -12,6 +12,7 @@ import numpy as np
 from flax import nnx
 
 from slippi_ai import (
+    controller_nerfs as execution_lib,
     observations,
     dolphin as dolphin_lib,
     eval_lib,
@@ -48,6 +49,7 @@ class RuntimeConfig:
 
 @dataclasses.dataclass
 class AgentConfig:
+  controller_nerfs: execution_lib.Override = field(execution_lib.Override)
   teacher: tp.Optional[str] = None
   name: list[str] = field(lambda: [nametags.DEFAULT_NAME])
   # Character to play. If None, inferred from the teacher checkpoint (only
@@ -158,8 +160,9 @@ class AgentManager:
 
     teacher_config_dict = jax_saving.upgrade_config(teacher_state['config'])
 
+    rl_state = execution_lib.configure_training(rl_state, agent_config.controller_nerfs)
     self.to_save = {
-        'config': teacher_state['config'],
+        'config': rl_state['config'],
         'name_map': teacher_state['name_map'],
         AGENT_CONFIG_KEY: dataclasses.asdict(agent_config),
     }
