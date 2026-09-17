@@ -16,6 +16,19 @@ from slippi_ai.discordbot.domain import DelayPlan
 from slippi_ai.discordbot.model_catalog import ModelCatalog
 
 
+@ray.remote(num_cpus=1, max_calls=1)
+def _check_session_imports() -> dict[str, str]:
+    # Session dependencies must work in Ray's environment before Discord login.
+    from melee_sim import reward
+    from slippi_ai.discordbot.session import runtime
+
+    return {
+        'name': 'session_worker_imports',
+        'runtime': runtime.__file__,
+        'native_reward': reward.__file__,
+    }
+
+
 def _check_writable(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     descriptor, path = tempfile.mkstemp(prefix='.discordbot-preflight-', dir=directory)
@@ -27,7 +40,7 @@ def run_preflight(
     config: ServiceConfig,
     catalog: ModelCatalog,
 ) -> dict[str, Any]:
-    checks = []
+    checks = [ray.get(_check_session_imports.remote(), timeout=60)]
 
     if not config.dolphin.path.is_file():
         raise ValueError(f'Dolphin executable does not exist: {config.dolphin.path}')

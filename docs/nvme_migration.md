@@ -115,6 +115,20 @@ also retain the same pre-existing pip metadata warning: `tf-keras` 2.19 declares
 TensorFlow <2.20 while the installed TensorFlow is the custom 2.20 development
 build. The functional checks above pass without replacing that build.
 
+The September 10 Discordbot repair corrected the NVMe venv's editable
+`melee-sim-light` install from `melee-sim-light-alt` to the canonical checkout:
+
+```bash
+cd /mnt/nvme-data/slippi-ai
+.venv/bin/python -m pip install --no-deps --no-build-isolation \
+  -e ~/git/melee-sim-light-decomp
+```
+
+The old package lacked `melee_sim.reward`: the service could log into Discord
+and load its default model, but every session's Ray actor failed to import.
+Preflight now imports the session runtime in a Ray worker before Discord login.
+Check that deployment path as well as model inference after moving an install.
+
 Audit scripts, package inventories, checksum results, relocation manifest, and
 validation logs are on training-host at `~/slippi-ai-migration-20260909/`.
 `validation_results.json` records final checkpoint/counter checks. Disposable

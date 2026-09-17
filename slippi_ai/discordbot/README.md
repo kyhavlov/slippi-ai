@@ -27,7 +27,8 @@ export DISCORD_BOT_TOKEN='...'
 ./slippi_ai/discordbot/start_discordbot.sh
 ```
 
-The preflight validates every checkpoint's metadata, model delay plan, GPU
+The preflight imports the session runtime in a Ray worker and validates every
+checkpoint's metadata, model delay plan, GPU
 availability, Dolphin and ISO paths, bot identities, UDP allocation, writable
 directories, and token presence. It does not start a model host, compile a
 model, log in to Discord, or begin Dolphin matchmaking.
