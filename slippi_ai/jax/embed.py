@@ -524,7 +524,7 @@ def _items_type(value: ItemsType | enum.Enum | str) -> ItemsType:
 
 @dataclasses.dataclass
 class ItemsConfig:
-  type: ItemsType | str = ItemsType.SKIP
+  type: ItemsType = ItemsType.SKIP
   mlp_sizes: tuple[int, ...] = (128, 32)
 
 class MLPWrapper(nnx.Module, Embedding[In, Out]):

@@ -333,7 +333,7 @@ class DataTest(unittest.TestCase):
                                  if i not in (info.main_player_index, info.teammate_index))
       self.assertEqual(info.opponent_order, expected_opponents)
 
-  def test_replays_from_meta_respects_allowed_main_player_indices(self):
+  def test_replays_from_meta_ignores_old_preprocessing_perspective_mask(self):
     players_meta = [
         dict(port=0, character=1, type=0, name_tag='',
              netplay=dict(name='Enzyme', code='ENZYME#0', suid=''), team=0),
@@ -383,9 +383,8 @@ class DataTest(unittest.TestCase):
 
       replays = data.replays_from_meta(cfg)
 
-    self.assertEqual(len(replays), 1)
-    self.assertEqual(replays[0].main_player_index, 1)
-    self.assertEqual(replays[0].main_player_name, 'TEMP#0')
+    self.assertEqual(len(replays), 4)
+    self.assertEqual({info.main_player_index for info in replays}, {0, 1, 2, 3})
 
   def test_replays_from_meta_prefers_hashed_layout(self):
     md5 = 'abcdef0123456789abcdef0123456789'
@@ -427,6 +426,7 @@ class DataTest(unittest.TestCase):
           meta_path=str(meta_path),
           allowed_characters='all',
           allowed_opponents='all',
+          swap=False,
       )
 
       replays = data.replays_from_meta(cfg)
@@ -462,8 +462,6 @@ class DataTest(unittest.TestCase):
 
       make_local_dataset.build_meta(
           root,
-          doubles_only=False,
-          winner_only=False,
           make_tar=False,
           quiet=True,
       )
@@ -507,7 +505,7 @@ class DataTest(unittest.TestCase):
                                    if i not in (info.main_player_index, info.teammate_index))
         self.assertEqual(info.opponent_order, expected_opponents)
 
-  def test_build_meta_selects_singles_blacklist_and_doubles_whitelist(self):
+  def test_build_meta_publishes_every_player_and_il_applies_inclusion_files(self):
     kept_doubles_row = dict(
         name='kept.slp',
         slp_md5='facefeed',
@@ -590,52 +588,39 @@ class DataTest(unittest.TestCase):
 
       stdout = io.StringIO()
       with contextlib.redirect_stdout(stdout):
-        rows = make_local_dataset.build_meta(
-            root,
-            doubles_only=False,
-            winner_only=False,
-            make_tar=False,
-            doubles_whitelist_file=str(doubles_whitelist_path),
-            singles_blacklist_file=str(singles_blacklist_path),
-            quiet=False,
-        )
+        rows = make_local_dataset.build_meta(root, make_tar=False, quiet=False)
 
-      self.assertEqual(len(rows), 2)
-      by_md5 = {row['slp_md5']: row for row in rows}
-      self.assertEqual(
-          by_md5[kept_doubles_row['slp_md5']]['allowed_main_player_indices'],
-          [0, 1])
-      self.assertEqual(
-          by_md5[singles_row['slp_md5']]['allowed_main_player_indices'],
-          [1])
-
-      meta_rows = list(metadata_db.read_dataset(root / metadata_db.FILENAME))
-      self.assertEqual(len(meta_rows), 2)
-
-      output = stdout.getvalue()
-      self.assertIn('Selected main-player replay counts:', output)
-      self.assertIn('Enzyme: 1', output)
-      self.assertIn('Tempo: 2', output)
-      self.assertIn('MissingPlayer: 0', output)
-      self.assertNotIn('Platinum Player', output)
-      self.assertNotIn('OpponentA', output)
-      self.assertNotIn('OpponentB', output)
-      self.assertNotIn('Someone', output)
-      self.assertNotIn('Else', output)
+      self.assertEqual(len(rows), 3)
+      self.assertTrue(all('allowed_main_player_indices' not in row for row in rows))
+      self.assertEqual(len(list(metadata_db.read_dataset(root / metadata_db.FILENAME))), 3)
+      replays = data.replays_from_meta(data.DatasetConfig(
+          data_dir=str(parsed_dir), meta_path=str(root / metadata_db.FILENAME),
+          singles_blacklist=str(singles_blacklist_path),
+          doubles_whitelist=str(doubles_whitelist_path)))
+      self.assertEqual(len(replays), 6)
+      self.assertEqual({info.meta.slp_md5 for info in replays},
+                       {kept_doubles_row['slp_md5'], singles_row['slp_md5']})
+      self.assertEqual({info.main_player_name for info in replays}, {'ENZYME#0', 'TEMP#0'})
+      self.assertIn('Platinum Player', stdout.getvalue())
+      self.assertIn('no player filters applied', stdout.getvalue())
 
   def test_train_test_split_is_deterministic(self):
-    cfg = data.DatasetConfig(
-        data_dir=str(paths.TOY_DATA_DIR),
-        meta_path=str(paths.TOY_META_PATH),
-        test_ratio=0.5,
-        seed=123,
-    )
-
-    train_a, test_a = data.train_test_split(cfg)
-    train_b, test_b = data.train_test_split(cfg)
-
-    self.assertEqual(train_a, train_b)
-    self.assertEqual(test_a, test_b)
+    with open(paths.TOY_META_PATH) as f:
+      template = json.load(f)[0]
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      rows = [dict(template, slp_md5=f'{index:032x}') for index in range(4)]
+      for row in rows:
+        pathlib.Path(file_layout.ensure_parquet_directory(root, row['slp_md5'])).touch()
+      meta = root / 'meta.json'
+      meta.write_text(json.dumps(rows))
+      cfg = data.DatasetConfig(data_dir=str(root), meta_path=str(meta), test_ratio=.5, seed=123)
+      train_a, test_a = data.train_test_split(cfg)
+      train_b, test_b = data.train_test_split(cfg)
+      self.assertEqual(train_a, train_b)
+      self.assertEqual(test_a, test_b)
+      self.assertFalse({info.meta.slp_md5 for info in train_a} &
+                       {info.meta.slp_md5 for info in test_a})
 
   def _meta_from_slp(self, source: pathlib.Path, parse_result: dict) -> dict:
     game = peppi_py.read_slippi(str(source))

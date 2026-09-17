@@ -210,52 +210,12 @@ def _get_loss(stats: dict):
   return stats['total_loss'].numpy().mean()
 
 def _parse_name_whitelist(name_whitelist: str) -> list[str]:
-  names = []
-  seen = set()
-  for raw_name in name_whitelist.split(','):
-    raw_name = raw_name.strip()
-    if not raw_name:
-      continue
-    name = nametags.normalize_name(raw_name)
-    if name in seen:
-      continue
-    names.append(name)
-    seen.add(name)
-  return names
+  return nametags.parse_name_whitelist(name_whitelist)
 
 
-def _add_name_group_aliases(name_map: dict[str, int]) -> dict[str, int]:
-  # Bake in name groups from nametags.py.
-  for first, *rest in nametags.name_groups:
-    if first not in name_map:
-      continue
-    for name in rest:
-      name_map[name] = name_map[first]
-  return name_map
-
-
-def create_name_map(
-    replays: list[data_lib.ReplayInfo],
-    max_names: int,
-    name_whitelist: str = '',
-) -> dict[str, int]:
-  whitelisted_names = _parse_name_whitelist(name_whitelist)
-  if whitelisted_names:
-    name_map = {name: i for i, name in enumerate(whitelisted_names)}
-    return _add_name_group_aliases(name_map)
-
-  name_map = {}
-  name_counts = collections.Counter()
-
-  normalized_names = [
-      nametags.normalize_name(replay.main_player.name)
-      for replay in replays]
-  name_counts.update(normalized_names)
-
-  for i, (name, _) in enumerate(name_counts.most_common(max_names)):
-    name_map[name] = i
-
-  return _add_name_group_aliases(name_map)
+def create_name_map(replays, max_names, name_whitelist=''):
+  return nametags.create_name_map(
+      (replay.main_player_name for replay in replays), max_names, name_whitelist)
 
 
 def _summarize_replays_by_name(

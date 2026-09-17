@@ -1,6 +1,7 @@
 """Track known player nametags and connect codes."""
 
-from typing import Optional
+import collections
+from typing import Iterable, Optional
 import melee
 from melee import Character
 
@@ -100,7 +101,37 @@ for first, *rest in name_groups:
     name_map[name] = first
 
 def normalize_name(name):
+  name = name.replace('＃', '#')
   return name_map.get(name, name)
+
+
+def normalize_player_names(names: Optional[Iterable[str]]) -> Optional[set[str]]:
+  if names is None:
+    return None
+  return {normalize_name(name.strip()) for name in names if name.strip()}
+
+
+def load_player_names_file(path: Optional[str]) -> Optional[set[str]]:
+  if not path:
+    return None
+  with open(path) as f:
+    return normalize_player_names(
+        line for line in f if line.strip() and not line.strip().startswith('#'))
+
+
+def selected_main_player_indices(
+    row: dict, *, singles_blacklist: Optional[set[str]],
+    doubles_whitelist: Optional[set[str]],
+) -> list[int]:
+  names = doubles_whitelist if row.get('is_teams') else singles_blacklist
+  if names is None:
+    return list(range(len(row['players'])))
+  matching = []
+  for i, player in enumerate(row['players']):
+    name = normalize_name(name_from_metadata(player, raw=row.get('raw')))
+    if (name in names) == bool(row.get('is_teams')):
+      matching.append(i)
+  return matching
 
 def max_name_code(name_map: dict[str, int]) -> int:
   return (max(name_map.values()) + 1) if name_map else 0
@@ -112,18 +143,52 @@ def name_encoder(name_map: dict[str, int]):
     return name_map.get(normalize_name(name), missing_name_code)
   return encode_name
 
-BANNED_NAMES = {
-    #'Mang0',  # Has asked not to be included in AI training
-    'Phillip AI',  # This is us!
-    'Nocki',
-    'Zuijin',
-    'Mino',
-}
-for name in BANNED_NAMES:
-  assert name in name_map.values(), name
-
-def is_banned_name(name: str) -> bool:
-  return normalize_name(name) in BANNED_NAMES
-
 for name, _ in PLAYER_MAINS:
   assert name in name_map.values(), name
+
+def parse_name_whitelist(name_whitelist: str) -> list[str]:
+  names = []
+  seen = set()
+  for raw_name in name_whitelist.split(','):
+    raw_name = raw_name.strip()
+    if not raw_name:
+      continue
+    name = normalize_name(raw_name)
+    if name in seen:
+      continue
+    names.append(name)
+    seen.add(name)
+  return names
+
+
+def add_name_group_aliases(name_map: dict[str, int]) -> dict[str, int]:
+  # Aliases share the canonical name code.
+  for first, *rest in name_groups:
+    if first not in name_map:
+      continue
+    for name in rest:
+      name_map[name] = name_map[first]
+  return name_map
+
+
+def create_name_map(
+    names: Iterable[str],
+    max_names: int,
+    name_whitelist: str = '',
+) -> dict[str, int]:
+  whitelisted_names = parse_name_whitelist(name_whitelist)
+  if whitelisted_names:
+    name_map = {name: i for i, name in enumerate(whitelisted_names)}
+    return add_name_group_aliases(name_map)
+
+  name_map = {}
+  name_counts = collections.Counter()
+
+  normalized_names = [
+      normalize_name(name) for name in names]
+  name_counts.update(normalized_names)
+
+  for i, (name, _) in enumerate(name_counts.most_common(max_names)):
+    name_map[name] = i
+
+  return add_name_group_aliases(name_map)

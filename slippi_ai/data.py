@@ -10,6 +10,7 @@ import queue
 import random
 import threading
 import time
+import types
 from concurrent import futures
 from typing import (
     Any, Callable, Iterable, List, Optional, Set, Tuple, Iterator, NamedTuple,
@@ -82,6 +83,7 @@ class ReplayInfo(NamedTuple):
   main_player_name: str
   meta: Union[ReplayMeta, Tuple[()]] = ()
   opponent_order: Tuple[int, int] = (2, 3)
+  outcome: float = -1.0  # Team win/loss from this perspective; -1 means unknown.
 
   @property
   def main_player(self) -> PlayerMeta:
@@ -123,6 +125,7 @@ class Frames(NamedTuple, Generic[S, ActionT]):
   is_resetting: bool
   # The reward will have length one less than the states and actions.
   reward: np.float32
+  outcome: Any = ()  # Optional IL labels; never part of StateAction.
 
 class Batch(NamedTuple, Generic[S]):
   frames: Frames
@@ -373,27 +376,35 @@ class DatasetConfig:
   swap: bool = True  # yield both p2/p3 opponent permutations
   seed: int = 0
   include2v2: bool = True
+  singles_blacklist: Optional[str] = None
+  doubles_whitelist: Optional[str] = None
+
+def is_supported_replay_layout(row: dict) -> bool:
+  players = row['players']
+  if not row.get('is_teams'):
+    return len(players) == 2
+  teams = collections.Counter(player.get('team') for player in players)
+  return len(players) == 4 and None not in teams and sorted(teams.values()) == [2, 2]
 
 def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
   replays = []
 
-  meta_rows = metadata_db.read_dataset(config.meta_path)
+  meta_rows = metadata_db.read_training_metadata(config.meta_path)
 
   allowed_characters = _charset(chars_from_string(config.allowed_characters))
   allowed_opponents = _charset(chars_from_string(config.allowed_opponents))
-
-  banned_counts = collections.Counter()
+  singles_blacklist = nametags.load_player_names_file(config.singles_blacklist)
+  doubles_whitelist = nametags.load_player_names_file(config.doubles_whitelist)
 
   invalid_team_id_count = 0
 
   for row in meta_rows:
+    if not is_supported_replay_layout(row):
+      continue
     replay_meta = ReplayMeta.from_metadata(row)
     replay_path = file_layout.resolve_parquet_path(config.data_dir, replay_meta.slp_md5)
-    allowed_main_player_indices = row.get('allowed_main_player_indices')
-    if allowed_main_player_indices is not None:
-      allowed_main_player_indices = {
-          int(i) for i in allowed_main_player_indices
-      }
+    allowed_main_player_indices = set(nametags.selected_main_player_indices(
+        row, singles_blacklist=singles_blacklist, doubles_whitelist=doubles_whitelist))
 
     # for singles games, generate two replays (one for each player). 
     # each replay will have the self player as p0 and the opponent randomized
@@ -404,8 +415,7 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
       # Promote each player to the p0 slot while keeping teammate empty (p1) and
       # the opponent in the remaining visible slot after swapping.
       for player_index, player in enumerate(players):
-        if (allowed_main_player_indices is not None and
-            player_index not in allowed_main_player_indices):
+        if player_index not in allowed_main_player_indices:
           continue
 
         opponent = players[1 - player_index]
@@ -414,10 +424,6 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
           continue
 
         if opponent.character not in allowed_opponents:
-          continue
-
-        if nametags.is_banned_name(player.name):
-          banned_counts[player.name] += 1
           continue
 
         empty_player = PlayerMeta(character=0, name='', team=0)
@@ -462,14 +468,14 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
               main_player_name=player.name,
               meta=meta,
               opponent_order=order,
+              outcome=(-1.0 if row.get('winner') is None else float(row['winner'] == player_index)),
           ))
 
       continue
 
     # append a replay for each player index
     for player_index in range(4):
-      if (allowed_main_player_indices is not None and
-          player_index not in allowed_main_player_indices):
+      if player_index not in allowed_main_player_indices:
         continue
 
       players = [replay_meta.p0, replay_meta.p1, replay_meta.p2, replay_meta.p3]
@@ -480,20 +486,6 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
       # check whether any of the other characters are not allowed
       if any(p.character not in allowed_opponents for i, p in enumerate(players) if i != player_index):
         continue
-
-      if nametags.is_banned_name(players[player_index].name):
-        banned_counts[players[player_index].name] += 1
-        continue
-
-      # make sure the player+character combo is in REQUIRED_PLAYERS
-      '''is_required_player = False
-      for codes, character in nametags.REQUIRED_PLAYERS:
-        if players[player_index].name in codes and players[player_index].character == character.value:
-          is_required_player = True
-          break
-
-      if not is_required_player:
-        continue'''
 
       team_id = players[player_index].team
       # find teammate index
@@ -509,6 +501,7 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
             players[player_index].name,
             replay_meta,
             other_ports,
+            outcome=(-1.0 if row.get('winner') is None else float(row['winner'] == team_id)),
         )
         replays.append(info)
         if config.swap:
@@ -521,7 +514,6 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
       #print("added replay", row['name'], player_index, players[player_index].name, players[player_index].character, teammate_index)
 
   #print("invalid team id game count (3v1?): ", invalid_team_id_count)
-  #print('Banned names:', banned_counts)
 
   return replays
 
@@ -723,7 +715,6 @@ class DataSource:
     self.replay_counter = 0
     self._latest_epoch = 0.0
     self._using_queue = replay_queue is not None
-    self._total_replays = len(self.replays)
     if replay_queue is not None:
       replays_iter: Iterator[ReplayInfo] = _QueueReplayIterator(self, replay_queue)
     else:
@@ -810,7 +801,7 @@ class DataSource:
       futures_list = [self._executor.submit(m.grab_chunk) for m in self.managers]
       chunks = [future.result() for future in futures_list]
     batch: Batch = self.process_batch(chunks)
-    if self._using_queue and self._total_replays > 0:
+    if self._using_queue:
       epoch = self._latest_epoch
     else:
       epoch = self.replay_counter / max(1, len(self.replays))
@@ -836,14 +827,17 @@ def produce_batches(
     batch_queue,
     task_queue,
 ):
-  data_source = DataSource(replay_queue=task_queue, **data_source_kwargs)
+  data_source = None
   try:
+    data_source = DataSource(replay_queue=task_queue, **data_source_kwargs)
     while True:
       batch_epoch = next(data_source)
       batch_queue.put((process_id, *batch_epoch))
   except StopIteration:
     pass
   finally:
+    if data_source is not None:
+      data_source.close()
     batch_queue.put((process_id, None, None))
 
 
@@ -876,20 +870,19 @@ class DataSourceMP:
     if not self._all_replays:
       raise ValueError('DataSourceMP requires a non-empty replay list.')
 
-    self.batch_queue = mp.Queue(buffer)
+    context = mp.get_context('spawn')
+    self._batch_queues = []
     task_buffer = max(1, buffer * len(shard_sizes) * 2)
-    self.task_queue = mp.Queue(task_buffer)
+    self.task_queue = context.Queue(task_buffer)
     self._processes: list[mp.Process] = []
     self._process_sizes: dict[int, int] = {}
     self._closed = False
     self._global_batch_counter = 0
-    self._pending: dict[int, list[Tuple[Batch, float]]] = {}
     self._scheduler_stop = threading.Event()
     self._balance_characters = kwargs.get('balance_characters', False)
     self._balance_singles_doubles = kwargs.get('balance_singles_doubles', False)
     self._character_balance_ratio = max(
         0.0, min(kwargs.get('character_balance_ratio', 0.5), 1.0))
-    self._epoch_base = 0.0
     self._total_replays = len(self._all_replays)
     self._replay_sampler = _ReplaySampler(
         self._all_replays,
@@ -899,19 +892,25 @@ class DataSourceMP:
     )
     self._scheduler_iter = self._replay_sampler.iterator()
 
-    replays = kwargs.get('replays', None)
-    num_shards = len(shard_sizes)
+    logging.info('Starting %d replay workers; retaining %d replay views in the parent',
+                 len(shard_sizes), self._total_replays)
+    spawn_start = time.perf_counter()
     for idx, shard_size in enumerate(shard_sizes):
       proc_kwargs = dict(kwargs)
       proc_kwargs['batch_size'] = shard_size
-      if replays is not None:
-        proc_kwargs['replays'] = replays
-      process = mp.Process(
+      # Queue-fed workers need only their assigned tasks, never the catalog.
+      proc_kwargs['replays'] = []
+      batch_queue = context.Queue(buffer)
+      self._batch_queues.append(batch_queue)
+      process = context.Process(
           target=produce_batches,
-          args=(idx, proc_kwargs, self.batch_queue, self.task_queue))
+          args=(idx, proc_kwargs, batch_queue, self.task_queue))
       process.start()
       self._processes.append(process)
       self._process_sizes[idx] = shard_size
+
+    logging.info('Spawned %d replay workers in %.2fs',
+                 len(self._processes), time.perf_counter() - spawn_start)
 
     if not self._processes:
       raise ValueError('Failed to start any data loader processes.')
@@ -928,40 +927,21 @@ class DataSourceMP:
   def __next__(self) -> Tuple[Batch, float]:
     micro_batches: list[Batch] = []
     weighted_epochs = 0.0
-    total = 0
-    seen_processes: set[int] = set()
-
+    # A worker owns the same recurrent-state lanes for its entire lifetime.
     for proc_id, shard_size in self._process_sizes.items():
-      pending = self._pending.get(proc_id, [])
-      if pending:
-        batch, epoch = pending.pop(0)
-        micro_batches.append(batch)
-        weighted_epochs += epoch * shard_size
-        total += shard_size
-        seen_processes.add(proc_id)
-        if not pending:
-          self._pending.pop(proc_id, None)
-
-    while total < self.batch_size:
-      proc_id, batch, epoch = self.batch_queue.get()
-      if proc_id not in self._process_sizes:
-        continue
-      if batch is None:
-        continue
-      shard_size = self._process_sizes[proc_id]
-      actual_size = batch.frames.state_action.state.stage.shape[0]
-      if actual_size != shard_size:
+      while True:
+        try:
+          result_id, batch, epoch = self._batch_queues[proc_id].get(timeout=0.5)
+          break
+        except queue.Empty:
+          if self._closed or not self._processes[proc_id].is_alive():
+            raise RuntimeError(f'Data loader worker {proc_id} stopped before producing a batch')
+      if result_id != proc_id or batch is None:
+        raise RuntimeError(f'Data loader worker {proc_id} stopped or returned an invalid batch')
+      if batch.frames.state_action.state.stage.shape[0] != shard_size:
         raise ValueError('Unexpected micro batch size from loader process.')
-      if total + shard_size > self.batch_size:
-        self._pending.setdefault(proc_id, []).append((batch, epoch))
-        continue
       micro_batches.append(batch)
       weighted_epochs += epoch * shard_size
-      total += shard_size
-      seen_processes.add(proc_id)
-
-    if total != self.batch_size:
-      raise ValueError('Aggregated batch size mismatch.')
 
     combined_batch: Batch = utils.concat_nest_nt(micro_batches)
     self._global_batch_counter += 1
@@ -972,28 +952,16 @@ class DataSourceMP:
     return combined_batch, combined_epoch
 
   def _scheduler_loop(self):
-    while not self._scheduler_stop.is_set():
-      epoch_replays = self._build_epoch_replays()
-      if not epoch_replays:
-        time.sleep(0.1)
-        continue
-      epoch_start = self._epoch_base
-      total = len(epoch_replays)
-      for idx, replay in enumerate(epoch_replays, start=1):
-        if self._scheduler_stop.is_set():
+    for index in itertools.count(1):
+      if self._scheduler_stop.is_set():
+        return
+      task = ReplayTask(next(self._scheduler_iter), index / self._total_replays)
+      while not self._scheduler_stop.is_set():
+        try:
+          self.task_queue.put(task, timeout=0.1)
           break
-        progress = epoch_start + idx / total
-        task = ReplayTask(replay, progress)
-        while not self._scheduler_stop.is_set():
-          try:
-            self.task_queue.put(task, timeout=0.1)
-            break
-          except queue.Full:
-            continue
-      self._epoch_base += 1.0
-
-  def _build_epoch_replays(self) -> list[ReplayInfo]:
-    return [next(self._scheduler_iter) for _ in range(self._total_replays)]
+        except queue.Full:
+          continue
 
   def close(self):
     if self._closed:
@@ -1002,29 +970,14 @@ class DataSourceMP:
     self._scheduler_stop.set()
     if hasattr(self, '_scheduler_thread') and self._scheduler_thread.is_alive():
       self._scheduler_thread.join(timeout=0.1)
-    try:
-      while True:
-        self.batch_queue.get_nowait()
-    except queue.Empty:
-      pass
-    finally:
-      self.batch_queue.close()
-    try:
-      while True:
-        self.task_queue.get_nowait()
-    except queue.Empty:
-      pass
-    finally:
-      for _ in range(self.batch_size * 2):
-        try:
-          self.task_queue.put_nowait(None)
-        except queue.Full:
-          break
-      self.task_queue.close()
     for process in self._processes:
       if process.is_alive():
         process.terminate()
       process.join()
+    for pending_queue in [*self._batch_queues, self.task_queue]:
+      pending_queue.cancel_join_thread()
+      pending_queue.close()
+    atexit.unregister(self.close)
 
   def __del__(self):
     try:
@@ -1119,18 +1072,26 @@ class PrefetchDataIterator:
         target=self._run, name='prefetch-data', daemon=True)
     self._worker.start()
 
+  def _put(self, item):
+    while not self._stop_event.is_set():
+      try:
+        self._queue.put(item, timeout=0.1)
+        return
+      except queue.Full:
+        continue
+
   def _run(self):
     try:
       while not self._stop_event.is_set():
-        item = next(self._iterator)
-        self._queue.put(item)
+        self._put(next(self._iterator))
     except StopIteration:
-      self._stop_event.set()
-      self._queue.put(self._sentinel)
+      self._put(self._sentinel)
     except Exception as exc:
-      self._stop_event.set()
       self._error = exc
-      self._queue.put(self._sentinel)
+      self._put(self._sentinel)
+    finally:
+      if hasattr(self._iterator, 'close'):
+        self._iterator.close()
 
   def __iter__(self):
     return self
@@ -1152,13 +1113,12 @@ class PrefetchDataIterator:
       self._queue.put_nowait(self._sentinel)
     except queue.Full:
       pass
-    if hasattr(self._iterator, 'close'):
-      try:
-        self._iterator.close()
-      except Exception:
-        pass
+    # Closing a source unblocks a pending read. A generator must instead be
+    # closed by its owning thread after next() returns.
+    if not isinstance(self._iterator, types.GeneratorType) and hasattr(self._iterator, 'close'):
+      self._iterator.close()
     if self._worker.is_alive():
-      self._worker.join(timeout=0.1)
+      self._worker.join(timeout=1)
 
   def __del__(self):
     try:

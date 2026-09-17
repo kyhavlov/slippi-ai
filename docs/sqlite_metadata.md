@@ -1,8 +1,8 @@
 # Local replay catalog
 
 New parsing runs write `metadata.sqlite` alongside `Raw/` and `Parsed/`.
-The database holds archive progress, replay metadata, and the selected training
-set. Frame data retains the existing sharded Parquet representation, including
+The database holds archive progress, complete replay metadata, and a legacy
+selection/export table. IL reads the full eligible catalog directly. Frame data retains the existing sharded Parquet representation, including
 its optional outer zlib compression. No observation fields were added.
 
 ## Parse and select
@@ -16,9 +16,7 @@ python scripts/with_discord_priority.py -- \
   python -m slippi_db.parse_local --root=data/pretraining_20260909 --threads=32
 python scripts/with_discord_priority.py -- \
   python -m slippi_db.scripts.make_local_dataset \
-  --root=data/pretraining_20260909 --doubles_only=False --winner_only=False \
-  --singles_blacklist=scripts/singles_blacklist.txt \
-  --doubles_whitelist=scripts/doubles_whitelist.txt
+  --root=data/pretraining_20260909
 ```
 
 Use the same wrapper for long CPU preprocessing jobs; an unavailable activity
@@ -37,12 +35,29 @@ Existing JSON metadata remains readable. New selection writes only the database;
 exports JSON because the portable dataset format expects it. Old exported JSON
 is a snapshot and does not automatically track later database updates.
 
-Selection still applies the existing name normalization, character exclusions,
-singles blacklist, and doubles whitelist. The whitelist permits player
-perspectives, not every player in an admitted game. `--winner_only=False`
-retains unresolved games for action imitation; an outcome objective must ignore
-null outcomes. A missing selected Parquet file fails selection rather than
-publishing broken references.
+Preprocessing attempts all replay inputs without consulting any name whitelist
+or blacklist. Its existing format and basic game-quality checks tag records
+with `is_training`. `make_local_dataset` publishes all eligible records, both
+modes and unresolved outcomes, without player filters or saved perspective masks.
+An outcome objective must ignore null outcomes. Missing eligible Parquet files
+fail publication rather than publishing broken references.
+
+IL reads the full eligible SQLite catalog directly, ignoring its legacy
+`dataset` selection table. Select identities and characters at training time:
+
+```text
+config.dataset.singles_blacklist=scripts/singles_blacklist.txt
+config.dataset.doubles_whitelist=scripts/doubles_whitelist.txt
+config.dataset.allowed_characters=fox,falco,sheik,marth
+```
+
+The doubles whitelist permits only matching main-player perspectives, not every
+player in an admitted game. Singles blacklist matches exclude only that player's
+perspective. Names and connect codes use the existing alias normalization. There
+is no separate hard-coded name-ban layer. File edits take effect on the next IL
+load without preprocessing or rebuilding a selection. Old exported JSON can
+only provide games present in that snapshot; its saved perspective masks are
+ignored by IL.
 
 ## Resume and migration
 
@@ -159,8 +174,9 @@ JSON reports: known aliases merge, unrecognized codes remain codes, and names
 without codes retain the existing netplay-name/offline-tag fallbacks. Use
 `--scope eligible` to restrict
 breakdowns to training-eligible games or `--scope selected` for dataset selection
-and its allowed player indices. Selected coverage precedes the training loader's
-additional global name bans. `--top 0` prints every player name in each mode.
+and its allowed player indices. The selected scope describes the legacy export table and does not define the
+current IL input. IL reads the full eligible catalog and applies its own
+character and inclusion-file settings; use the run-specific dry run below. `--top 0` prints every player name in each mode.
 `--top-characters N` controls the per-player character columns (default 3, 0
 hides them). Each cell shows `CHARACTER (appearances)`. Catalog totals
 always describe the whole database so failures and selection coverage stay visible.
@@ -172,3 +188,9 @@ therefore contribute one replay and two appearances to Fox. Groups overlap,
 so their replay counts should not be summed to get the dataset size. Unidentified
 players share an `(unknown)` row; ranked labels such as “Master Player” remain
 aggregate labels. Fullwidth `＃` is normalized to `#` by the existing naming code.
+
+For a report of actual training selection and balancing, use the JAX imitation
+entrypoint with `--dry_run=True` on training-host. Unlike the
+catalog summary, it applies the run's character filters, current inclusion
+files, whole-game train/test split, and production replay sampler. See
+[the dry-run instructions](imitation_training.md#dataset-selection-and-dry-run).

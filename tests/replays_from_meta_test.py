@@ -18,8 +18,10 @@ class ReplaysFromMetaTest(unittest.TestCase):
 
   def test_doubles_swap_includes_both_opponent_orders(self):
     meta_rows = [{
+        'is_teams': True,
         'raw': 'Players/Test/replay.slp',
         'stage': 2,
+        'winner': 1,
         'slp_md5': '0' * 31 + 'a',
         'players': [
             _player(2, 'AAA#111', 0),
@@ -43,6 +45,9 @@ class ReplaysFromMetaTest(unittest.TestCase):
     self.assertEqual(4, len(base_replays))
     self.assertEqual(8, len(swap_replays))
 
+    for info in swap_replays:
+      self.assertEqual(info.outcome, float(info.main_player_index >= 2))
+
     by_main = {}
     for info in swap_replays:
       by_main.setdefault(info.main_player_index, set()).add(info.opponent_order)
@@ -56,6 +61,7 @@ class ReplaysFromMetaTest(unittest.TestCase):
     meta_rows = [{
         'raw': 'Players/Test/replay.slp',
         'stage': 2,
+        'winner': 1,
         'slp_md5': '0' * 31 + 'a',
         'players': [
             _player(2, 'AAA#111', 0),
@@ -77,6 +83,9 @@ class ReplaysFromMetaTest(unittest.TestCase):
     self.assertEqual(2, len(base_replays))
     self.assertEqual(4, len(swap_replays))
 
+    for info in swap_replays:
+      self.assertEqual(info.outcome, float(info.main_player_index >= 2))
+
     by_main = {}
     for info in swap_replays:
       by_main.setdefault(info.main_player_index, set()).add(info.opponent_order)
@@ -89,4 +98,3 @@ class ReplaysFromMetaTest(unittest.TestCase):
 
 if __name__ == '__main__':
   unittest.main(failfast=True)
-

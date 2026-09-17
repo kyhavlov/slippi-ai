@@ -1,3 +1,4 @@
+import collections.abc
 import enum
 import dataclasses
 import typing as tp
@@ -34,7 +35,7 @@ def get_leaf_flag(field_type: type, default: tp.Any) -> tp.Optional[ff.Item]:
     return item_constructor(default)
 
   origin = tp.get_origin(field_type)
-  if origin in (list, tuple):
+  if origin in (list, tuple, collections.abc.Sequence):
     (elem_type, *rest) = tp.get_args(field_type)
     if rest not in ([], [Ellipsis]):
       logging.warn(f'Unsupported sequence field of type {field_type}')
@@ -112,7 +113,9 @@ def get_flags_from_dataclass(cls: type) -> tree.Structure[ff.Item]:
 
   for field in dataclasses.fields(cls):
     if dataclasses.is_dataclass(field.type):
-      result[field.name] = get_flags_from_dataclass(field.type)
+      default = _get_default(field)
+      result[field.name] = (get_flags_from_dataclass(field.type) if default is None
+                            else get_flags_from_default(default))
     elif field.type is dict:
       result[field.name] = get_flags_from_default(_get_default(field))
     else:
@@ -148,7 +151,7 @@ def dataclass_from_dict(cls: tp.Type[T], nest: dict) -> T:
         value = dataclass_from_dict(field.type, value)
       else:
         origin = tp.get_origin(field.type)
-        if origin in (list, tuple):
+        if origin in (list, tuple, collections.abc.Sequence):
           elem_type = tp.get_args(field.type)[0]
           if isinstance(value, list):
             converter = {int: int, float: float, str: str}.get(elem_type, lambda x: x)

@@ -79,16 +79,23 @@ class MetadataDBTest(unittest.TestCase):
         db.write_results('local', 'games.zip', rows, complete=True)
       for row in rows:
         Path(file_layout.ensure_parquet_directory(root / 'Parsed', row['slp_md5'])).touch()
-      selected = make_local_dataset.build_meta(
-          root, doubles_only=False, winner_only=False, make_tar=False,
-          singles_blacklist=['P1#1'], doubles_whitelist=['P0#1'],
-          singles_blacklist_file='', doubles_whitelist_file='', quiet=True)
+      selected = make_local_dataset.build_meta(root, make_tar=False, quiet=True)
       self.assertEqual(len(selected), 8)
-      self.assertTrue(all(row['allowed_main_player_indices'] == [0] for row in selected))
+      self.assertTrue(all('allowed_main_player_indices' not in row for row in selected))
+      (root / 'singles.txt').write_text('P1#1\n')
+      (root / 'doubles.txt').write_text('P0#1\n')
+      # Neither an old filtered table nor old per-player masks constrain IL.
+      with metadata_db.MetadataDB(path) as db:
+        db.select_dataset([dict(rows[0], allowed_main_player_indices=[])])
+      self.assertEqual(len(list(metadata_db.read_dataset(path))), 1)
+      self.assertEqual(list(metadata_db.read_training_metadata(path)), rows)
       self.assertFalse((root / 'meta.json').exists())
       config = data.DatasetConfig(data_dir=str(root / 'Parsed'), meta_path=str(path),
-                                  test_ratio=.25, swap=True)
+                                  test_ratio=.25, swap=True,
+                                  singles_blacklist=str(root / 'singles.txt'),
+                                  doubles_whitelist=str(root / 'doubles.txt'))
       train, test = data.train_test_split(config)
+      self.assertTrue(all(info.main_player_index == 0 for info in train + test))
       train_keys = {info.meta.slp_md5 for info in train}
       test_keys = {info.meta.slp_md5 for info in test}
       self.assertFalse(train_keys & test_keys)

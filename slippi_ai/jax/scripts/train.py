@@ -1,6 +1,8 @@
 """Train a model using imitation learning - JAX version."""
 
-from absl import app
+from pathlib import Path
+
+from absl import app, flags
 import fancyflags as ff
 
 import wandb
@@ -11,6 +13,8 @@ from slippi_ai.jax import train_lib
 
 CONFIG = ff.DEFINE_dict(
     'config', **flag_utils.get_flags_from_dataclass(train_lib.Config))
+DRY_RUN = flags.DEFINE_bool('dry_run', False, 'Report dataset inclusion and sampling without training.')
+DATA_REPORT = flags.DEFINE_string('data_report', None, 'JSON output path for the dry-run report.')
 
 # passed to wandb.init
 WANDB = ff.DEFINE_dict(
@@ -25,6 +29,13 @@ WANDB = ff.DEFINE_dict(
 
 def main(_):
   config = flag_utils.dataclass_from_dict(train_lib.Config, CONFIG.value)
+
+  if DRY_RUN.value:
+    from slippi_ai import dataset_report
+    directory = config.expt_dir or str(Path(config.expt_root) / (config.tag or 'dataset-dry-run'))
+    dataset_report.run(config.dataset, config.data,
+                       DATA_REPORT.value or str(Path(directory) / 'dataset_report.json'))
+    return
 
   wandb_kwargs = dict(WANDB.value)
   if config.tag:

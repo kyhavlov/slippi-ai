@@ -120,6 +120,21 @@ class MetadataDB:
            if 'allowed_main_player_indices' in row else None)
           for row in rows))
 
+def read_training_metadata(path):
+  """Read the full eligible catalog for IL, ignoring legacy dataset selection."""
+  path = os.fspath(path)
+  if path.endswith('.json'):
+    yield from read_dataset(path)
+    return
+  connection = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)
+  try:
+    for (metadata,) in connection.execute(
+        'SELECT metadata FROM replays WHERE is_training=1 ORDER BY replay_key'):
+      yield json.loads(metadata)
+  finally:
+    connection.close()
+
+
 def read_dataset(path):
   """Read a selected catalog or an existing JSON dataset without writing either."""
   path = os.fspath(path)
