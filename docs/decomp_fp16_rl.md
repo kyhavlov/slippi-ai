@@ -17,8 +17,17 @@ through the decomp simulator. The retained run is `decomp_fp16_full_teams`.
   ~/git/melee-sim-light-decomp. The original simulator checkout is untouched.
 - Actors, policy updates, teacher inference, and value computation use fp16.
   Master parameters, optimizer state, probability/return reductions, and
-  gradient accumulation remain fp32; loss scale is 1024. Checkpoints retain
+  gradient accumulation remain fp32; policy loss scale is 1024. Checkpoints retain
   fp32 weights and can run with either compute dtype.
+
+September 16 correction: the FP16 critic previously defaulted to unscaled
+backpropagation. FP32 loss reduction does not prevent underflow inside the FP16
+network. Both policy and value loss scales now default to 1024 for FP16, while
+explicit settings and FP32/BF16 defaults are preserved. Scaling is undone before
+the optimizer update; it does not change the objective or learning rate. On an
+80-frame, 2,048-player critic probe, scaling reduced relative gradient error
+against FP32 from 13.0% to 0.69%. See the
+[critic investigation](../reports/triage/combo_practice_20260915/wide_tags80_no_nerfs/critic_audit_20260916/report.md).
 
 The converter validates leaf paths and shapes and converts both networks,
 including recurrent layers, item embeddings, and opponent pooling. It starts
@@ -183,3 +192,28 @@ Run the targeted Slippi-AI checks from the environment configured above:
 python scripts/with_discord_priority.py -- env CUDA_VISIBLE_DEVICES= JAX_PLATFORMS=cpu \
   python -m unittest tests.discord_priority_test tests.test_sim_env tests.test_jax_rl_learner
 ```
+
+## Teacher-KL annealing over an update interval
+
+To hold the teacher penalty at `0.01` until policy update 14,000, decrease it
+linearly to `0.005` at update 18,000, then hold that value:
+
+```bash
+--config.learner.kl_teacher_weight=1e-2 \
+--config.learner.kl_teacher_final_weight=5e-3 \
+--config.learner.kl_teacher_anneal_start_update=14000 \
+--config.learner.kl_teacher_anneal_end_update=18000
+```
+
+Endpoints are one-based **policy optimizer updates**, excluding optimizer
+burn-in; the coefficient is applied to the named update. The schedule follows
+the restored optimizer counter, so restarting within the interval resumes at
+the appropriate coefficient without restarting the ramp or resetting Adam.
+A checkpoint after update 16,000 therefore records a coefficient of `0.0075`.
+The coefficient is logged as `learner.post_update.kl_teacher_weight` and printed
+alongside measured teacher KL. This schedules the penalty weight, not the
+measured policy divergence.
+
+The existing `kl_teacher_anneal_updates` duration option remains supported and
+starts at update 1 by default. Specify either a duration or an explicit end
+update, not both. With no final weight, the teacher penalty remains constant.

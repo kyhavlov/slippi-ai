@@ -54,6 +54,11 @@
   Its server checkout is `~/git/melee-sim-light-decomp`.
 - Launch long-running workloads in named tmux sessions. Provide the session
   attach command and log path when reporting that a run has started.
+  Stream output visibly in the attached pane while retaining the log file
+  (for example, unbuffered output through `tee` with `pipefail`); do not launch
+  into a blank pane that requires the user to tail a separate file.
+  Leave `remain-on-exit` off and remove completed sessions/panes created for
+  the task before finishing. Retain the log files, not dead tmux panes.
 - Run training, evaluation, conversion, and performance workloads on `training-host`
   in `/mnt/nvme-data/slippi-ai`, using its `.venv` environment. Do not run these
   workloads on the local workstation, except the explicitly authorized local checkpoint
@@ -62,16 +67,27 @@
   It polls `http://127.0.0.1:8765/activity` and pauses the workload process group
   whenever a Discord session is active or the endpoint is unavailable. Keep
   worker processes in the inherited process group so they pause together.
+  This guard applies to workloads sharing training-host with Discordbot. Local
+  checkpoint-league evaluations on the workstation's 4090s run independently;
+  do not gate them on training-host's Discord activity.
 - Reserve GPU memory for the Discordbot; disable JAX's default preallocation.
   Report both end-to-end RL throughput and any time spent paused for Discord.
+
+- Use the persistent checkpoint league for strength comparisons; register
+  immutable checkpoints and retain completed games for future historical
+  matchups. See `docs/checkpoint_league.md`. Compare ratings within compatible
+  evaluation profiles, and use fresh shared-protocol games across generations.
 
 ### 1. Build / Update Dataset
 1. Drop .slp archives into `data/Raw`.
 2. Run `python slippi_db/parse_local.py --root=data` for parquet generation.
-3. Select training perspectives with `python -m slippi_db.scripts.make_local_dataset`.
-   New datasets use `metadata.sqlite` for archive progress, replay metadata, and
-   selection; pass it as `config.dataset.meta_path`. Existing JSON datasets remain
-   readable. See [SQLite metadata](docs/sqlite_metadata.md) for migration, queries,
+3. Optionally publish/export all eligible metadata with
+   `python -m slippi_db.scripts.make_local_dataset`. Preprocessing never applies
+   player whitelists/blacklists. Pass `metadata.sqlite` as `config.dataset.meta_path`;
+   IL reads its full eligible catalog and applies `config.dataset.doubles_whitelist`,
+   `config.dataset.singles_blacklist`, and character filters at load time. Old
+   selection tables and perspective masks do not constrain IL. Existing JSON
+   snapshots remain readable but cannot recover games absent from that snapshot. See [SQLite metadata](docs/sqlite_metadata.md) for migration, queries,
    and mixed singles/doubles selection flags.
 
 ### 2. Imitation Training
@@ -81,12 +97,19 @@
 3. Outputs land in `experiments/<tag>/latest.pkl`; optionally sync to S3 via `Config.save_to_s3`.
 
 ### 3. Reinforcement Learning
+
+Optimize for long-run strength while retaining useful human options from IL.
+Treat 1,000-update comparisons as early screens; higher teacher KL or early
+win rate alone does not justify raising LR. Assess retention and longer-run
+learning before rejecting slower starts or favoring more aggressive updates.
+
 1. Start from imitation checkpoint (`--config.teacher` in `scripts/rl_doubles.sh:28`).
 2. Tune env counts / rollout length according to hardware; optional singles mix via `--config.actor.enable_singles`.
 3. Self-play stats stream to wandb; checkpoints rotate under `experiments/rl/<tag>`.
 - For decomp/JAX training on training-host, use `scripts/rl_decomp_demo.sh` and
   `scripts/eval_decomp_demo.sh`. See `docs/decomp_fp16_rl.md` for native source
   requirements, TensorFlow conversion, measured throughput, and validation.
+- Use a four-second reward half-life for new RL experiments unless explicitly overridden.
 
 ### 4. Evaluation & Deployment
 - `scripts/eval_doubles.py:1` pits agents vs each other/humans using `DOLPHIN_PATH`/`ISO_PATH`.
@@ -124,6 +147,10 @@
   important settings, evidence/artifact paths, throughput and Discord pauses when
   measured, limitations, and the next unresolved question. Date observations;
   distinguish proposed, implemented, running, completed, and rejected work.
+- Do not switch mining policies, opponents, or checkpoint sources to obtain more
+  curriculum examples without explicit user instruction. In particular, a
+  fresh-imitation self-play experiment must not be supplemented with captures
+  mined by a stronger policy merely because examples are scarce.
 - Keep measured outcomes, interpretations, and user gameplay observations
   distinct. Ask targeted questions when the user's gameplay perspective would
   change a conclusion; do not infer playing strength or variety from loss, KL,
@@ -139,6 +166,9 @@
 4. **Respect configs & flags** – new options should integrate with fancyflags/absl conventions; update example scripts.
 5. **Document large-impact changes** – extend this guide, adjust README, annotate scripts when altering workflows.
 6. **Validate** – run unit/smoke tests relevant to touched modules; note skipped tests and why.
+   For loader changes, also check startup at realistic catalog size: small replay
+   fixtures do not validate serialization costs. Keep large catalogs in their
+   owning process and send workers only the tasks/data they need.
 7. **Preserve data hygiene** – never commit regenerated parquet/checkpoints; add `.gitignore` rules when needed.
 8. **W&B exports reference** – see `agent_tools/wandb_export_notes.md` for the API export commands and run IDs used on 2025-11-20.
 
@@ -175,6 +205,7 @@
   - add a 'Zelda penalty' for existing as zelda per-frame to incentivize it to switch back to sheik quickly. 
   - Normalize reward between singles/doubles games somehow, not sure exactly how this should work.
 - Native JAX RL now supports mixed 1v1/2v1/2v2 groups and natural endgame starts; see [mixed simulator training](docs/mixed_sim_training.md). The older Dolphin mixed-env plan remains in docs/rl_mixed_envs_plan.md.
+- Native JAX RL supports dynamic character/name allowlists with reset-time exposure balancing; see [character/name sampling](docs/dynamic_character_names.md). Checkpoint league `--trained-names` evaluates each model with its own trained pairings.
 - Native JAX RL can graft a team-win predictor onto existing checkpoints; see
   [win-probability training](docs/win_probability.md) for actor auxiliary
   gradients, multi-rollout targets, opening calibration, and optional win advantages.
