@@ -18,6 +18,42 @@ from slippi_ai.jax.rl import learner, run_lib
 
 
 class JaxRlLearnerTest(unittest.TestCase):
+  def test_fp16_value_scaling_preserves_small_batched_gradients(self):
+    class Critic(nnx.Module):
+      def __init__(self):
+        self.value = nnx.Param(jnp.array(0., jnp.float32))
+
+      def loss(self, frames, initial_state, discount, **kwargs):
+        del discount, kwargs
+        values = jnp.broadcast_to(self.value[...], frames.reward.shape).astype(jnp.float32)
+        advantages = frames.reward - values
+        losses = jnp.square(advantages)
+        return value_function.ValueOutputs(frames.reward, advantages, losses,
+                                           {'loss': losses}), initial_state
+
+    def update(dtype, scale=None):
+      config = learner.LearnerConfig(value_dtype=dtype, value_loss_scale=scale,
+          value_mbs=2048, learning_rate=.001)
+      policy = nnx.Linear(1, 1, rngs=nnx.Rngs(0))
+      policy.controller_head = type('Head', (), {'controller_embedding': None})()
+      critic = Critic()
+      agent = learner.Learner(config, policy, nnx.clone(policy), critic)
+      trajectory = Trajectory(states=(), name=(),
+          actions=controller_heads.SampleOutputs((), ()),
+          rewards=np.full((80, 2048), 2.**-12, np.float32),
+          is_resetting=np.zeros((81, 2048), bool), initial_state=(), delayed_actions=[])
+      agent.train_vf(trajectory, ())
+      return float(critic.value[...])
+
+    reference = update(DType.FP32)
+    self.assertGreater(reference, .0009)
+    self.assertEqual(update(DType.FP16, 1), 0)
+    self.assertAlmostEqual(update(DType.FP16), reference, places=6)
+    for dtype in (DType.FP32, DType.BF16):
+      self.assertIsNone(learner.LearnerConfig(value_dtype=dtype).value_loss_scale)
+    self.assertEqual(learner.LearnerConfig(
+        value_dtype=DType.FP16, value_loss_scale=128).value_loss_scale, 128)
+
   def test_rollout_warmup_accepts_native_rewards_without_changing_learner_state(self):
     config = embed.EmbedConfig()
     network_config = dict(name='lstm', lstm=dict(hidden_size=4),

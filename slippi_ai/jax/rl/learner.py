@@ -33,7 +33,7 @@ class PPOConfig:
   beta: float = 0
   max_mean_actor_kl: float = 1e-4
 
-_DEFAULT_FP16_POLICY_LOSS_SCALE = 1024
+_DEFAULT_FP16_LOSS_SCALE = 1024
 
 @dataclasses.dataclass
 class LearnerConfig:
@@ -92,8 +92,11 @@ class LearnerConfig:
           self.kl_teacher_weight, self.kl_teacher_final_weight)):
         raise ValueError('KL annealing weights must be finite and nonnegative')
     if self.policy_dtype is DType.FP16 and self.policy_loss_scale is None:
-      self.policy_loss_scale = _DEFAULT_FP16_POLICY_LOSS_SCALE
+      self.policy_loss_scale = _DEFAULT_FP16_LOSS_SCALE
       logging.warning(f'Set default policy loss scale for FP16 to {self.policy_loss_scale} to stabilize training.')
+    if self.value_dtype is DType.FP16 and self.value_loss_scale is None:
+      self.value_loss_scale = _DEFAULT_FP16_LOSS_SCALE
+      logging.warning(f'Set default value loss scale for FP16 to {self.value_loss_scale} to stabilize training.')
 
 class LearnerState(tp.NamedTuple):
   teacher: RecurrentState
