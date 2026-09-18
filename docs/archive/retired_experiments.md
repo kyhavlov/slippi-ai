@@ -1,7 +1,8 @@
 # Retired training experiments
 
-These paths were removed from maintained training code on 2026-09-17 UTC with
-the user's approval. Historical checkpoints remain usable for inference.
+These paths were removed from maintained training code on September 17–18, 2026
+UTC with the user's approval. Historical checkpoints for retained architectures
+remain usable for inference; the SGU architectures below require archived source.
 Resuming a retired training configuration requires its archived implementation;
 the current trainer rejects it rather than silently changing the algorithm.
 
@@ -33,6 +34,31 @@ IL cosine scheduling, constant-rate Adam/Muon and teacher-KL annealing remain.
 GAE and hybrid Muon/Adam were already removed on September 10; full Muon remains.
 Prioritized replay and generated-edgeguard integration were removed on September 7.
 The [experiment index](../experiment_journal.md) links their preserved results.
+
+## SGU and architecture search — September 18
+
+Retired the uncommitted temporal/player SGU constructors, shared and channelwise
+filter kernels, SGU tests, v23/v24 local imitation launchers, and the IL-only
+microbatch plumbing introduced for these experiments. The existing LSTM gate/
+sequence-projection optimizations, RL microbatching, FP16 critic repair and
+other committed production changes remain. The current SGU+FFN run was stopped
+at the user's request; its completion follow-up is paused.
+
+The verified source archive is
+`reports/triage/architecture_archive_20260918/discarded_code.tar.gz`, retained
+both in the workstation checkout and under `/mnt/nvme-data/slippi-ai/` on
+training-host. Its manifest records original file hashes and Git base
+`0adc01388592d5be409ae39f95297e9d8c3964f2`. Full source copies and a restoration
+patch accompany the archive. No experimental implementation remains in the
+maintained model registry or learner configuration.
+
+Detailed study scripts, logs and frozen source snapshots remain at their
+existing ignored `reports/triage/sgu_v23_20260917/`, `sgu_revised_20260917/`,
+`architecture_search_20260917/` and `sgu_ffn_20260918/` paths. Checkpoints stay
+on training-host. Use a matching frozen study source to load an archived SGU
+checkpoint; the maintained application no longer provides those constructors.
+Research reports remain under `docs/research/` and dated observations remain
+in the experiment journal. These archives do not authorize further runs.
 
 ## Recovery archive
 

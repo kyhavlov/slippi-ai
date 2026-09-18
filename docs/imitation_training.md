@@ -59,6 +59,11 @@ See [SQLite metadata](sqlite_metadata.md) for catalog details.
   `cautious_weight_decay=True` selects decay using Adam's update direction;
   one-dimensional biases and normalization parameters are excluded.
 
+The retired SGU architectures and experiment-only IL microbatching are archived.
+Their source snapshots and reproduction notes are recorded in
+[retired experiments](archive/retired_experiments.md); they are not supported
+training options in the maintained application.
+
 ## Observations and auxiliary outcomes
 
 Observation version 1 masks the first four physical observation frames of
