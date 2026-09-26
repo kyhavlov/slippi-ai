@@ -17,7 +17,10 @@ from slippi_ai.discordbot.domain import (
     SessionPhase,
     SessionSnapshot,
 )
-from slippi_ai.discordbot.model_catalog import DEFAULT_PLAYSTYLE_SENTINEL
+from slippi_ai.discordbot.model_catalog import (
+    DEFAULT_PLAYSTYLE_SENTINEL,
+    canonical_playstyle,
+)
 
 
 CHARACTER_CHOICES = (
@@ -172,14 +175,15 @@ def playstyle_choices(
     current: str,
 ) -> list[discord.app_commands.Choice[str]]:
     configured = (
-        character_defaults.get(model.model_id, {}).get(character or '')
+        character_defaults.get(model.model_id, {}).get((character or '').upper(), ())
     )
-    default_name = configured or model.default_playstyle
+    preferred = tuple(canonical_playstyle(model, name) for name in configured)
+    default_name = preferred[0] if preferred else model.default_playstyle
     default_label = (
         f'Default ({default_name})' if model.playstyles else 'None')
     values = [(default_label, DEFAULT_PLAYSTYLE_SENTINEL)]
-    for name in model.playstyles:
-        if name == default_name:
+    for name in dict.fromkeys((*preferred, *model.playstyles)):
+        if name is None or name == default_name:
             continue
         label = f'{name} (Singles)' if name == nametags.DEFAULT_NAME else name
         values.append((label, name))

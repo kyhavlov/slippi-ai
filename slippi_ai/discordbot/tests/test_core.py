@@ -246,7 +246,7 @@ class PlaystyleResolutionTest(unittest.TestCase):
         specs = resolve_bot_specs(
             self.model,
             (BotSpec(1, 'FOX', 0, intent, ''),),
-            {'model': {'FOX': 'Cody'}},
+            {'model': {'FOX': ('Cody',)}},
         )
         self.assertEqual(specs[0].resolved_playstyle, 'Cody')
 

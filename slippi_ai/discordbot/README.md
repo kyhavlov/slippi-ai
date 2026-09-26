@@ -111,6 +111,16 @@ Every command accepts the global `--json` option before the command name.
 Read operations use cached coordinator state and do not probe Dolphin or model
 workers synchronously.
 
+When adding a checkpoint, keep the existing default model unless the user
+explicitly requests changing it. Configure the new checkpoint's own entry in
+`models.character_defaults` and verify both default-name resolution and dropdown
+labels for each character. Copying the selectable name list does not carry these
+defaults forward. `reload-models` reloads checkpoint metadata and the model ID
+default; changes to the TOML character-default mapping require a service restart.
+Each character accepts a single name or an ordered list, such as
+`JIGGLYPUFF = ["Dragunov", "Darkatma"]`: the first name is the default and the
+remaining names appear next in the playstyle choices, ahead of other names.
+
 Offline preflight uses the same deployment and model metadata checks as normal
 startup:
 

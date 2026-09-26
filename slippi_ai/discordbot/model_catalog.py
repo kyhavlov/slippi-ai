@@ -370,7 +370,7 @@ class ModelCatalog:
                 raise ModelCatalogError(
                     f'Character defaults reference unknown model {model_id!r}.')
             model = models[model_id]
-            for character, playstyle in defaults.items():
+            for character, playstyles in defaults.items():
                 character = character.upper()
                 if (
                     model.supported_characters is not None
@@ -379,10 +379,11 @@ class ModelCatalog:
                     raise ModelCatalogError(
                         f'{model_id} default references unsupported character '
                         f'{character}.')
-                if canonical_playstyle(model, playstyle) is None:
-                    raise ModelCatalogError(
-                        f'{model_id} default {character}={playstyle!r} is not '
-                        f'in supported playstyles {model.playstyles}.')
+                for playstyle in playstyles:
+                    if canonical_playstyle(model, playstyle) is None:
+                        raise ModelCatalogError(
+                            f'{model_id} default {character}={playstyle!r} is not '
+                            f'in supported playstyles {model.playstyles}.')
 
 
 def normalize_playstyle_intent(value: Optional[str]) -> PlaystyleIntent:
@@ -414,7 +415,7 @@ def resolve_playstyle(
     model: ModelDescriptor,
     character: str,
     intent: PlaystyleIntent,
-    character_defaults: Mapping[str, Mapping[str, str]],
+    character_defaults: Mapping[str, Mapping[str, tuple[str, ...]]],
 ) -> str:
     if intent.kind == PlaystyleKind.EXPLICIT:
         resolved = canonical_playstyle(model, intent.name or '')
@@ -427,7 +428,7 @@ def resolve_playstyle(
 
     configured = character_defaults.get(model.model_id, {}).get(character.upper())
     if configured:
-        resolved = canonical_playstyle(model, configured)
+        resolved = canonical_playstyle(model, configured[0])
         if resolved is None:
             raise ModelCatalogError(
                 f'Configured default {configured!r} is invalid for '
@@ -452,7 +453,7 @@ def validate_character(model: ModelDescriptor, character: str) -> str:
 def resolve_bot_specs(
     model: ModelDescriptor,
     specs: Iterable[BotSpec],
-    character_defaults: Mapping[str, Mapping[str, str]],
+    character_defaults: Mapping[str, Mapping[str, tuple[str, ...]]],
 ) -> tuple[BotSpec, ...]:
     specs = tuple(specs)
     expected_slots = tuple(range(1, len(specs) + 1))

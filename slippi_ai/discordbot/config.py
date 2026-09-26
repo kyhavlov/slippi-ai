@@ -46,7 +46,7 @@ class ModelSettings:
     compile: bool = True
     jit_compile: bool = True
     sample_temperature: float = 1.0
-    character_defaults: Mapping[str, Mapping[str, str]] = dataclasses.field(
+    character_defaults: Mapping[str, Mapping[str, tuple[str, ...]]] = dataclasses.field(
         default_factory=dict)
 
 @dataclasses.dataclass(frozen=True)
@@ -174,6 +174,18 @@ def load_config(path: str | Path) -> ServiceConfig:
     character_defaults = models_raw.get('character_defaults', {})
     if not isinstance(character_defaults, dict):
         raise ValueError('[models].character_defaults must be a table.')
+    parsed_defaults = {}
+    for model_id, defaults in character_defaults.items():
+        parsed_defaults[model_id] = {}
+        for character, value in defaults.items():
+            names = [value] if isinstance(value, str) else value
+            if not isinstance(names, list) or not names or not all(
+                isinstance(name, str) and name.strip() for name in names
+            ):
+                raise ValueError(
+                    f'{model_id}/{character} defaults must be a name or '
+                    'a nonempty list of names.')
+            parsed_defaults[model_id][character.upper()] = tuple(names)
     models = ModelSettings(
         directory=_resolve(root_dir, str(models_raw['directory'])),
         default_model_id=str(models_raw['default_model_id']),
@@ -184,13 +196,7 @@ def load_config(path: str | Path) -> ServiceConfig:
         compile=bool(models_raw.get('compile', True)),
         jit_compile=bool(models_raw.get('jit_compile', True)),
         sample_temperature=float(models_raw.get('sample_temperature', 1.0)),
-        character_defaults={
-            str(model_id): {
-                str(character): str(playstyle)
-                for character, playstyle in defaults.items()
-            }
-            for model_id, defaults in character_defaults.items()
-        },
+        character_defaults=parsed_defaults,
     )
 
     runtime_raw = dict(raw.get('runtime', {}))
