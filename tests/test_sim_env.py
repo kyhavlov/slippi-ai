@@ -9,6 +9,42 @@ from slippi_ai import dolphin, sim_env, utils
 
 
 class SimEnvTest(unittest.TestCase):
+  def test_default_league_stages_are_valid_for_doubles(self):
+    from scripts.checkpoint_league import STAGES
+
+    stages = tuple(melee.Stage[name.upper()] for name in STAGES.split(','))
+    self.assertEqual(set(stages), set(sim_env.DOUBLES_STAGES))
+    players = {p: dolphin.AI(melee.Character.FOX) for p in range(1, 5)}
+    env = sim_env.SimBatchedEnvironment(len(stages), players=players, stage=stages)
+    try:
+      np.testing.assert_array_equal(env.stages, stages)
+    finally:
+      env.stop()
+
+
+  def test_fountain_is_singles_only_for_regular_games_and_combo_practice(self):
+    from slippi_ai.sim_env.jax_rollout import JaxSimRolloutWorker
+
+    for count, combo in ((3, False), (3, True), (4, False)):
+      players = {p: dolphin.AI(melee.Character.FOX) for p in range(1, count + 1)}
+      with self.subTest(players=count, combo=combo):
+        with self.assertRaisesRegex(ValueError, 'Fountain of Dreams is only available for 1v1'):
+          sim_env.SimBatchedEnvironment(num_envs=1, players=players,
+              stage=melee.Stage.FOUNTAIN_OF_DREAMS, stocks=1, combo_practice=combo)
+        with self.assertRaisesRegex(ValueError, 'Fountain of Dreams is only available for 1v1'):
+          JaxSimRolloutWorker(agent_kwargs={}, num_envs=1, rollout_length=80,
+              dolphin_kwargs=dict(players=players, stage=melee.Stage.FOUNTAIN_OF_DREAMS),
+              combo_practice=combo)
+
+    env = sim_env.SimBatchedEnvironment(num_envs=1, stage=melee.Stage.FOUNTAIN_OF_DREAMS)
+    try:
+      env.write_current_game(env.game_batch_buffers)
+      np.testing.assert_array_equal(env.game_batch_buffers.game.stage,
+                                    melee.Stage.FOUNTAIN_OF_DREAMS.value)
+    finally:
+      env.stop()
+
+
   def test_completed_records_wait_for_published_feeder_messages(self):
     env = sim_env.MultiprocessSimEnvironment.__new__(sim_env.MultiprocessSimEnvironment)
     env._completed_counts = [2]

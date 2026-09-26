@@ -13,6 +13,7 @@ from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event
 from multiprocessing import shared_memory
 import queue
+from pathlib import Path
 import traceback
 import typing as tp
 
@@ -191,7 +192,12 @@ class MultiprocessSimEnvironment:
       matchmaking=None,
       controller_nerfs=None,
       combo_practice=False,
+      combo_frozen_defender_envs=0,
+      combo_practice_envs=None,
       combo_defender_characters=None,
+      combo_attacker_characters=None,
+      combo_attacker_max_percent=0,
+      combo_defender_high_percent_probability=0,
       combo_practice_trace_dir=None,
   ):
     self._num_envs = num_envs
@@ -214,7 +220,9 @@ class MultiprocessSimEnvironment:
     # GameBatch without gathering per-worker Python objects every frame.
 
     self._env_runahead = runahead + 1
-    self.layout = Layout(players)
+    self.layout = Layout(players, combo_practice=combo_practice,
+                         combo_frozen_defender_envs=combo_frozen_defender_envs,
+                         combo_practice_envs=combo_practice_envs)
     if self.layout.num_envs != num_envs:
       raise ValueError('players must contain one configuration per environment')
     if any(g.num_envs % inner_batch_size for g in self.layout.groups):
@@ -306,9 +314,19 @@ class MultiprocessSimEnvironment:
               stocks=stocks[start],
               endgame_bank=self.endgame_bank,
               controller_nerfs=controller_nerfs[start:stop],
-              combo_practice=combo_practice,
+              combo_practice=group.name.startswith('combo'),
+              combo_defender_policy=(
+                  ('imitation' if group.name == 'combo_frozen' else 'learning')
+                  if combo_frozen_defender_envs and group.name.startswith('combo')
+                  else None),
               combo_defender_characters=combo_defender_characters,
-              combo_practice_trace_dir=combo_practice_trace_dir if start == 0 else None,
+              combo_attacker_characters=combo_attacker_characters,
+              combo_attacker_max_percent=combo_attacker_max_percent,
+              combo_defender_high_percent_probability=combo_defender_high_percent_probability,
+              combo_practice_trace_dir=(
+                  str(Path(combo_practice_trace_dir) / group.name)
+                  if combo_practice_trace_dir and group.name.startswith('combo') and start == group.start
+                  else None),
               replay_enabled=self._replay_raw is not None,
               action_delay=action_delay,
               collect_combat_stats=collect_combat_stats,
@@ -480,7 +498,11 @@ def _worker_main(
     endgame_bank,
     controller_nerfs,
     combo_practice,
+    combo_defender_policy,
     combo_defender_characters,
+    combo_attacker_characters,
+    combo_attacker_max_percent,
+    combo_defender_high_percent_probability,
     combo_practice_trace_dir,
     replay_enabled,
     action_delay: int,
@@ -548,6 +570,9 @@ def _worker_main(
         controller_nerfs=controller_nerfs,
         combo_practice=combo_practice,
         combo_defender_characters=combo_defender_characters,
+        combo_attacker_characters=combo_attacker_characters,
+        combo_attacker_max_percent=combo_attacker_max_percent,
+        combo_defender_high_percent_probability=combo_defender_high_percent_probability,
         combo_practice_trace_dir=combo_practice_trace_dir,
         action_delay=action_delay,
         collect_combat_stats=collect_combat_stats,
@@ -613,6 +638,8 @@ def _worker_main(
       if completed_games:
         for game in completed_games:
           game['env_id'] += offset
+          if combo_defender_policy is not None:
+            game['defender_policy'] = combo_defender_policy
         completed_queue.put(completed_games)
         completed_counts[worker_id] += len(completed_games)
 

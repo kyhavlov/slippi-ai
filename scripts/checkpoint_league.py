@@ -19,7 +19,7 @@ from slippi_ai import checkpoint_league as league
 
 ROOT = Path(__file__).resolve().parents[1]
 CHARACTERS = 'fox,falco,sheik,marth,cptfalcon,peach,jigglypuff,yoshi'
-STAGES = 'final_destination,battlefield,fountain_of_dreams,pokemon_stadium,yoshis_story,dreamland'
+STAGES = 'final_destination,battlefield,pokemon_stadium,yoshis_story,dreamland'
 
 
 def tree_hash(paths):

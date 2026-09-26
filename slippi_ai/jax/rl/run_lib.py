@@ -74,7 +74,13 @@ class ActorConfig:
   sim_endgame_capacity: int = 32
   sim_endgame_warmup_frames: int = 128
   sim_combo_practice: bool = False
+  sim_combo_practice_fraction: float = 1  # Fraction of three-player environments.
   sim_combo_defender_pool: str = ''  # Empty selects all eight practice defenders.
+  sim_combo_attacker_pool: str = ''  # Empty keeps Fox/Sheik; otherwise sample both independently.
+  sim_combo_attacker_max_percent: int = 0
+  sim_combo_defender_high_percent_probability: float = 0
+  sim_combo_defender_nerfs: tp.Optional[bool] = None  # None inherits the controlling policy's setting.
+  sim_combo_frozen_defender_fraction: float = 0  # Imitation teacher controls these combo defenders.
   sim_max_game_frames: int = 28800
   seed: int = 0
 
@@ -82,6 +88,33 @@ class ActorConfig:
     from slippi_ai.sim_env.layout import mix_counts
     return mix_counts(self.sim_env_mix, self.num_envs,
                       self.inner_batch_size if self.async_envs else 1, self.num_players)
+
+  def sim_frozen_defender_envs(self):
+    fraction = self.sim_combo_frozen_defender_fraction
+    if not 0 <= fraction <= 1:
+      raise ValueError('sim_combo_frozen_defender_fraction must be in [0, 1]')
+    count = self.sim_combo_envs()
+    size = self.inner_batch_size if self.async_envs else 1
+    workers = count // size * fraction
+    if workers != int(workers):
+      raise ValueError('Frozen combo defenders must occupy a whole number of workers')
+    return int(workers) * size
+
+  def sim_combo_envs(self):
+    fraction = self.sim_combo_practice_fraction
+    if not 0 <= fraction <= 1:
+      raise ValueError('sim_combo_practice_fraction must be in [0, 1]')
+    size = self.inner_batch_size if self.async_envs else 1
+    workers = dict(self.sim_counts()).get(3, 0) // size * fraction if self.sim_combo_practice else 0
+    if not np.isclose(workers, round(workers), rtol=0, atol=1e-8):
+      raise ValueError('Combo environments must occupy a whole number of workers')
+    return round(workers) * size
+
+  def sim_training_players(self, train_opponent):
+    from slippi_ai.sim_env.observations import TEAM_IDS
+    team = 1 if self.sim_combo_practice else 0
+    return sum(n * (p if train_opponent else TEAM_IDS[p].count(team))
+               for p, n in self.sim_counts()) - self.sim_frozen_defender_envs()
 
 @dataclasses.dataclass
 class JaxAgentConfig:
@@ -214,10 +247,7 @@ class LearnerManager:
     self._learner_dtype = jnp.float32
 
     if config.actor.use_sim_envs:
-      from slippi_ai.sim_env.observations import TEAM_IDS
-      main_team = 1 if config.actor.sim_combo_practice else 0
-      batch_size = sum(n * (p if config.opponent.should_train() else TEAM_IDS[p].count(main_team))
-                       for p, n in config.actor.sim_counts())
+      batch_size = config.actor.sim_training_players(config.opponent.should_train())
     else:
       batch_size = config.actor.num_envs * (2 if config.opponent.should_train() else 1)
     self._hidden_state = learner.initial_state(batch_size)
@@ -246,7 +276,8 @@ class LearnerManager:
     trajectories, timings = self.actor.rollout(self._unroll_length)
 
     # The sim-env rollout worker directly returns batched trajectories.
-    if self._config.opponent.should_train() and len(trajectories) == 2:
+    if (not self._config.actor.use_sim_envs and
+        self._config.opponent.should_train() and len(trajectories) == 2):
       ports = [self._port, self._enemy_port]
       trajectory = evaluators.Trajectory.batch(
           [trajectories[p] for p in ports])
@@ -277,7 +308,8 @@ class LearnerManager:
       # TODO: we could also avoid the update entirely by sharing the Policy
       # object and its parameters between the learner and actor.
       variables = {self._port: self._learner.policy_variables(to_numpy=False)}
-      if self._config.opponent.should_update(step):
+      if (self._config.opponent.should_update(step) and
+          not (self._config.actor.use_sim_envs and self._config.opponent.should_train())):
         variables[self._enemy_port] = self._learner.policy_variables(to_numpy=False)
       self.actor.update_variables(variables)
 
@@ -344,13 +376,17 @@ def run(config: Config):
     raise ValueError('sim_env_mix requires use_sim_envs=True')
   if config.actor.sim_combo_practice and not config.actor.use_sim_envs:
     raise ValueError('Combo practice requires native simulator environments')
+  if config.actor.sim_combo_frozen_defender_fraction and not config.actor.use_sim_envs:
+    raise ValueError('Frozen combo defenders require native simulator environments')
   combo_defender_characters = None
+  combo_attacker_characters = None
   if config.actor.use_sim_envs:
-    from slippi_ai.sim_env.observations import TEAM_IDS
     counts = config.actor.sim_counts()
-    main_team = 1 if config.actor.sim_combo_practice else 0
-    trained = sum(n * (p if config.opponent.should_train() else TEAM_IDS[p].count(main_team))
-                  for p, n in counts)
+    frozen_defender_envs = config.actor.sim_frozen_defender_envs()
+    if config.actor.sim_combo_frozen_defender_fraction and (
+        not config.actor.sim_combo_practice or not config.opponent.should_train()):
+      raise ValueError('A frozen combo defender fraction requires combo practice with shared self-play')
+    trained = config.actor.sim_training_players(config.opponent.should_train())
     if config.actor.sim_combo_practice:
       from slippi_ai.sim_env.combo_practice import CHARACTERS
       combo_defender_characters = (tuple(dict.fromkeys(
@@ -359,14 +395,22 @@ def run(config: Config):
           if config.actor.sim_combo_defender_pool else CHARACTERS)
       if not set(combo_defender_characters).issubset(CHARACTERS):
         raise ValueError('Unsupported combo practice defender character')
+      if config.actor.sim_combo_attacker_pool:
+        combo_attacker_characters = tuple(dict.fromkeys(
+            melee.Character[c.strip().upper()].value
+            for c in config.actor.sim_combo_attacker_pool.split(',')))
+        if not set(combo_attacker_characters).issubset(CHARACTERS):
+          raise ValueError('Unsupported combo practice attacker character')
+      attackers = (1, 7) if combo_attacker_characters is None else combo_attacker_characters
       pool = {melee.Character[c.strip().upper()].value for c in config.actor.sim_character_pool.split(',')}
-      if (counts != [(3, config.actor.num_envs)] or config.opponent.type != OpponentType.OTHER
+      if (not dict(counts).get(3)
+          or config.opponent.type not in (OpponentType.OTHER, OpponentType.SELF)
           or config.actor.sim_endgame_capacity
           or config.actor.sim_2v1_stocks != 1 or config.actor.use_fake_envs or not config.actor.async_envs
-          or not {1, 7, *combo_defender_characters}.issubset(pool)
+          or not {*attackers, *combo_defender_characters}.issubset(pool)
           or config.learner.reward.handoff_damage_ratio != 0):
-        raise ValueError('Combo practice requires only fresh 2v1 lanes, a frozen opponent, '
-                         'Fox/Sheik attackers and the selected defenders in the character pool, '
+        raise ValueError('Combo practice requires fresh 2v1 lanes, an AI opponent, '
+                         'the selected attackers and defenders in the character pool, '
                          'one stock, and zero handoff bonus')
     for name, size, batch in (
         ('microbatch_size', config.learner.microbatch_size, trained * config.learner.ppo.num_batches),
@@ -669,12 +713,23 @@ def run(config: Config):
         }
       stocks.extend([config.actor.sim_2v1_stocks if num_players == 3 else 4] * num_envs)
       offset += num_envs
-    sim_layout = Layout([kwargs['players'] for kwargs in dolphin_kwargs])
+    sim_layout = Layout([kwargs['players'] for kwargs in dolphin_kwargs],
+                        combo_practice=config.actor.sim_combo_practice,
+                        combo_frozen_defender_envs=frozen_defender_envs,
+                        combo_practice_envs=config.actor.sim_combo_envs())
     row_names = np.where(sim_layout.teams == main_team,
                          np.asarray(main_agent_names)[sim_layout.env_indices],
                          np.asarray(opp_names)[sim_layout.env_indices])
     if config.opponent.should_train():
-      indices = {PORT: np.arange(sim_layout.num_players)}
+      frozen = np.zeros(sim_layout.num_players, bool)
+      for group in sim_layout.groups:
+        if group.name == 'combo_frozen':
+          frozen[group.player_start:group.player_start + group.num_envs] = True
+      indices = {PORT: np.flatnonzero(~frozen)}
+      if frozen.any():
+        indices[ENEMY_PORT] = np.flatnonzero(frozen)
+        agent_kwargs[ENEMY_PORT] = dict(config.agent.get_kwargs(),
+            state=execution_lib.configure_training(teacher_state, config.controller_nerfs))
     else:
       indices = {key: np.flatnonzero(sim_layout.teams == team)
                  for team, key in ((main_team, PORT), (1 - main_team, ENEMY_PORT))}
@@ -708,7 +763,13 @@ def run(config: Config):
                             if {3, 4}.issubset(dict(counts)) else 0),
           endgame_warmup=config.actor.sim_endgame_warmup_frames,
           combo_practice=config.actor.sim_combo_practice,
+          combo_frozen_defender_envs=frozen_defender_envs,
+          combo_practice_envs=config.actor.sim_combo_envs(),
           combo_defender_characters=combo_defender_characters,
+          combo_attacker_characters=combo_attacker_characters,
+          combo_attacker_max_percent=config.actor.sim_combo_attacker_max_percent,
+          combo_defender_high_percent_probability=config.actor.sim_combo_defender_high_percent_probability,
+          combo_defender_nerfs=config.actor.sim_combo_defender_nerfs,
           combo_practice_log_dir=os.path.join(expt_dir, 'combo_practice'),
           max_game_frames=config.actor.sim_max_game_frames,
       )

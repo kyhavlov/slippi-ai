@@ -1,4 +1,4 @@
-"""Fresh task sampling and complete-attempt reporting for Fox/Sheik practice."""
+"""Fresh team-combo sampling and complete-attempt reporting."""
 
 import dataclasses
 import json
@@ -10,7 +10,7 @@ import numpy as np
 
 
 CHARACTERS = (1, 22, 7, 18, 2, 9, 15, 14)
-PERCENT_BANDS = ('0', '1-25', '26-50', '51-75', '76-100')
+PERCENT_BANDS = ('0', '1-25', '26-50', '51-75', '76-100', '101-125', '126-150')
 
 
 def percent_band(percent):
@@ -19,10 +19,21 @@ def percent_band(percent):
 
 class Practice:
   def __init__(self, num_envs, seed_offset, trace_directory=None, action_delay=0,
-               defender_characters=None):
+               defender_characters=None, attacker_characters=None,
+               attacker_max_percent=0, defender_high_percent_probability=0):
     self.defender_characters = tuple(CHARACTERS if defender_characters is None else defender_characters)
     if not self.defender_characters or not set(self.defender_characters).issubset(CHARACTERS):
       raise ValueError('Combo defenders must be a nonempty subset of supported practice characters')
+    self.attacker_characters = None if attacker_characters is None else tuple(attacker_characters)
+    if self.attacker_characters is not None and (
+        not self.attacker_characters or not set(self.attacker_characters).issubset(CHARACTERS)):
+      raise ValueError('Combo attackers must be a nonempty subset of supported practice characters')
+    if not 0 <= attacker_max_percent <= 150 or int(attacker_max_percent) != attacker_max_percent:
+      raise ValueError('Combo attacker max percent must be an integer in 0..150')
+    if not 0 <= defender_high_percent_probability <= 1:
+      raise ValueError('Combo defender high-percent probability must be in [0, 1]')
+    self.attacker_max_percent = attacker_max_percent
+    self.defender_high_percent_probability = defender_high_percent_probability
     self.action_delay = action_delay
     self.trace_directory = None if trace_directory is None else Path(trace_directory)
     self.trace_count = 0
@@ -40,7 +51,14 @@ class Practice:
     for lane in ids:
       rng = self.rngs[lane]
       self.characters[lane, 0] = rng.choice(self.defender_characters)
-      self.percents[lane, 0] = 0 if rng.random() < .2 else rng.integers(1, 101)
+      if self.attacker_characters is not None:
+        self.characters[lane, 1:] = rng.choice(self.attacker_characters, size=2)
+      if self.defender_high_percent_probability and rng.random() < self.defender_high_percent_probability:
+        self.percents[lane, 0] = rng.integers(101, 151)
+      else:
+        self.percents[lane, 0] = 0 if rng.random() < .2 else rng.integers(1, 101)
+      if self.attacker_max_percent:
+        self.percents[lane, 1:] = rng.integers(0, self.attacker_max_percent + 1, size=2)
       self.seeds[lane] = rng.integers(0, 2**32, dtype=np.uint32)
 
   def start(self, env, ids, execution=None):
@@ -53,6 +71,9 @@ class Practice:
       # Viewpoint zero keeps physical slots in source order in this task.
       self.starts[lane] = dict(
           defender=int(self.characters[lane, 0]), start_percent=int(self.percents[lane, 0]),
+          attackers=self.characters[lane, 1:].tolist(),
+          attacker_percents=self.percents[lane, 1:].tolist(),
+          stage=int(env.match_config_view['stage'][lane]),
           grabber=int(self.windows[lane, 0]['last_attacker']), seed=int(self.seeds[lane]),
           action_delay=self.action_delay,
           start_x=slots[lane, :3]['pos_x'].tolist(),
@@ -89,6 +110,7 @@ class Practice:
   def finish_step(self, env, active, terminal, episode_ids):
     punish.windows(env, self.windows)
     target = self.windows[:, 0]
+    # Death-entry cuts retain the KO reward and bootstrap the remaining outcome.
     done = active & ((target['end_reason'] != 0) | terminal['done'].astype(bool))
     ids = np.flatnonzero(done)
     if self.trace is not None and active[0]:
@@ -136,6 +158,9 @@ class Metrics:
                    for c in CHARACTERS for band in PERCENT_BANDS}
     self.groups.update({melee.Character(c).name.lower(): np.zeros(7, np.float64) for c in CHARACTERS})
     self.groups['all'] = np.zeros(7, np.float64)
+    self.groups.update({f'defender_policy/{policy}': np.zeros(7, np.float64)
+                        for policy in ('imitation', 'learning')})
+    self.matchups = {}
     self._logged = {key: values.copy() for key, values in self.groups.items()}
 
   def record(self, attempts):
@@ -151,10 +176,19 @@ class Metrics:
       self.groups[key] += values
       self.groups[melee.Character(row['defender']).name.lower()] += values
       self.groups['all'] += values
+      if 'defender_policy' in row:
+        self.groups[f'defender_policy/{row["defender_policy"]}'] += values
+      attackers = sorted(row['attackers'])
+      matchup = '+'.join(melee.Character(c).name.lower() for c in attackers)
+      matchup += '/vs/' + melee.Character(row['defender']).name.lower()
+      self.matchups.setdefault(matchup, np.zeros(7, np.float64))[:] += values
     if self.directory is not None:
       temporary = self.directory / 'summary.json.tmp'
       temporary.write_text(json.dumps(self.summary(), indent=2, allow_nan=False) + '\n')
       temporary.replace(self.directory / 'summary.json')
+      temporary = self.directory / 'matchups.json.tmp'
+      temporary.write_text(json.dumps(self._summarize(self.matchups), indent=2, allow_nan=False) + '\n')
+      temporary.replace(self.directory / 'matchups.json')
     names = ('attempts', 'added_damage_total', 'kos', 'bottom_kos', 'frames', 'ko_frames', 'timeouts')
     return {key: dict(zip(names, values)) for key, values in self.groups.items()}
 

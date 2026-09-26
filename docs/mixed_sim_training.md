@@ -29,6 +29,21 @@ example; learner microbatch sizes must divide the actual player batch. Positive
 groups that would round to zero are rejected. An empty mix preserves the
 `num_players` configuration. Mixed groups require `async_envs=True`.
 
+Random stage selection uses six stages for 1v1 and five for every team format.
+Regular 2v1, 2v2 and combo drills use Pokémon Stadium, Yoshi's Story, Dream
+Land, Battlefield and Final Destination. Fountain of Dreams is singles-only;
+explicit requests for it in a three- or four-player simulator environment
+are rejected. Stages are distributed within each environment group.
+
+## Fresh combo curriculum
+
+Three-player groups can instead use [fresh team-combo practice](combo_practice.md#modes-and-policy-ownership),
+including a mixture of frozen imitation defenders and shared learning defenders.
+Its resets, escape endings and summaries apply only to three-player workers;
+ordinary singles and doubles keep their usual match rules. Disable the natural
+endgame bank for that mode. Loss weights distinguish the two combo defender
+groups even though both have three physical players.
+
 ## Three-player starts
 
 Before the replay bank fills, 2v1 lanes start ordinary three-player team matches
@@ -131,3 +146,10 @@ live simulator throughput; its fraction depends on match lengths, mode weights
 and prefix length. That run validates operation, not playing-strength gains.
 Detailed timing/configuration artifacts are under the ignored
 `reports/triage/mixed_envs_20260907/` directory in the isolated experiment checkout.
+
+Combo practice and ordinary randomized 2v1 can coexist. With
+`sim_combo_practice=True`, `sim_combo_practice_fraction` selects the fraction
+of three-player lanes that use drills; the rest retain ordinary 2v1 starts.
+Both combo and frozen-defender counts must be whole worker blocks.
+For 2,560 environments and worker size 64, `1v1:4,2v1:11,2v2:5` plus combo
+fraction `10/11` gives 20% singles, 5% ordinary 2v1, 50% drills and 25% 2v2.

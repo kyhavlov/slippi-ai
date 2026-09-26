@@ -2,7 +2,7 @@
 
 import collections
 import contextlib
-import itertools
+import dataclasses
 import logging
 from pathlib import Path
 import time
@@ -79,7 +79,13 @@ class JaxSimRolloutWorker:
       collect_combat_stats: bool = False,
       matchmaking=None,
       combo_practice=False,
+      combo_frozen_defender_envs=0,
+      combo_practice_envs=None,
       combo_defender_characters=None,
+      combo_attacker_characters=None,
+      combo_attacker_max_percent=0,
+      combo_defender_high_percent_probability=0,
+      combo_defender_nerfs=None,
       combo_practice_log_dir=None,
   ):
     self._num_envs = num_envs
@@ -108,7 +114,24 @@ class JaxSimRolloutWorker:
       dolphin_kwargs = list(dolphin_kwargs)
 
 
-    self.layout = Layout([kwargs['players'] for kwargs in dolphin_kwargs])
+    self.layout = Layout([kwargs['players'] for kwargs in dolphin_kwargs],
+                         combo_practice=combo_practice,
+                         combo_frozen_defender_envs=combo_frozen_defender_envs,
+                         combo_practice_envs=combo_practice_envs)
+    stages = []
+    for group in self.layout.groups:
+      pool = sim_env.SUPPORTED_STAGES if group.num_players == 2 else sim_env.DOUBLES_STAGES
+      for index, kwargs in enumerate(dolphin_kwargs[group.start:group.stop]):
+        stage = kwargs['stage']
+        if stage == melee.Stage.RANDOM_STAGE:
+          stage = pool[index % len(pool)]
+        if group.num_players > 2 and stage == melee.Stage.FOUNTAIN_OF_DREAMS:
+          raise ValueError('Fountain of Dreams is only available for 1v1 environments')
+        stages.append(stage)
+    combo_envs = np.zeros(num_envs, bool)
+    for group in self.layout.groups:
+      if group.name.startswith('combo'):
+        combo_envs[group.start:group.stop] = True
     self._num_players = self.layout.num_players
     self._flat_actions = agent_indices is not None
     if len(self.layout.groups) > 1 and (not self._flat_actions or not async_envs):
@@ -177,7 +200,12 @@ class JaxSimRolloutWorker:
 
       execution_config = controller_nerfs.config_from_checkpoint(kwargs['state']['config'])
       for row in np.arange(self._num_players)[env_slice]:
-        execution_configs[self.layout.env_indices[row]][int(execution_ports[row])] = execution_config
+        port = int(execution_ports[row])
+        config = (dataclasses.replace(execution_config, enabled=combo_defender_nerfs)
+                  if combo_envs[self.layout.env_indices[row]] and port == 1
+                  and combo_defender_nerfs is not None
+                  else execution_config)
+        execution_configs[self.layout.env_indices[row]][port] = config
 
       name_lookup = None
       if matchmaking is not None:
@@ -211,13 +239,6 @@ class JaxSimRolloutWorker:
     # config. The sim path still accepts the same high-level launch config as
     # the generic rollout worker.
     dolphin_kwargs_0 = dolphin_kwargs[0]
-    stages = [kwargs['stage'] for kwargs in dolphin_kwargs]
-    if any(stage is melee.Stage.RANDOM_STAGE for stage in stages):
-      stages = list(itertools.islice(
-          itertools.cycle(sim_env.SUPPORTED_STAGES),
-          self._num_envs,
-      ))
-
     # Get the environment to run ahead as much as possible.
     # Because we push env states to the agents once per main loop iteration,
     # we need to leave each agent with at least batch_steps - 1 actions in its
@@ -260,10 +281,18 @@ class JaxSimRolloutWorker:
         controller_nerfs=execution_configs,
         combo_practice=combo_practice,
         combo_defender_characters=combo_defender_characters,
+        combo_attacker_characters=combo_attacker_characters,
+        combo_attacker_max_percent=combo_attacker_max_percent,
+        combo_defender_high_percent_probability=combo_defender_high_percent_probability,
         combo_practice_trace_dir=(None if not combo_practice_log_dir else
                                   str(Path(combo_practice_log_dir) / 'traces')),
     )
     self._practice_metrics = None
+    if async_envs:
+      self._env_kwargs['combo_frozen_defender_envs'] = combo_frozen_defender_envs
+      self._env_kwargs['combo_practice_envs'] = combo_practice_envs
+    elif combo_frozen_defender_envs:
+      raise ValueError('Frozen combo defenders require async environments')
     if combo_practice:
       from slippi_ai.sim_env.combo_practice import Metrics
       self._practice_metrics = Metrics(combo_practice_log_dir)
@@ -641,7 +670,8 @@ class JaxSimRolloutWorker:
         assignment_stats[mode] = group_stats
     bank = getattr(self._env, 'endgame_bank', None)
     completed = self._env.pop_completed_games()
-    practice_stats = {} if self._practice_metrics is None else self._practice_metrics.record(completed)
+    practice_stats = {} if self._practice_metrics is None else self._practice_metrics.record(
+        [game for game in completed if game['mode'] == 'combo_practice'])
     return trajectories, {
         'modes': mode_stats,
         'reward': dict(

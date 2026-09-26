@@ -31,3 +31,23 @@ class ValueReturnsTest(unittest.TestCase):
     terminal = combat_returns(rewards, discounts, values, self.outcome(terminal=(4,)))
     self.assertEqual(float(cut[-1, 0]), 6)
     self.assertEqual(float(terminal[-1, 0]), 1)
+
+  def test_combo_cut_at_rollout_boundary_matches_unsplit_return(self):
+    rewards = jnp.array([[1.], [2.], [999.], [4.]])
+    discounts = jnp.array([[.5], [.5], [0.], [.5]])
+    values = jnp.array([[10.], [20.], [40.], [9999.], [8.]])
+    cut = self.outcome(truncated=(2,))
+    for terminal in (False, True):
+      with self.subTest(terminal=terminal):
+        ended = np.zeros((5, 1), bool)
+        ended[2] = terminal
+        outcome = cut._replace(episode_terminal=ended)
+        complete = combat_returns(rewards, discounts, values, outcome)
+        first = combat_returns(rewards[:2], discounts[:2], values[:3],
+                               GameOutcome(*(x[:3] for x in outcome)))
+        following = combat_returns(rewards[2:], discounts[2:], values[2:],
+                                   GameOutcome(*(x[2:] for x in outcome)))
+        np.testing.assert_array_equal(first, complete[:2])
+        np.testing.assert_array_equal(following, complete[2:])
+        self.assertEqual(float(first[-1, 0]), 2 if terminal else 22)
+        self.assertEqual(float(following[0, 0]), 0 if terminal else 40)

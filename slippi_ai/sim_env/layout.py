@@ -14,10 +14,11 @@ class Group:
   start: int
   stop: int
   player_start: int
+  mode: str = ''
 
   @property
   def name(self):
-    return {2: '1v1', 3: '2v1', 4: '2v2'}[self.num_players]
+    return self.mode or {2: '1v1', 3: '2v1', 4: '2v2'}[self.num_players]
 
   @property
   def num_envs(self):
@@ -29,15 +30,35 @@ class Group:
 
 
 class Layout:
-  def __init__(self, players):
+  def __init__(self, players, *, combo_practice=False, combo_frozen_defender_envs=0,
+               combo_practice_envs=None):
+    players = list(players)
     self.groups = []
     start = offset = 0
-    for count, configs in itertools.groupby(players, key=len):
-      configs = list(configs)
+    remaining = combo_frozen_defender_envs
+    practice_remaining = (sum(len(p) == 3 for p in players) if combo_practice_envs is None
+                          else combo_practice_envs) if combo_practice else 0
+    if practice_remaining < remaining or practice_remaining < 0:
+      raise ValueError('Combo count must include all frozen defender environments')
+    if remaining < 0 or (remaining and not combo_practice):
+      raise ValueError('Frozen combo defenders require combo practice and a nonnegative count')
+    modes = []
+    for configs in players:
+      mode = ''
+      if practice_remaining and len(configs) == 3:
+        mode = 'combo_frozen' if remaining else 'combo'
+        remaining = max(remaining - 1, 0)
+        practice_remaining -= 1
+      modes.append(mode)
+    if remaining or practice_remaining:
+      raise ValueError('Combo count exceeds three-player environments')
+    for (count, mode), configs in itertools.groupby(
+        zip(players, modes), key=lambda item: (len(item[0]), item[1])):
+      configs = [p for p, _ in configs]
       if count not in TEAM_IDS or any(tuple(sorted(p)) != tuple(range(1, count + 1))
                                      for p in configs):
         raise ValueError('Sim player ports must be contiguous, starting at 1, with 2, 3, or 4 players')
-      self.groups.append(Group(count, start, start + len(configs), offset))
+      self.groups.append(Group(count, start, start + len(configs), offset, mode))
       start += len(configs)
       offset += count * len(configs)
     if not self.groups:

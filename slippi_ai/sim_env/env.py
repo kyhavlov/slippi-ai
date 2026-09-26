@@ -50,6 +50,8 @@ _MELEE_TO_SIM_STAGE = {
     melee.Stage.FINAL_DESTINATION: melee_sim.Stage.FINAL_DESTINATION,
 }
 SUPPORTED_STAGES = tuple(_MELEE_TO_SIM_STAGE)
+DOUBLES_STAGES = tuple(stage for stage in SUPPORTED_STAGES
+                       if stage != melee.Stage.FOUNTAIN_OF_DREAMS)
 SUPPORTED_CHARACTERS = tuple(melee.Character(int(character))
                              for character in melee_sim.Character)
 _CHARACTER_BY_NAME = {
@@ -94,6 +96,9 @@ class SimBatchedEnvironment:
       controller_nerfs=None,
       combo_practice=False,
       combo_defender_characters=None,
+      combo_attacker_characters=None,
+      combo_attacker_max_percent=0,
+      combo_defender_high_percent_probability=0,
       combo_practice_trace_dir=None,
   ):
     self._num_envs = num_envs
@@ -142,15 +147,19 @@ class SimBatchedEnvironment:
     for item in stages:
       if item not in SUPPORTED_STAGES:
         raise ValueError(f'SimBatchedEnvironment currently supports {SUPPORTED_STAGES}.')
+      if self._num_players > 2 and item == melee.Stage.FOUNTAIN_OF_DREAMS:
+        raise ValueError('Fountain of Dreams is only available for 1v1 environments')
     self._stage_by_env = np.asarray(stages, dtype=object)
     self._practice = None
     if combo_practice:
-      if (self._num_players != 3 or any(s != melee.Stage.FINAL_DESTINATION for s in stages)
-          or stocks != 1 or endgame_bank is not None):
-        raise ValueError('Combo practice requires fresh FD three-player one-stock environments')
+      if self._num_players != 3 or stocks != 1 or endgame_bank is not None:
+        raise ValueError('Combo practice requires fresh three-player one-stock environments')
       from slippi_ai.sim_env.combo_practice import Practice
       self._practice = Practice(num_envs, seed_offset, combo_practice_trace_dir, action_delay,
-                                defender_characters=combo_defender_characters)
+                                defender_characters=combo_defender_characters,
+                                attacker_characters=combo_attacker_characters,
+                                attacker_max_percent=combo_attacker_max_percent,
+                                defender_high_percent_probability=combo_defender_high_percent_probability)
 
     # Static lanes use explicit rosters or cycle through the supplied pool.
     # Dynamic matchmaking replaces these rosters before native initialization.
@@ -344,11 +353,6 @@ class SimBatchedEnvironment:
       env_slice = slice(0, self._num_envs)
     write_outcomes(self._observation_frame, self._last_step_info.terminal,
                    needs_reset, output, self._num_players, env_slice)
-    if self._practice is not None:
-      rows = output.reshape(self._num_players, -1)[:, env_slice]
-      rows['terminal'] = False
-      rows['episode_terminal'] = self._last_step_info.terminal['done'].astype(bool) & ~needs_reset
-      rows['truncated'] = rows['episode_terminal']
 
   def current_state(self, needs_reset: np.ndarray | None = None) -> EnvOutput:
     needs_reset = np.zeros(self._num_envs, dtype=np.bool_) if needs_reset is None else needs_reset

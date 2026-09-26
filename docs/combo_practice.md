@@ -1,121 +1,177 @@
-# Fox–Sheik combo practice
+# Team-combo practice
 
-Status: implemented and validated with real-model training and exact trace replay.
-Last observed experiment (2026-09-17 UTC): fresh v21 imitation, Sheik-only victim,
-1,024 environments, 80-frame rollouts, LR 1e-5 and teacher-KL weight 0.003.
-Attacker tags are randomized with balanced reset-time exposure: Fox uses
-Cody/Ralph/Dragunov; Sheik uses Darkatma/Tempo. Attacker controller nerfs are off;
-the base 21-frame policy delay remains. The frozen original IL defender remains
-Sheik/Darkatma with enabled controller nerfs.
-The September 16 replacement repairs missing FP16 critic loss scaling, with
-all other training settings preserved. Fresh run: iy53qkf0. The preceding
-expanded-name run exsofxc8 is retained at update 10,549.
-[Repair and launch report](../reports/triage/combo_practice_20260915/wide_tags80_no_nerfs/critic_audit_20260916/report.md).
-The previous fixed-name KL .005 run stopped at update 15,000; its checkpoint and
-history are retained. The earlier 160-frame run stopped at update 2,924.
-The resumed run has no step/time cap, finite actor-KL stop, or automatic rollback.
-Its finite actor-KL excursions are logged; nonfinite metrics remain errors.
-Historical pilots and their changed settings are recorded in the
-[experiment journal](experiment_journal.md).
+Combo practice uses fresh native three-player starts: two attackers attempt to
+convert a grab into damage or a KO against one defender. It can share a training
+batch with ordinary matches and use frozen or learning defenders. The detector
+and reward arithmetic stay native; Python handles configuration, trajectories
+and complete-attempt summaries. The captured-state curriculum is
+[archived](archive/retired_experiments.md).
 
-[Early pilot highlights](http://127.0.0.1:8001/tools/viewer/combo_highlights_2101/gallery.html?clip=b07_e02):
-nine selected combos from checkpoint 2,101, with all 64 Fox/Falco/Falcon attempts available.
+## Modes and policy ownership
 
-[Rollout gallery](http://127.0.0.1:8001/tools/viewer/combo_practice_20260915/gallery.html?clip=b01_e07):
-64 unfiltered randomized attempts from the resumed checkpoint at update 848.
-See the [resume and viewer report](../reports/triage/combo_practice_20260915/resume_and_views.md)
-for the launch, throughput, validation and individual inspection links.
-
-Each episode starts on Final Destination with Fox and Sheik on one team and one
-opponent chosen uniformly from Fox, Falco, Sheik, Marth, Falcon, Peach, Puff and
-Yoshi. Fox or Sheik is the grabber with equal probability. Both attackers start
-at 0%, grounded at valid positions; the defender is held in a real native grab.
-The free teammate is sampled within 60% of FD's full horizontal width from the
-grabber, clipped to valid ground. The defender starts at exactly 0% with 20%
-probability, otherwise an integer percent uniformly from 1 through 100.
-Both attackers' placement leaves an 8% stage-width margin at each ledge; the
-held defender follows the source grab pose and can extend beyond that margin.
-
-Use the earlier punish cutoff: hitstun, hitlag, capture/release and knockdown/
-getup/tech states preserve the attempt; actionable ground control or a ledge
-grab ends it immediately; six consecutive actionable air frames end it anywhere,
-including offstage. New hostile hits restart the air counter. Target death ends
-the attempt. A 1,800-frame limit classifies stalls separately. Preserve all KO
-rewards, including bottom blast-zone deaths. Report all-KO and top/side/bottom
-rates separately. Keep normal reward coefficients and remove only the additional
-teammate-handoff damage reward; handoff counters remain available.
-
-The first pilot started from the existing v21 900k imitation checkpoint (1536x3),
-with fresh RL optimizer state. A frozen copy controls the defender; only Fox and
-Sheik trajectories train. All three players use enabled controller-nerf defaults.
-All environments are this scripted task, with no mined-state bank or ordinary
-matches. LR is 1e-5, teacher KL .003, reward half-life four seconds, and the budget
-was initially 1,000 actual policy updates excluding optimizer burn-in. The
-larger resumed run preserves the policy, critic and optimizer states and raises
-that target to 5,000, subsequently removed at the user’s request. Keep the eight
-existing player-name options, balanced within each fixed character.
-
-Metrics describe complete attempts, independently of PPO rollout boundaries:
-added hostile damage, all-KO rate, top/side KO rate, bottom KO rate, duration of
-successful attempts and duration overall. Record counts, starting percent,
-end reason, grabber, initial geometry, friendly fire and attacker deaths.
-Aggregate by defender character and starting-percent band (0, 1–25, 26–50,
-51–75, 76–100). Empty groups remain missing, not zero. Retain individual attempts
-and sampled replayable traces. Use frozen-defender, shared-seed evaluations of
-the initial and final attackers to separate learning from sampling variation.
-
-Implementation checks cover valid native grab links and positions, all sixteen
-grabber/defender combinations, percent sampling, terminal reward preservation,
-reset/episode boundaries, 21-frame input delay, controller executor reset state,
-frozen defender exclusion from gradients, and exact replay of saved traces.
-Practice endpoints must end this task's return rather than bootstrap an
-imagined full-game continuation; they must not fabricate full-game win labels.
-
-The captured curriculum has been [archived](archive/retired_experiments.md).
-This mode uses fresh three-player scripted resets. Its detector
-and scalar reward arithmetic stay native; Python handles configuration,
-trajectory plumbing and episode summaries.
-
-Set `config.actor.sim_combo_defender_pool=sheik` to restrict practice victims;
-a comma-separated subset of the eight supported defenders is also accepted.
-Leaving it empty preserves the original uniform eight-character sampling.
-`sim_character_pool` must include Fox, Sheik and the selected defenders: the
-attacker roster stays Fox/Sheik regardless of the defender restriction.
-
-Enable `config.actor.sim_combo_practice=True`, with `sim_env_mix=2v1:1`,
-`async_envs=True`, `sim_endgame_capacity=0`, `sim_2v1_stocks=1`, Fox, Sheik and the selected defenders in
-`sim_character_pool`, FD as the stage, and an `other` frozen opponent. Set
+Enable `config.actor.sim_combo_practice=True` with native asynchronous environments,
+`sim_endgame_capacity=0`, `sim_2v1_stocks=1`, an AI opponent and
 `config.learner.reward.handoff_damage_ratio=0`. The main learner controls team1
-(Fox and Sheik); team0 is the frozen defender. The training controller-nerf
-override applies to all three players in this mode. Normal Sheik/Zelda
-transformations and their existing reward penalty remain gameplay mechanics.
+(the attackers); team0 is the defender. Use `sim_env_mix='2v1:1'` for an all-drill
+batch, or mix in ordinary matches. Singles and doubles retain four-stock starts
+and full-game boundaries; ordinary 2v1 uses the configured one-stock start.
 
-The actor writes `combo_practice/attempts.jsonl` and `summary.json` under the
-experiment directory. Summaries include all attempts, each victim character,
-and each character/starting-percent band. Undefined rates and time-to-KO are
-omitted. W&B `combo_practice` receives averages for each logging window, while
-`combo_practice_cumulative` retains process-lifetime summaries. Before the
-metrics correction at update 1,287, `combo_practice` contained cumulative
-averages; those earlier points have a different averaging window. Completion
-collection waits for the worker publication counts so asynchronous queue feeder
-threads cannot leave the charts far behind simulation. Eight initial lane0
-attempts retain native state, input intent, executed input, observations and
-executor configuration/state under `combo_practice/traces`; verify them with
-`slippi_ai.sim_env.combo_practice.verify_trace`.
+`actor.sim_combo_practice_fraction` selects the fraction of three-player lanes
+that become drills (default 1). The remaining three-player lanes play ordinary
+2v1. With `sim_env_mix='1v1:1,2v1:2,2v2:1'` and practice fraction 1, the batch
+is 25% singles, 50% combo practice and 25% doubles. Practice allocation must
+occupy whole workers of `actor.inner_batch_size` environments.
 
-The native setup uses the source grounded Wait, accepted-grab callbacks, and
-VS countdown input-unlock routine. It does not simulate a hidden warmup or
-restore captured replay history. Source smoke, both-grabber/eight-defender
-throw checks, 21-frame held continuation, exact replay, sampling/sharding,
-reward-component and task-return checks cover the integration.
+- `opponent.type=other` keeps the opponent frozen; only attacker trajectories train.
+- `opponent.type=self` with `opponent.train=True` trains one shared policy in all
+  three roles and all ordinary-game perspectives.
+- Under shared self-play, `actor.sim_combo_frozen_defender_fraction=0.5` assigns
+  half the drill defenders to the frozen imitation teacher. The other drills
+  retain a learning defender. This fraction defaults to zero and must also
+  allocate whole workers. Frozen defenders receive no learner updates or loss.
 
-Every new attempt supplies neutral input for the policy's 21-frame delay,
-discarding commands still in flight from the previous attempt before they can
-enter the controller executor. These are ordinary visible simulation frames.
-The RNN and previous requested-action conditioning reset at the entry state;
-the trajectory carries the same neutral seed and physical-input history so PPO
-reconstructs the actor's likelihoods correctly. End-to-end tests cover this
-boundary across repeated resets, including batched inference and process runahead.
+The frozen and learning combo groups stay distinct. Each group's mean policy/value
+loss receives its environment fraction even when frozen players, eliminated
+players or reset masks reduce valid samples. With 2,304 environments split into
+four groups of 576, inference has 6,912 rows and learning has 6,336 rows;
+2,112-row microbatches divide the learning batch three ways. Size microbatches
+for the actual training rows and check capacity on the intended checkpoint and
+hardware. The [v49 correction](experiment_history/2026-09-18.md#v49-environment-count-correction)
+records why that experiment retained 2,304 environments.
+
+`controller_nerfs.enabled` supplies the training override for all players.
+`actor.sim_combo_defender_nerfs` overrides only physical combo defenders,
+independently of policy ownership, and never ordinary-game port 1. Its default
+`None` inherits the controlling policy's setting. For defender-only nerfs, use
+`controller_nerfs.enabled=False` and `sim_combo_defender_nerfs=True`.
+
+## Sampling and stages
+
+The supported characters are Fox, Falco, Sheik, Marth, Captain Falcon, Peach,
+Jigglypuff and Yoshi. An empty `actor.sim_combo_attacker_pool` keeps Fox/Sheik;
+a comma-separated subset samples both attackers independently at each reset,
+including duplicates. `actor.sim_combo_defender_pool` independently samples the
+defender; empty means all eight, and `sheik` restricts it to Sheik.
+`actor.sim_character_pool` must contain the selected attackers and defenders.
+All-eight sampling yields 512 ordered rosters uniformly by attempt; differing
+attempt durations can still produce unequal frame exposure.
+
+The existing [character/name allowlist](dynamic_character_names.md) applies to
+all roles. Names resolve against the controlling model, with balanced reset-time
+exposure within each character/port and deduplicated aliases. Characters with
+more permitted names do not receive extra character exposure.
+
+`actor.sim_combo_attacker_max_percent` defaults to 0; setting it to 150 samples
+each attacker independently from integer percents 0–150. The default defender
+starts at 0% with probability 20%, otherwise uniformly at 1–100%.
+`actor.sim_combo_defender_high_percent_probability=0.2` instead uses a uniform
+101–150% branch 20% of the time, giving overall probabilities 16% zero,
+64% 1–100 and 20% 101–150. The high-percent branch defaults to zero.
+
+`config.dolphin.stage=RANDOM_STAGE` selects Stadium, Yoshi's Story, Dream Land,
+Battlefield or Final Destination for drills and all ordinary team formats.
+Explicit Fountain of Dreams requests are rejected for teams; singles retain
+all six stages. Starts use the solid main floor, excluding pass-through platforms.
+The grabber is chosen equally between the two attackers; both start grounded,
+with an 8% stage-width ledge margin. The free teammate is sampled within 60%
+of the stage's full width from the grabber, clipped to valid ground. The held
+defender follows the native grab pose and may extend beyond the margin.
+
+The initializer uses source grounded Wait, accepted-grab callbacks and the VS
+countdown input-unlock routine. Yoshi's CatchPull uses the first source-valid
+Catch frame from its extracted attributes. No hidden warmup or captured history
+is restored. Normal Sheik/Zelda transformations and the configured Zelda penalty
+remain gameplay mechanics.
+
+## Attempt boundaries and returns
+
+Escape is the default outside forced states. Hitstun, all hitlag, capture/release,
+knockdown/getup/tech, shield break and forced status recovery preserve the attempt.
+Attacks, specials, dodges and their landing/recovery lag count toward escape,
+without testing animation interruptibility. A ledge grab ends the attempt
+immediately; four consecutive free grounded frames or six consecutive free air
+frames end it anywhere, including offstage. New hits/forced states reset both
+counters; switching ground/air resets the previous mode's counter. Defender
+death ends the drill at death entry, and a 1,800-frame limit classifies stalls.
+
+Escapes, duration cutoffs and defender death-entry cuts bootstrap the final
+critic value with the configured discount. A KO retains its incoming stock
+reward, including bottom deaths, and resets the following frame without waiting
+for death animations or adding a drill terminal-win reward. Native resolved
+match endings retain the configured team-win reward and zero continuation.
+The next reset contributes no reward or value to the previous attempt. Other
+[reward coefficients](rewards.md) remain configured normally; only the extra
+handoff damage reward must be zero, while handoff counters remain available.
+
+Each new attempt supplies neutral input for the policy's action delay (21 frames
+in the retained recipes), discarding commands in flight before they enter the
+controller executor. These are visible simulation frames. RNN and previous
+requested-action conditioning reset at entry; trajectories carry the same neutral
+seed and physical-input history so PPO reconstructs actor likelihoods correctly.
+
+## Metrics and replay
+
+The experiment's `combo_practice/` directory contains `attempts.jsonl`,
+`summary.json` and `matchups.json`. Records retain ordered attackers, defender,
+physical grabber, stage, starting percents/geometry, end reason, added hostile
+damage, KO direction, duration, friendly fire and attacker deaths. Summaries
+include all-KO/top-side/bottom rates, overall duration and time-to-KO, defender
+character and percent bands 0, 1–25, 26–50, 51–75, 76–100, 101–125 and 126–150.
+Missing groups and undefined rates remain absent, not zero success.
+
+Summaries exclude ordinary matches and separate `defender_policy/imitation`
+from `defender_policy/learning`. Mode/name exposure distinguishes `1v1`,
+`combo_frozen`, `combo`, `2v1` and `2v2`. `matchups.json` combines attacker order
+into up to 288 attacker-pair/defender groups; its detailed keys are file-only.
+The launch wrapper also keeps detailed character/name exposure in local
+`metrics.jsonl`. W&B `combo_practice` reports each logging window;
+`combo_practice_cumulative` reports the current process lifetime. Counters restart
+on resume, so compare compatible windows and keep restart segments separate.
+
+Collection waits for worker publication counts so queue feeder threads do not
+leave charts behind simulation. Each traced group's first eight lane-0 attempts
+retain native state, requested/executed inputs, observations and executor
+configuration/state in `combo_practice/traces/<group>/attempt_*`. Verify with
+`slippi_ai.sim_env.combo_practice.verify_trace`. Frozen-defender, shared-start
+comparisons separate attacker progress from changing defense and sampling;
+drill success alone does not establish full-game strength.
+
+## Mixed-batch example
+
+Run on training-host from the configured project environment. Set `V21_TEACHER`
+to an immutable checkpoint, `NAME_ALLOWLIST` to the desired character/name
+mapping and `MSL_ROOT` to the matching simulator checkout. The existing launch
+script supplies Discord priority and defaults to a bounded 154-step smoke;
+choose the runtime limit explicitly for an authorized long run. This illustrates
+the mixed-batch API, not the current V53 experiment's reward/learning recipe.
+
+```bash
+NUM_ENVS=2304 INNER_BATCH_SIZE=64 MICROBATCH_SIZE=2112 \
+SIM_ENV_MIX='1v1:1,2v1:2,2v2:1' \
+CHARACTER_POOL='fox,falco,sheik,marth,cptfalcon,peach,jigglypuff,yoshi' \
+bash scripts/rl_decomp_demo.sh \
+  --config.teacher="$V21_TEACHER" \
+  --config.agent.name_allowlist="$NAME_ALLOWLIST" \
+  --config.dolphin.stage=RANDOM_STAGE \
+  --config.actor.sim_combo_practice=True \
+  --config.actor.sim_combo_practice_fraction=1 \
+  --config.actor.sim_2v1_stocks=1 \
+  --config.actor.sim_combo_frozen_defender_fraction=0.5 \
+  --config.actor.sim_endgame_capacity=0 \
+  --config.actor.sim_combo_attacker_pool=fox,falco,sheik,marth,cptfalcon,peach,jigglypuff,yoshi \
+  --config.actor.sim_combo_defender_pool=fox,falco,sheik,marth,cptfalcon,peach,jigglypuff,yoshi \
+  --config.actor.sim_combo_attacker_max_percent=150 \
+  --config.actor.sim_combo_defender_high_percent_probability=0.2 \
+  --config.controller_nerfs.enabled=True \
+  --config.learner.teacher_mbs=2112 \
+  --config.learner.value_mbs=2112 \
+  --config.learner.learning_rate=1e-5 \
+  --config.learner.policy_gradient_weight=3 \
+  --config.learner.kl_teacher_weight=1e-2 \
+  --config.learner.reward.handoff_damage_ratio=0 \
+  --config.learner.ppo.max_mean_actor_kl=inf
+```
+
 
 ## Presentation and optional video export
 
@@ -138,4 +194,21 @@ node /mnt/nvme0/projects/melee-sim-light/tools/viewer/export_video.mjs \
   reports/triage/combo_practice_20260915/sheik_26_50_views/b04_e07.msltrace.json
 ```
 
-The September15 higher-LR trial resumed at3e-5 from update5,578, hit the unchanged actor-KL guard, and restored the exact1e-5checkpoint/settings. The original run continues uncapped. Details: [LR trial result](../reports/triage/combo_practice_20260915/lr3_trial/result.md).
+## Experiment history
+
+Dated pages preserve launch configurations, measurements and corrections:
+
+- [September 15](experiment_history/2026-09-15.md): original Fox/Sheik pilots,
+  galleries, the update-1,287 interval-metric correction and higher-LR trials.
+- [September 16](experiment_history/2026-09-16.md) and
+  [September 17](experiment_history/2026-09-17.md): fixed/wider names, critic
+  FP16 scaling repair, uncapped continuation, comparisons and retained final run.
+- [September 18](experiment_history/2026-09-18.md): all-character and learning
+  defenders, escape-detector correction, four-frame ground grace and mixed launch.
+  Earlier aggregates/highlights use their recorded detector and six-stage mix.
+- [September 19 stage correction](experiment_history/2026-09-19.md#v49-team-stage-restriction),
+  [September 21 escape bootstrap](experiment_history/2026-09-21.md#v49-escape-bootstrapping-correction)
+  and [September 22 death-entry bootstrap](experiment_history/2026-09-22.md#v51-early-ko-bootstrap-run--validation-and-launch)
+  explain the current stage and return semantics.
+
+See the [experiment index](experiment_journal.md) for the active run and open questions.

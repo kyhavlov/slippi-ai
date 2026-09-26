@@ -110,6 +110,8 @@ learning before rejecting slower starts or favoring more aggressive updates.
   `scripts/eval_decomp_demo.sh`. See `docs/decomp_fp16_rl.md` for native source
   requirements, TensorFlow conversion, measured throughput, and validation.
 - Use a four-second reward half-life for new RL experiments unless explicitly overridden.
+- Fountain of Dreams is singles-only. Never use it for regular 2v1/2v2
+  training games or combo drills; team formats use the other five stages.
 
 ### 4. Evaluation & Deployment
 - `scripts/eval_doubles.py:1` pits agents vs each other/humans using `DOLPHIN_PATH`/`ISO_PATH`.

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +22,77 @@ NERFS = {p: controller_nerfs.Config(enabled=True) for p in PLAYERS}
 
 
 class ComboPracticeTest(unittest.TestCase):
+  def test_high_percent_sampling_and_worker_partitions(self):
+    options = dict(defender_characters=(7,), attacker_max_percent=150,
+                   defender_high_percent_probability=.2)
+    whole = Practice(16, 37, **options)
+    parts = [Practice(8, seed, **options) for seed in (37, 45)]
+    samples = []
+    for _ in range(1024):
+      for name in ('characters', 'percents', 'seeds'):
+        np.testing.assert_array_equal(getattr(whole, name),
+            np.concatenate([getattr(part, name) for part in parts]))
+      samples.append(whole.percents.copy())
+      whole.prepare(np.arange(16))
+      for part in parts:
+        part.prepare(np.arange(8))
+    samples = np.concatenate(samples)
+    defender = samples[:, 0]
+    self.assertAlmostEqual(float((defender == 0).mean()), .16, delta=.015)
+    self.assertAlmostEqual(float(((defender >= 1) & (defender <= 100)).mean()), .64, delta=.015)
+    self.assertAlmostEqual(float((defender > 100).mean()), .2, delta=.015)
+    self.assertEqual(set(defender), set(range(151)))
+    for port in (1, 2):
+      self.assertEqual(set(samples[:, port]), set(range(151)))
+      self.assertAlmostEqual(float(samples[:, port].mean()), 75, delta=1.5)
+    self.assertLess(abs(np.corrcoef(samples[:, 1:].T)[0, 1]), .03)
+    for options in (dict(attacker_max_percent=-1), dict(attacker_max_percent=151),
+                    dict(attacker_max_percent=1.5), dict(defender_high_percent_probability=-.1),
+                    dict(defender_high_percent_probability=1.1)):
+      with self.subTest(options=options), self.assertRaises(ValueError):
+        Practice(1, 0, **options)
+
+  def test_randomized_rosters_cover_all_triples_and_worker_partitions(self):
+    whole = Practice(16, 37, attacker_characters=CHARACTERS)
+    parts = [Practice(8, seed, attacker_characters=CHARACTERS) for seed in (37, 45)]
+    rosters = []
+    for _ in range(1024):
+      for name in ('characters', 'percents', 'seeds'):
+        np.testing.assert_array_equal(getattr(whole, name),
+            np.concatenate([getattr(part, name) for part in parts]))
+      rosters.extend(map(tuple, whole.characters.copy()))
+      np.testing.assert_array_equal(whole.percents[:, 1:], 0)
+      whole.prepare(np.arange(16))
+      for part in parts:
+        part.prepare(np.arange(8))
+    self.assertEqual(len(set(rosters)), len(CHARACTERS) ** 3)
+    rosters = np.asarray(rosters)
+    for port in range(3):
+      for character in CHARACTERS:
+        self.assertAlmostEqual(float((rosters[:, port] == character).mean()), 1/8, delta=.015)
+
+  def test_matchup_details_stay_out_of_wandb_summaries(self):
+    with tempfile.TemporaryDirectory() as directory:
+      metrics = Metrics(directory)
+      row = dict(defender=7, attackers=[1, 22], start_percent=0, added_damage=30,
+                 ko=True, ko_direction='top', frames=120, end_reason='ko')
+      recorded = metrics.record([row, dict(row, attackers=[22, 1])])
+      expected = {'all', 'defender_policy/imitation', 'defender_policy/learning',
+                  *(melee.Character(c).name.lower() for c in CHARACTERS),
+                  *(f'{melee.Character(c).name.lower()}/{band}' for c in CHARACTERS
+                    for band in ('0', '1-25', '26-50', '51-75', '76-100', '101-125', '126-150'))}
+      self.assertEqual(set(recorded), expected)
+      self.assertEqual(set(metrics.summary()), expected)
+      self.assertEqual(set(metrics.flush()), expected)
+      matchups = json.loads((Path(directory) / 'matchups.json').read_text())
+      self.assertEqual(list(matchups), ['fox+falco/vs/sheik'])
+      self.assertEqual(matchups['fox+falco/vs/sheik']['attempts'], 2)
+      self.assertEqual(matchups['fox+falco/vs/sheik']['ko_rate'], 1)
+      self.assertEqual(matchups['fox+falco/vs/sheik']['added_damage'], 30)
+      metrics.record([dict(row, start_percent=150), dict(row, start_percent=101)])
+      self.assertEqual(metrics.summary()['sheik/126-150']['attempts'], 1)
+      self.assertEqual(metrics.summary()['sheik/101-125']['attempts'], 1)
+
   def test_sampling_is_uniform_and_invariant_to_worker_partition(self):
     whole = Practice(16, 37)
     parts = [Practice(8, seed) for seed in (37, 45)]
@@ -78,6 +150,8 @@ class ComboPracticeTest(unittest.TestCase):
     for characters in ((), (19,), (1, 19)):
       with self.subTest(characters=characters), self.assertRaises(ValueError):
         Practice(1, 0, defender_characters=characters)
+      with self.subTest(attackers=characters), self.assertRaises(ValueError):
+        Practice(1, 0, attacker_characters=characters)
 
   def test_old_commands_are_neutral_for_exactly_the_new_episode_delay(self):
     env = sim_env.SimBatchedEnvironment(1, PLAYERS, stocks=1, combo_practice=True, action_delay=21)
@@ -96,18 +170,50 @@ class ComboPracticeTest(unittest.TestCase):
     finally:
       env.stop()
 
-  def test_practice_returns_keep_incoming_reward_without_bootstrap_or_fake_win(self):
+  def test_cut_bootstrap_and_legacy_episode_terminal_handling(self):
     shape = (5, 1)
     ended = np.zeros(shape, bool)
     ended[2] = True
-    result = GameOutcome(np.zeros(shape), np.zeros(shape, bool), ended, ended)
-    returns = combat_returns(jnp.array([[1.], [2.], [0.], [4.]]),
-        jnp.full((4, 1), .5), jnp.full(shape, 100.), result)
-    np.testing.assert_array_equal(returns[:, 0], [2, 2, 0, 54])
-    ordinary = result._replace(episode_terminal=())
-    legacy = combat_returns(jnp.array([[1.], [2.], [0.], [4.]]),
-        jnp.full((4, 1), .5), jnp.full(shape, 100.), ordinary)
-    np.testing.assert_array_equal(legacy[:, 0], [27, 52, 100, 54])
+    outcome = GameOutcome(np.zeros(shape), np.zeros(shape, bool), ended,
+                          np.zeros(shape, bool))
+    rewards = jnp.array([[1.], [2.], [999.], [4.]])
+    discounts = jnp.array([[.5], [.5], [0.], [.5]])
+    for value in (100., -100.):
+      with self.subTest(escape_value=value):
+        values = jnp.array([[0.], [0.], [value], [9999.], [8.]])
+        escape = combat_returns(rewards, discounts, values, outcome)
+        np.testing.assert_array_equal(escape[:, 0],
+                                      [2 + .25 * value, 2 + .5 * value, value, 8])
+        ko = combat_returns(rewards, discounts, values,
+                            outcome._replace(episode_terminal=ended))
+        np.testing.assert_array_equal(ko[:, 0], [2, 2, 0, 8])
+
+  def test_practice_end_flags_distinguish_escapes_from_kos_and_elimination(self):
+    env = sim_env.SimBatchedEnvironment(6, PLAYERS, stocks=1, combo_practice=True)
+    output = np.zeros(24, OUTCOME_DTYPE)
+    output['result'] = -1
+    try:
+      # Ground, air, ledge, timeout, defender KO, attacker-team elimination.
+      env._practice.windows[:, 0]['end_reason'] = [2, 3, 5, 4, 1, 0]
+      env.last_step_info.terminal['done'] = True
+      env.last_step_info.terminal['match_ended'] = [0, 0, 0, 0, 1, 1]
+      env._env.current_frame['slots'][4, 0]['stocks'] = 0
+      env._env.current_frame['slots'][5, 1:3]['stocks'] = 0
+      env.write_outcomes(output, np.zeros(6, bool), slice(1, 7))
+      rows = output.reshape(3, 8)
+      np.testing.assert_array_equal(rows['truncated'][:, 1:7],
+                                    np.tile([1, 1, 1, 1, 0, 0], (3, 1)))
+      np.testing.assert_array_equal(rows['terminal'][:, 1:7],
+                                    np.tile([0, 0, 0, 0, 1, 1], (3, 1)))
+      self.assertFalse(rows['episode_terminal'].any())
+      np.testing.assert_array_equal(rows['result'][:, 5:7], [[0, 1], [1, 0], [1, 0]])
+      np.testing.assert_array_equal(rows['result'][:, [0, 7]], -1)
+      # Reset frames cannot inherit terminal flags from the prior attempt.
+      env.write_outcomes(output, np.ones(6, bool), slice(1, 7))
+      for field in ('truncated', 'terminal', 'episode_terminal'):
+        self.assertFalse(rows[field][:, 1:7].any())
+    finally:
+      env.stop()
 
   def test_live_resets_terminal_observation_and_trace(self):
     with tempfile.TemporaryDirectory() as directory:
@@ -124,7 +230,8 @@ class ComboPracticeTest(unittest.TestCase):
           np.testing.assert_array_equal(reset, previous_done)
           env.write_outcomes(output, reset)
           done = env.last_step_info.terminal['done'].astype(bool)
-          np.testing.assert_array_equal(output['episode_terminal'].reshape(3, 2), np.tile(done, (3, 1)))
+          np.testing.assert_array_equal(output['truncated'].reshape(3, 2), np.tile(done, (3, 1)))
+          self.assertFalse(output['episode_terminal'].any())
           self.assertFalse(output['terminal'].any())
           if reset.any():
             for states in env._execution.states.values():
@@ -154,7 +261,8 @@ class ComboPracticeTest(unittest.TestCase):
 
   def test_multiprocess_practice_matches_single_process(self):
     kwargs = dict(num_envs=4, players=[PLAYERS] * 4, stage=[melee.Stage.FINAL_DESTINATION] * 4,
-                  seed_offset=11, stocks=1, combo_practice=True, combo_defender_characters=(7,),
+                  seed_offset=11, stocks=1, combo_practice=True,
+                  combo_defender_characters=CHARACTERS, combo_attacker_characters=CHARACTERS,
                   controller_nerfs=NERFS)
     reference = sim_env.AsyncSimBatchedEnvironment(**kwargs)
     parallel = None
@@ -181,7 +289,7 @@ class ComboPracticeTest(unittest.TestCase):
 
   def test_logging_windows_do_not_reuse_earlier_attempts(self):
     metrics = Metrics()
-    first = dict(defender=1, start_percent=0, added_damage=10, ko=False,
+    first = dict(defender=1, attackers=[1, 7], start_percent=0, added_damage=10, ko=False,
                  ko_direction=None, frames=60, end_reason='air_escape')
     second = dict(first, added_damage=30, ko=True, ko_direction='top',
                   frames=120, end_reason='ko')
