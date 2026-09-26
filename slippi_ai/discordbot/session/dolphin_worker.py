@@ -272,7 +272,9 @@ class DolphinWorker:
                     self._action_cache.clear()
                     self._dead_frames = 0
                     self._pressed_start = False
-                game = get_game(gamestate, ports=self._player_order)
+                game = get_game(
+                    gamestate, ports=self._player_order,
+                    legacy_observation_compat=False)
                 self._exchange.observation_slots[observation_slot].write_row(
                     self.batch_row, game)
                 self._last_state = gamestate

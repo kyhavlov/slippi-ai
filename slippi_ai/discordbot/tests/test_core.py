@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from collections import deque
+import threading
 import unittest
+from unittest import mock
 from types import SimpleNamespace
 from pathlib import Path
 
 import melee
+import numpy as np
 
 from slippi_ai.discordbot.coordinator import normalize_connect_code
 from slippi_ai.discordbot.domain import (
@@ -31,7 +35,7 @@ from slippi_ai.discordbot.session.state_machine import (
     MatchCoordinator,
 )
 from slippi_ai.discordbot.inference.protocol import InferenceResult, InitialAction
-from slippi_ai.discordbot.inference.shared_memory import ActionToken
+from slippi_ai.discordbot.inference.shared_memory import ActionToken, SharedExchange
 from slippi_ai.discordbot.session.dolphin_worker import (
     DolphinWorker,
     build_player_order,
@@ -313,6 +317,42 @@ class RollbackActionTest(unittest.TestCase):
         self.assertIs(cache.action_for_frame(1, 2, 100, first), first)
         repeated = cache.action_for_frame(1, 2, 100, second)
         self.assertEqual(repeated.main_stick.x, first.main_stick.x)
+
+
+class LiveObservationTest(unittest.TestCase):
+    def test_projectiles_and_randall_reach_shared_observations(self):
+        game = melee.GameState()
+        game.frame = 100
+        game.stage = melee.Stage.YOSHIS_STORY
+        game.players = {port: melee.PlayerState() for port in (1, 2, 3, 4)}
+        for player in game.players.values():
+            player.controller_state.l_shoulder = np.float32(0)
+        projectile = melee.Projectile()
+        projectile.type = melee.ProjectileType.FOX_LASER
+        projectile.position.x, projectile.position.y = 12.5, 8.0
+        game.projectiles = [projectile]
+        exchange = SharedExchange.create(1)
+        try:
+            worker = DolphinWorker.__new__(DolphinWorker)
+            worker.bot_slot, worker.batch_row = 0, 0
+            worker._stop_requested = threading.Event()
+            worker._processor = mock.Mock()
+            worker._pending_states = deque([game])
+            worker._refresh_player_order = mock.Mock()
+            worker._player_order = (1, 2, 3, 4)
+            worker._exchange = exchange
+            frame = worker.next_frame(None, None, None, 0, 1, 1, 5)
+            self.assertEqual(frame.frame, game.frame)
+            observed = exchange.observation_slots[0].value
+            self.assertTrue(observed.items.item_0.exists[0])
+            self.assertEqual(observed.items.item_0.type[0], projectile.type.value)
+            self.assertEqual(observed.items.item_0.x[0], 12.5)
+            self.assertEqual(observed.items.item_0.y[0], 8.0)
+            y, left, right = melee.randall_position(game.frame)
+            self.assertAlmostEqual(observed.randall.x[0], (left + right) / 2, places=5)
+            self.assertAlmostEqual(observed.randall.y[0], y, places=5)
+        finally:
+            exchange.close(unlink=True)
 
 
 class _Controller:

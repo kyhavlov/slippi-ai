@@ -14,6 +14,7 @@ class RunnerState(NamedTuple):
 
 class TensorFlowRunner:
     backend = 'tf'
+    compute_dtype = 'float32'
 
     def __init__(self, state, batch_size, temperature, compile, jit_compile):
         from slippi_ai import eval_lib, saving
@@ -55,12 +56,14 @@ class TensorFlowRunner:
 
 class JaxRunner:
     backend = 'jax'
+    compute_dtype = 'float16'
 
     def __init__(self, state, batch_size, temperature, compile, jit_compile):
         import jax
+        import jax.numpy as jnp
         from flax import nnx
         from slippi_ai import data
-        from slippi_ai.jax import tf_checkpoint
+        from slippi_ai.jax import jax_utils, tf_checkpoint
 
         self.policy = tf_checkpoint.load_policy_from_tf_state(state)
         self.batch_size = batch_size
@@ -74,6 +77,7 @@ class JaxRunner:
                 state.hidden_state, needs_reset, temperature=temperature)
             return RunnerState(outputs.controller_state, hidden, key)
 
+        sample = jax_utils.with_compute_dtype(sample, jnp.float16)
         # Cache the model graph once instead of rebuilding Python graph state each frame.
         self.sample = (nnx.cached_partial(nnx.jit(sample), self.policy) if compile
                        else functools.partial(sample, self.policy))
@@ -86,10 +90,14 @@ class JaxRunner:
 
     def initial_state(self, seed):
         import jax
+        import jax.numpy as jnp
+        from slippi_ai.jax import jax_utils
 
         return RunnerState(
             self.policy.controller_head.dummy_controller([self.batch_size]),
-            self.policy.initial_state(self.batch_size), jax.random.key(seed))
+            jax_utils.cast_floats_to_dtype(
+                self.policy.initial_state(self.batch_size), jnp.float16),
+            jax.random.key(seed))
 
     def decode(self, state):
         import jax

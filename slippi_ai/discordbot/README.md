@@ -42,11 +42,16 @@ run on CPU.
 
 The host selects TensorFlow or JAX from each checkpoint's saved policy parameters.
 Both backends share the session protocol and fixed maximum batch shape. Each JAX
-session owns its recurrent state, previous controller, and RNG key. JAX uses FP32
-and JIT when `models.compile` is enabled; `models.jit_compile` controls TensorFlow
+session owns its recurrent state, previous controller, and RNG key. JAX uses FP16
+computation and recurrent state with FP32 master weights, matching simulator
+training, and JIT when `models.compile` is enabled; `models.jit_compile` controls TensorFlow
 XLA compilation. `models.gpu_memory_limit_mb` caps each backend's allocator
 separately, so serving both can use twice that budget plus GPU context overhead.
 JAX preallocation is disabled before GPU initialization.
+
+All checkpoints receive full live observations, including projectiles and
+Randall coordinates (`legacy_observation_compat=False`). Each checkpoint's
+embedding configuration determines which fields its policy consumes.
 
 A cold checkpoint is loaded only when no other session is active. This avoids
 blocking the shared GPU with compilation while an existing game needs real-time

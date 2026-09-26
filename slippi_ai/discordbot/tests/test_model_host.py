@@ -59,6 +59,7 @@ class ModelHostTest(unittest.TestCase):
 
     def test_jax_sessions_and_reset(self):
         import jax
+        from flax import nnx
         from slippi_ai.jax import embed, jax_utils, tf_checkpoint
         from slippi_ai.discordbot.inference.backends import JaxRunner
 
@@ -87,12 +88,20 @@ class ModelHostTest(unittest.TestCase):
         runner = JaxRunner(checkpoint, 3, 1.0, True, False)
         initial = runner.initial_state(12)
         other = runner.initial_state(13)
+        self.assertEqual(runner.compute_dtype, 'float16')
+        for leaf in jax.tree.leaves(initial.hidden_state):
+            self.assertEqual(leaf.dtype, np.float16)
+        for leaf in jax.tree.leaves(nnx.state(runner.policy, nnx.Param)):
+            self.assertEqual(leaf.dtype, np.float32)
         self.assertFalse(np.array_equal(jax.random.key_data(initial.rng),
                                         jax.random.key_data(other.rng)))
         game = runner.policy.network.dummy((3,)).state
         names = np.zeros(3, np.int32)
         reset = np.ones(3, np.bool_)
         first = runner.step(game, initial, names, reset)
+        for leaf in jax.tree.leaves(first.hidden_state):
+            self.assertEqual(leaf.dtype, np.float16)
+            self.assertTrue(np.isfinite(leaf).all())
         runner.step(game, other, names, reset)
         repeated = runner.step(game, initial, names, reset)
         jax.tree.map(np.testing.assert_array_equal, first.previous_controller,

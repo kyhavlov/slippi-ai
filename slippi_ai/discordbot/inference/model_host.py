@@ -150,8 +150,11 @@ class ModelHost:
         del loaded_state
         gc.collect()
         logging.info(
-            'discordbot.model_loaded model=%s seconds=%.3f delay=%s',
+            'discordbot.model_loaded model=%s backend=%s compute_dtype=%s '
+            'seconds=%.3f delay=%s',
             descriptor.model_id,
+            runner.backend,
+            runner.compute_dtype,
             time.perf_counter() - started,
             delay_plan,
         )
@@ -317,6 +320,7 @@ class ModelHost:
         return {
             'model_id': model.descriptor.model_id,
             'backend': model.runner.backend,
+            'compute_dtype': model.runner.compute_dtype,
             'policy_delay_frames': model.descriptor.policy_delay_frames,
             'registered_sessions': model.registered_sessions,
             'compiled_batch_sizes': (
