@@ -7,64 +7,61 @@ and retains descriptive statistics. The previous NumPy formula exists only in
 
 ## Behavior
 
-Rewards are zero-sum between the two teams. Damage, KO costs, ledge grabs,
-offstage stalling, grounded Zelda time, and approach retain their configured
-coefficients. This change does not retune coefficients or the learner's discount.
+Base rewards are zero-sum between the two teams. Optional teammate-hit credit
+belongs only to the helper and is not zero-sum.
 
-- With percent weighting enabled, a KO costs `100 / (100 + percent)` only when
-  the victim's team has more than two stocks immediately before the transition.
-  At two stocks or fewer, it costs the full `1`, regardless of percent. This
-  applies to singles too: 3→2 remains discounted; 2→1 and 1→0 do not. Team-size
-  normalization still applies, and there are no additional final-stock bonuses.
-- Damage normally costs `damage_ratio * damage`. An eligible teammate handoff
-  adds that amount again by default, making the affected damage worth 2×.
-  `handoff_damage_ratio` overrides only the additional coefficient; set it to
-  `0` to disable the bonus while preserving normal damage and handoff statistics.
-- Team-size normalization uses each team's players with stocks at the start of
-  the transition, preserving the last KO's divisor. Singles and doubles mode
-  scales remain available; three-player teams use the doubles scale.
+- Each KO costs `1` in singles and `0.5` in team formats, before the configured
+  mode scale. Percent, remaining stocks and player elimination do not change
+  that price. An equal stock trade has zero immediate stock reward.
+- Damage costs `damage_ratio * damage`. An eligible teammate handoff adds
+  `handoff_damage_ratio * damage`; its default follows `damage_ratio`, while
+  `0` disables the extra reward without disabling handoff statistics.
+- Other team-relative shaping uses each team's players with stocks at the
+  start of the transition when `team_size_normalization` is enabled. Singles
+  and doubles mode scales remain available; three-player teams use the latter.
+- Approach shaping applies only to singles with one living player per side.
+  It is disabled throughout team games, including their 1v1 endgames.
 - Eliminated players contribute nothing. Death and respawn transitions retain
-  applicable KO/damage rewards but produce no movement, ledge, Zelda, or stall
+  applicable KO/damage rewards but produce no movement, ledge, Zelda or stall
   shaping. Dying/eliminated opponents cannot attract approach or exempt a ledge
   grab. Offstage geometry uses the current frame's stage.
 - Transitions into reset observations yield zero; the preceding terminal
   transition retains its reward.
 
-## Offstage teammate-hit exception
+## Teammate-hit credit
 
-`config.learner.reward.offstage_teammate_hit_bonus` is disabled by default
-(`None`). Setting it to `0` removes the damage cost for qualifying teammate hits;
-setting it to a positive value also adds that coefficient per accepted hit.
-The planned full-roster run uses `0.03`.
+`config.learner.reward.teammate_hit_discount` is a damage-unit credit, disabled
+at its default `0`. The new run uses `10`: an accepted qualifying hit gives its
+helper `damage_ratio * 10 / team_size` in addition to normal damage accounting.
+Thus a 1% hit yields `+.045`, a 10% hit is neutral, and a 12% hit yields `-.01`
+for the helper with damage ratio `.01` and two teammates. The recipient and
+enemies retain the normal team-relative damage reward and receive no extra
+credit. KO and terminal win/loss rewards are unaffected.
 
-A hit qualifies when its recipient is alive, airborne, and strictly beyond the
-left or right main-stage ledge at accepted contact, before the hit reaction.
-There is no distance limit, hit cap, move restriction, or requirement to face
-toward the stage. Exactly-on-ledge, grounded, onstage, self-inflicted and enemy
-hits do not qualify. Each positive accepted damage event counts separately,
-including fighter-owned projectiles; percent-capped damage credits only its
-accepted amount. Nana remains outside these player-percent metrics.
+A hit qualifies in either situation:
 
-Only the qualifying damage is exempted, so an enemy hit in the same frame still
-costs damage reward. KO costs remain unchanged, including if a qualifying hit
-ultimately kills the teammate. The bonus follows ordinary team-size and mode
-normalization: coefficient `0.03` gives `+0.015` shared team reward with two living
-teammates and default doubles scale. Rewards remain zero-sum. This is a save-
-attempt incentive, not a measured successful recovery; repeated offstage hits
-can earn repeated bonuses by the experiment's chosen rule.
+- Its recipient is a living, airborne teammate strictly beyond the left or
+  right main-stage ledge at accepted contact, before hit reaction. There is no
+  action-state, vertical-velocity, move-strength or distance restriction.
+- It actually interrupts a living teammate Jigglypuff's grounded or aerial
+  Rest into hitstun. Ordinary sleep, natural completion, non-flinching hits,
+  enemy hits and ambiguous multiple-attacker wake-ups do not qualify.
 
-The native match owns exact per-victim handoff damage, qualifying teammate
-damage and qualifying hit counts. One `msl_batch_reward_events` packet publishes
-them through `EnvBatch.buffers.reward_events`. Restored player mappings permute
-all fields together, and held/warmup frames cannot repeat an event. The scalar
-kernel exposes an `offstage_teammate_hit` component. Rollout metrics include
-`offstage_teammate_damage_per_game_frame` and `offstage_teammate_hits_per_minute`.
-Recorded/model states cannot infer this exception from percent and position alone.
+Each positive accepted offstage hit counts, including fighter-owned projectiles.
+A Rest wake-up supplies one credit unless its offstage contact already supplied
+it. No credit is given for zero accepted damage. There is no 10% eligibility
+cutoff: larger hits naturally have a net cost. This encourages save attempts;
+it is not a measured successful recovery.
 
-Rebuild the native library with its Python bindings: the reward frame/config
-layouts and event accessor changed on 2026-09-11. Policy checkpoints remain
-loadable; native game-state snapshots require the matching match layout. Existing
-pinned libraries/source snapshots are retained for their historical runs.
+Native packets keep victim-owned damage statistics and helper-owned
+`offstage_teammate_hits`, `rest_wakes` and deduplicated `teammate_help_hits`.
+Player remapping preserves those identities; held/warmup/reset frames cannot
+repeat an event. The scalar kernel exposes a `teammate_hit` component. Recorded
+replays and Dolphin observations lack this event stream and do not infer it.
+
+The reward/event layouts and configuration changed on 2026-09-26. Deploy the
+matching native library and Python sources together. Policy checkpoints remain
+loadable; older native game-state snapshots need their original pinned runtime.
 
 ## Teammate handoffs
 
@@ -95,15 +92,14 @@ match owns tracker state, so reset/copy/save/restore preserve its lifecycle.
 
 ## Integration and requirements
 
-The 2026-09-09 last-two-stocks change requires rebuilding the native library.
-The running v21 actor-win-head experiment remains on its pinned
-`rewards_20260907/python-release/libmelee_core.so`; use a build containing this
-change at the next planned reward deployment. Editing Python or restarting with
-that same pinned library does not activate it.
+Use a native library and `melee-sim-light` Python package with matching
+2026-09-26 reward, event and configuration layouts for fixed stock values and
+teammate-hit credit. Rebuild the native library when updating these sources;
+an editable Python install alone does not rebuild it. Preserve the original
+pinned runtime for older native game-state snapshots.
 
-Install/build the updated `melee-sim-light` package in the environment running
-Slippi-AI. The C library must export the reward kernel and reward-event accessor;
-an older library cannot run this reward code. For a local source checkout:
+Install the matching Python package in the environment running Slippi-AI.
+For a local source checkout:
 
 ```bash
 source .linuxvenv/bin/activate

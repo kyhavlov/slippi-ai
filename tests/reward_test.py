@@ -376,7 +376,7 @@ class RewardTest(unittest.TestCase):
     rewarded = reward.compute_rewards(game, approaching_factor=0.01)
     np.testing.assert_allclose(rewarded, baseline, rtol=1e-6, atol=1e-6)
 
-  def test_doubles_approaching_factor_applies_when_outside_opponents(self):
+  def test_doubles_approaching_factor_is_off_when_outside_opponents(self):
     length = 3
     p0 = make_player(
         percent=[0, 0, 0],
@@ -403,11 +403,9 @@ class RewardTest(unittest.TestCase):
     baseline = reward.compute_rewards(game)
     rewarded = reward.compute_rewards(game, approaching_factor=0.01)
 
-    self.assertGreater(rewarded[0], baseline[0])
-    self.assertGreater(rewarded[1], baseline[1])
-    np.testing.assert_allclose(rewarded, baseline + 0.1, rtol=1e-5)
+    np.testing.assert_array_equal(rewarded, baseline)
 
-  def test_doubles_approaching_factor_stops_gating_after_elimination(self):
+  def test_doubles_approaching_factor_stays_off_after_elimination(self):
     length = 3
     p0 = make_player(
         percent=[0, 0, 0],
@@ -434,8 +432,7 @@ class RewardTest(unittest.TestCase):
     baseline = reward.compute_rewards(game)
     rewarded = reward.compute_rewards(game, approaching_factor=0.01)
 
-    self.assertAlmostEqual(rewarded[0], baseline[0], places=6)
-    self.assertGreater(rewarded[1], baseline[1])
+    np.testing.assert_array_equal(rewarded, baseline)
 
   def test_mode_scaling(self):
     length = 3
@@ -527,7 +524,7 @@ class RewardTest(unittest.TestCase):
 
     np.testing.assert_allclose(penalized, baseline)
 
-  def test_death_weighting_toggle(self):
+  def test_high_percent_stock_has_full_value(self):
     length = 3
     p0 = make_player(
         percent=[0, 200, 200],
@@ -544,11 +541,8 @@ class RewardTest(unittest.TestCase):
 
     game = make_game((p0, p1), (p2, p3), is_teams=False)
 
-    weighted = reward.compute_rewards(game)
-    unweighted = reward.compute_rewards(game, weight_deaths_by_percent=False)
-
-    self.assertAlmostEqual(weighted[1], -100 / 300, places=5)
-    self.assertAlmostEqual(unweighted[1], -1.0, places=5)
+    actual = reward.compute_rewards(game)
+    self.assertAlmostEqual(actual[1], -1.0, places=5)
 
 
 class RewardReplayTest(unittest.TestCase):
@@ -558,11 +552,22 @@ class RewardReplayTest(unittest.TestCase):
   def setUpClass(cls):
     path = pathlib.Path(__file__).parent / 'data' / 'reward_replay_frames.npz'
     with np.load(path, allow_pickle=False) as fixture:
-      cls.frames = fixture['frames']
+      recorded = fixture['frames']
+      # Preserve the historical replay fixture; newly added native-only events are zero.
+      cls.frames = np.zeros(recorded.shape, reward.native_reward.FRAME_DTYPE)
+      for name in recorded.dtype.names:
+        if name != 'players':
+          cls.frames[name] = recorded[name]
+      for name in recorded['players'].dtype.names:
+        cls.frames['players'][name] = recorded['players'][name]
       cls.expected = fixture['expected_base']
-      # The historical goldens discount these three late-game KOs by percent.
-      # Their full costs are normalized by two, two, and one surviving players.
-      for frame_id, cost in ((9699, -.5), (13316, .5), (15712, 1.0)):
+      # Preserve the recorded fixture and damage goldens. These real KO rows
+      # have no simultaneous damage; each now pays the fixed doubles stock price.
+      for frame_id, cost in ((1404, -.5), (1621, .5), (2555, .5),
+                             (3818, -.5), (4705, .5), (5098, .5),
+                             (5656, -.5), (6027, -.5), (8340, -.5),
+                             (8511, -.5), (8944, .5), (9217, .5),
+                             (9699, -.5), (13316, .5), (15712, .5)):
         index = np.flatnonzero(fixture['slippi_frame_ids'][1] == frame_id).item()
         cls.expected[0, index] = cost
 
@@ -597,7 +602,8 @@ class RewardReplayTest(unittest.TestCase):
     options = dict(approaching_factor=.001, stalling_penalty=.1,
                    stalling_threshold=50, ledge_grab_penalty=.02, zelda_penalty=.01)
     np.testing.assert_allclose(reward.compute_rewards(game, **options),
-                               reward_reference.compute_rewards(game, **options), atol=4e-7)
+                               reward_reference.compute_rewards(game, **dict(options, approaching_factor=0)),
+                               atol=4e-7)
 
 
 if __name__ == '__main__':

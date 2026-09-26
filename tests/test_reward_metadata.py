@@ -19,6 +19,7 @@ class RewardMetadataTest(unittest.TestCase):
     for count in (2, 3, 4):
       with self.subTest(players=count):
         frame = np.zeros(2, dtypes.gamestate_dtype())
+        frame['slots']['source_player'] = 255
         frame['stage_id'] = [32, 8]
         frame['is_teams'] = count != 2
         slots = frame['slots'][:, :count]
@@ -32,6 +33,9 @@ class RewardMetadataTest(unittest.TestCase):
         events['handoff_damage'] = np.arange(4) + .25
         events['offstage_teammate_damage'] = np.arange(4) + .5
         events['offstage_teammate_hits'] = np.arange(4) + 1
+        events['rest_wake_damage'] = np.arange(4) + .75
+        events['teammate_help_hits'] = np.arange(4) + 2
+        events['rest_wakes'] = np.arange(4)
         out = np.empty(2 * count, native_reward.FRAME_DTYPE)
         write_reward_frames(frame, events, [False, True], out, count, slice(0, 2))
         for source in range(count):
@@ -48,6 +52,8 @@ class RewardMetadataTest(unittest.TestCase):
               np.testing.assert_array_equal(player['handoff_damage'], identity + .25)
               np.testing.assert_array_equal(player['offstage_teammate_damage'], identity + .5)
               np.testing.assert_array_equal(player['offstage_teammate_hits'], identity + 1)
+              for field in ('rest_wake_damage', 'rest_wakes', 'teammate_help_hits'):
+                np.testing.assert_array_equal(player[field], events[field][:, identity])
               np.testing.assert_array_equal(player['team'], slot // 2)
 
   def test_worker_shard_does_not_touch_other_lanes(self):
@@ -104,7 +110,7 @@ class RewardMetadataTest(unittest.TestCase):
     packet = reward.reward_frames(game)
     native = native_reward.compute(packet)
     np.testing.assert_array_equal(native, reward.compute_rewards(game))
-    self.assertEqual(native[-1, 1], -1)
+    self.assertEqual(native[-1, 1], -.5)
 
   def test_learner_applies_offstage_teammate_bonus_from_host_events(self):
     game = build_trajectory_buffer(Game, 1, 2).time_major
@@ -116,13 +122,14 @@ class RewardMetadataTest(unittest.TestCase):
     packet = reward.reward_frames(game)
     packet['players']['percent'][1, :, 1] = 6
     packet['players']['offstage_teammate_damage'][1, :, 1] = 6
-    packet['players']['offstage_teammate_hits'][1, :, 1] = 2
+    packet['players']['offstage_teammate_hits'][1, :, 0] = 2
+    packet['players']['teammate_help_hits'][1, :, 0] = 2
     trajectory = Trajectory(
         states=game, name=np.zeros((2, 1), np.int32), actions=(),
         rewards=np.zeros((1, 1), np.float32), is_resetting=np.zeros((2, 1), bool),
         initial_state=(), delayed_actions=[], reward_data=packet)
-    updated = update_rewards(trajectory, reward.RewardConfig(offstage_teammate_hit_bonus=.03))
-    np.testing.assert_allclose(updated.rewards, [[.03]])
+    updated = update_rewards(trajectory, reward.RewardConfig(teammate_hit_discount=10))
+    np.testing.assert_allclose(updated.rewards, [[.07]], atol=1e-8)
     self.assertEqual(updated.reward_data, ())
     np.testing.assert_array_equal(game.p1.percent, 0)
 
@@ -138,6 +145,9 @@ class RewardMetadataTest(unittest.TestCase):
     events['handoff_damage'] = np.arange(4) + .25
     events['offstage_teammate_damage'] = np.arange(4) + .5
     events['offstage_teammate_hits'] = np.arange(4) + 1
+    events['rest_wake_damage'] = np.arange(4) + .75
+    events['teammate_help_hits'] = np.arange(4) + 2
+    events['rest_wakes'] = np.arange(4)
     sources = np.array([[2, 0, 3, 1], [1, 3, 0, 2]])
     env = object.__new__(SimBatchedEnvironment)
     env._num_envs, env._num_players = 2, 3
@@ -157,6 +167,26 @@ class RewardMetadataTest(unittest.TestCase):
                            events[field][0, 1, sources[1, observed]])
     # Remapping/masking must not overwrite the native producer's frame.
     np.testing.assert_array_equal(events['offstage_teammate_hits'][0], [[1, 2, 3, 4]] * 2)
+
+  def test_learner_rest_wake_credit_is_viewpoint_specific(self):
+    game = build_trajectory_buffer(Game, 2, 2).time_major
+    utils.map_nt(lambda x: x.fill(0), game)
+    game.is_teams[:] = True
+    for player in (game.p0, game.p1, game.p2, game.p3):
+      player.stocks_left[:] = 1
+      player.action[:] = 14
+    packet = reward.reward_frames(game)
+    # Same two teammates, viewed first by the waker and then by Puff.
+    packet['players']['percent'][1, 0, 1] = 2
+    packet['players']['rest_wake_damage'][1, 0, 1] = 2
+    packet['players']['teammate_help_hits'][1, 0, 0] = 1
+    packet['players'][..., 1, :] = packet['players'][..., 0, [1, 0, 2, 3]]
+    trajectory = Trajectory(states=game, name=np.zeros((2, 2), np.int32), actions=(),
+        rewards=np.zeros((1, 2), np.float32), is_resetting=np.zeros((2, 2), bool),
+        initial_state=(), delayed_actions=[], reward_data=packet)
+    updated = update_rewards(trajectory, reward.RewardConfig(teammate_hit_discount=10))
+    np.testing.assert_allclose(updated.rewards, [[.04, -.01]])
+    self.assertEqual(updated.reward_data, ())
 
 
 if __name__ == '__main__':

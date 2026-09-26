@@ -596,6 +596,7 @@ class JaxSimRolloutWorker:
     warm_frames = 0
     damage = handoff_damage = eligible_frames = 0.0
     offstage_teammate_damage = offstage_teammate_hits = 0.0
+    rest_wake_damage = rest_wakes = 0.0
     for group in self.layout.groups:
       warm = (0 if self._replay_history is None else
               int(self._replay_history.time_major.warmup[:num_steps,
@@ -619,6 +620,8 @@ class JaxSimRolloutWorker:
       handoff_damage += np.sum(packet['players']['handoff_damage'][1:] * active)
       offstage_teammate_damage += np.sum(packet['players']['offstage_teammate_damage'][1:] * active)
       offstage_teammate_hits += np.sum(packet['players']['offstage_teammate_hits'][1:] * active)
+      rest_wake_damage += np.sum(packet['players']['rest_wake_damage'][1:] * active)
+      rest_wakes += np.sum(packet['players']['rest_wakes'][1:] * eligible[..., None])
       eligible_frames += np.sum(eligible)
     assignment_stats = {}
     if self.matchmaking is not None:
@@ -646,7 +649,9 @@ class JaxSimRolloutWorker:
             handoff_damage_per_game_frame=float(handoff_damage / max(eligible_frames, 1)),
             handoff_damage_fraction=float(handoff_damage / max(damage, 1e-6)),
             offstage_teammate_damage_per_game_frame=float(offstage_teammate_damage / max(eligible_frames, 1)),
-            offstage_teammate_hits_per_minute=float(3600 * offstage_teammate_hits / max(eligible_frames, 1))),
+            offstage_teammate_hits_per_minute=float(3600 * offstage_teammate_hits / max(eligible_frames, 1)),
+            rest_wake_damage_per_game_frame=float(rest_wake_damage / max(eligible_frames, 1)),
+            rest_wakes_per_minute=float(3600 * rest_wakes / max(eligible_frames, 1))),
         'endgames': {} if bank is None else bank.stats(),
         'combo_practice': practice_stats,
         'matchmaking': assignment_stats,

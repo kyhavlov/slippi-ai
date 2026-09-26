@@ -154,9 +154,8 @@ class RewardConfig:
   team_size_normalization: bool = True
   singles_scale: float | None = None
   doubles_scale: float | None = None
-  weight_deaths_by_percent: bool = True
-  offstage_teammate_hit_bonus: Optional[float] = None
   handoff_damage_ratio: Optional[float] = None
+  teammate_hit_discount: float = 0  # damage units credited to a qualifying helper
 
 
 def reward_frames(game: Game, is_resetting=None) -> np.ndarray:
@@ -191,18 +190,17 @@ def compute_rewards(
     team_size_normalization: bool = True,
     singles_scale: float | None = None,
     doubles_scale: float | None = None,
-    weight_deaths_by_percent: bool = True,
-    offstage_teammate_hit_bonus: float | None = None,
     handoff_damage_ratio: float | None = None,
+    teammate_hit_discount: float = 0,
     *,
     is_resetting=None,
     components: bool = False,
 ):
-  """C reward for ports 0/1 versus 2/3; last two team stocks are undiscounted.
+  """C reward for ports 0/1 versus 2/3, with fixed stock values by game mode.
 
   Native rollouts carry separate reward frames with full-precision percent and
   exact accepted-hit events. Replay/model states without those events have no
-  inferred handoff bonus or offstage-teammate exemption. Their available percent
+  inferred handoff or teammate-hit credit. Their available percent
   precision is preserved when packing.
   """
   return native_reward.compute(
@@ -211,9 +209,8 @@ def compute_rewards(
       stalling_penalty=stalling_penalty, stalling_threshold=stalling_threshold,
       zelda_penalty=zelda_penalty, team_size_normalization=team_size_normalization,
       singles_scale=singles_scale, doubles_scale=doubles_scale,
-      weight_deaths_by_percent=weight_deaths_by_percent,
-      offstage_teammate_hit_bonus=offstage_teammate_hit_bonus,
-      handoff_damage_ratio=handoff_damage_ratio, components=components)
+      handoff_damage_ratio=handoff_damage_ratio, teammate_hit_discount=teammate_hit_discount,
+      components=components)
 
 def ko_diff(game: Game) -> np.ndarray:
   """Team-normalized KO difference without shaping or percent weighting."""
