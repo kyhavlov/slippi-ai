@@ -124,6 +124,12 @@ class LearnerState(tp.NamedTuple):
   value_function: RecurrentState
 
 
+class NonfiniteActorKL(FloatingPointError):
+  def __init__(self, diagnostics: dict):
+    super().__init__('Nonfinite actor KL after PPO update')
+    self.diagnostics = diagnostics
+
+
 class LearnerOutputs(tp.NamedTuple):
   teacher: UnrollOutputs
   value: vf_lib.ValueOutputs
@@ -243,6 +249,10 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
 
     self._controller_embedding = policy.controller_head.controller_embedding
     self.kl_teacher_weight = nnx.Variable(jnp.array(config.kl_teacher_weight, jnp.float32))
+    if config.policy_dtype is DType.FP16:
+      self.policy_loss_scale = nnx.Variable(jnp.array(config.policy_loss_scale, jnp.float32))
+      self.policy_scale_finite_steps = nnx.Variable(jnp.array(0, jnp.int32))
+      self.policy_rejections = nnx.Variable(jnp.array(0, jnp.int32))
 
     # The policy update is accumulated across the trajectories in one epoch.
     # For the first value_burnin_epochs we don't train the policy at all.
@@ -564,6 +574,37 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         metrics['_win_targets'] = win_targets
     return loss, metrics
 
+  def _apply_policy_gradients(self, grads, max_grad_norm):
+    if self._config.policy_dtype is not DType.FP16:
+      self.policy_optimizer.update(self.policy, grads)
+      return {}
+
+    # Reuse the existing FP32 norms: any NaN/Inf gradient makes their max nonfinite.
+    finite = jnp.isfinite(max_grad_norm)
+    # Flax's AMP example selects the old state to avoid a GPU conditional branch.
+    # Detach NNX's mutable wrappers, retaining the original device-array values.
+    old_policy = jax.tree.map(lambda x: x, nnx.state(self.policy))
+    old_optimizer = jax.tree.map(lambda x: x, nnx.state(self.policy_optimizer))
+    self.policy_optimizer.update(self.policy, grads)
+    select = lambda new, old: jnp.where(finite, new, old)
+    nnx.update(self.policy, jax.tree.map(select, nnx.state(self.policy), old_policy))
+    nnx.update(self.policy_optimizer,
+               jax.tree.map(select, nnx.state(self.policy_optimizer), old_optimizer))
+
+    # Flax DynamicScale's growth/backoff rules, with NNX state and our norm check.
+    # https://github.com/google/flax/blob/main/flax/training/dynamic_scale.py
+    scale = self.policy_loss_scale[...]
+    grow = self.policy_scale_finite_steps[...] == 2000
+    increased = jnp.minimum(scale * 2, jnp.finfo(jnp.float32).max)
+    decreased = jnp.maximum(scale * .5, jnp.finfo(jnp.float32).tiny)
+    self.policy_loss_scale[...] = jnp.where(finite, jnp.where(grow, increased, scale), decreased)
+    self.policy_scale_finite_steps[...] = jnp.where(
+        grow | ~finite, 0, self.policy_scale_finite_steps[...] + 1)
+    self.policy_rejections[...] += (~finite).astype(jnp.int32)
+    return dict(skipped=(~finite).astype(jnp.float32), loss_scale=scale,
+                next_loss_scale=self.policy_loss_scale[...],
+                rejected_updates=self.policy_rejections[...])
+
   def ppo_epoch(
       self,
       advantages: list[jax.Array],
@@ -606,8 +647,10 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     )
 
     if train:
+      loss_scale = (self.policy_loss_scale[...] if self._config.policy_dtype is DType.FP16
+                    else self._config.policy_loss_scale)
       grad_fn = jax_utils.microbatched_grads(
-          ppo_loss, loss_scale=self._config.policy_loss_scale, **mbkwargs)
+          ppo_loss, loss_scale=loss_scale, **mbkwargs)
 
       grads, metrics = grad_fn(
           self.policy,
@@ -625,7 +668,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
           max_norm=max_grad_norm,
       )
 
-      self.policy_optimizer.update(self.policy, grads)
+      metrics['grads'].update(self._apply_policy_gradients(grads, max_grad_norm))
     else:
       run_ppo = jax_utils.microbatch_fn(
           jax_utils.no_loss(ppo_loss),
@@ -773,6 +816,10 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         post_update=final_metrics,
         value=value_metrics,
     )
+    if self._config.policy_dtype is DType.FP16 and num_epochs:
+      # Device references only; copied to the host only after a rejected update.
+      metrics['_ppo_inputs'] = dict(advantages=advantages, teacher_logits=teacher_logits,
+                                    win_targets=win_targets)
     if self._config.win_probability.enabled:
       metrics['_win_predictions'] = win_predictions
     if self._config.return_calibration:
@@ -837,12 +884,43 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     if self._config.return_calibration:
       metrics['_return_rewards'] = [t.rewards for t in trajectories]
     final_metrics = metrics['post_update']
+    ppo_inputs = metrics.pop('_ppo_inputs', None)
 
     # Abort before publishing a policy that moved too far from the actor.
     if not np.isfinite(float(final_metrics['actor_kl']['mean'])):
-      raise FloatingPointError('Nonfinite actor KL after PPO update')
+      # Snapshot only after failure. Incoming teacher/value recurrent buffers
+      # may already have been donated; this is not an exact pre-update replay.
+      raise NonfiniteActorKL(dict(
+          step=step,
+          trajectories=jax.device_get(trajectories),
+          metrics=jax.device_get(metrics),
+          learner_state=self.get_state(),
+          final_recurrent_state=jax.device_get(final_state),
+          capture_stage='post_update',
+          pre_update_state_available=False,
+      ))
     if final_metrics['actor_kl']['mean'] > self._config.ppo.max_mean_actor_kl:
       raise ValueError(f"Mean actor KL after PPO update is too high: {final_metrics['actor_kl']['mean']}")
+
+    # The post-update KL check above has already synchronized the learner.
+    for epoch, epoch_metrics in metrics['ppo_step'].items():
+      grads = epoch_metrics.get('grads', {})
+      if not float(grads.get('skipped', 0)):
+        continue
+      logging.warning('Rejected PPO epoch %s at step %d; loss scale %s -> %s',
+                      epoch, step, float(grads['loss_scale']), float(grads['next_loss_scale']))
+      if int(grads['rejected_updates']) == 1:
+        metrics['_rejected_update'] = dict(
+            step=step, epoch=epoch, capture_stage='rejected_policy_update',
+            replay_scope='policy_epoch', pre_update_state_available=False,
+            pre_update_policy_state_available=num_epochs == 1,
+            loss_scale=float(grads['loss_scale']),
+            trajectories=jax.device_get(trajectories), ppo_inputs=jax.device_get(ppo_inputs),
+            learner_state=self.get_state(),
+            failed_epoch_metrics=jax.device_get(epoch_metrics))
+      # Preserve invalid values in the diagnostic dump, not the JSON metric stream.
+      metrics['ppo_step'][epoch] = jax.tree.map(
+          lambda x: np.nan_to_num(np.asarray(x), nan=0., posinf=0., neginf=0.), epoch_metrics)
 
     return final_state, metrics
 

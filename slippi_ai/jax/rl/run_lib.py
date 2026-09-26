@@ -387,6 +387,18 @@ def concise_name(name: str) -> str:
     return 'MP'
   return name
 
+def _dump_nonfinite_ppo(expt_dir: str, payload: dict):
+  path = os.path.join(expt_dir, f'ppo_failure_step_{payload["step"]:09d}.pkl')
+  try:
+    with open(path + '.tmp', 'wb') as stream:
+      pickle.dump(payload, stream, protocol=pickle.HIGHEST_PROTOCOL)
+    os.replace(path + '.tmp', path)
+  except Exception:
+    logging.exception('Could not save nonfinite PPO diagnostics to %s', path)
+  else:
+    logging.error('Saved nonfinite PPO diagnostics to %s', path)
+
+
 def run(config: Config):
   if (config.agent.name_allowlist or config.opponent.other.name_allowlist) and not config.actor.use_sim_envs:
     raise ValueError('Dynamic character/name assignment requires native simulator environments')
@@ -1030,7 +1042,22 @@ def run(config: Config):
         elif step == 0:
           logging.info('Value function burnin')
 
-        trajectories, metrics = learner_manager.step(step)
+        try:
+          trajectories, metrics = learner_manager.step(step)
+          rejected = metrics['learner'].pop('_rejected_update', None)
+          if rejected is not None:
+            _dump_nonfinite_ppo(expt_dir, dict(
+                rejected, config=checkpoint_config, rl_config=rl_config_dict,
+                name_map=teacher_state['name_map'], captured_at=time.time()))
+        except learner_lib.NonfiniteActorKL as error:
+          _dump_nonfinite_ppo(expt_dir, dict(
+              error.diagnostics,
+              config=checkpoint_config,
+              rl_config=rl_config_dict,
+              name_map=teacher_state['name_map'],
+              captured_at=time.time(),
+          ))
+          raise
 
       logged = logger.record(get_log_data(trajectories, metrics))
       record = utils.map_single_structure(lambda x: float(np.asarray(x)), logged)
