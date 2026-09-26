@@ -52,8 +52,6 @@ def prepare(db, bank, args):
 
   a = model(db, args.model_a, args.label_a, args.step_a)
   b = model(db, args.model_b, args.label_b, args.step_b)
-  if a['id'] == b['id']:
-    raise ValueError('Choose two different checkpoints')
   gpus = args.gpus.split(',')
   if len(set(gpus)) != len(gpus) or any(not gpu.isdigit() for gpu in gpus):
     raise ValueError('--gpus must contain distinct GPU indices')

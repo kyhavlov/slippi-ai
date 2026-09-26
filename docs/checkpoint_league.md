@@ -70,6 +70,13 @@ Inside that session, with the environment above activated:
 python scripts/checkpoint_league.py run imitation-v21 v21-step4000 --games=128 --gpus=0,1
 ```
 
+Pass the same checkpoint on both sides for character/roster self-play statistics.
+These games are retained normally, but do not affect TrueSkill ratings or rated
+game counts. Aggregate both physical teams when calculating character win rates;
+the two `model_games` rows still represent two team appearances per game.
+Use `--trained-names` to restrict each character to the checkpoint's saved
+allowed conditioning names.
+
 Paths can also be supplied directly to `run`, using `--label-a`, `--label-b`,
 `--step-a`, and `--step-b` to register them. A fresh seed is chosen when omitted;
 use `--seed` to make a job reproducible. Repeating the same scheduled comparison

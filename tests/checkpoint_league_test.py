@@ -83,6 +83,24 @@ class CheckpointLeagueTest(unittest.TestCase):
     self.assertEqual(self.db.execute('SELECT count(*) FROM games').fetchone()[0], 0)
     self.assertEqual(league.rankings(self.db), [])
 
+  def test_self_play_preserves_games_without_affecting_ratings(self):
+    league.finish_run(self.db, 'first', [self.result()])
+    ranking = league.rankings(self.db)
+    self.models[1] = self.models[0]
+    self.config.update(path_b=self.config['path_a'], label_b=self.config['label_a'])
+    for run_id, profile in (('self_play', 'profile'), ('self_only', 'new_profile')):
+      with self.subTest(profile=profile):
+        self.add_run(run_id, profile)
+        summary = league.finish_run(self.db, run_id, [self.result()])
+        self.assertEqual(summary['games'], 4)
+        self.assertEqual(summary['model_a'], summary['model_b'])
+        self.assertEqual(league.rankings(self.db), ranking)
+        self.assertEqual(league.finish_run(self.db, run_id, []), summary)
+        self.assertEqual(self.db.execute(
+            'SELECT count(*) FROM games WHERE run_id=?', (run_id,)).fetchone()[0], 4)
+        self.assertEqual(self.db.execute(
+            'SELECT count(*) FROM model_games WHERE run_id=?', (run_id,)).fetchone()[0], 8)
+
   def test_profiles_have_independent_ratings(self):
     league.finish_run(self.db, 'first', [self.result()])
     self.add_run('second', 'other_profile')

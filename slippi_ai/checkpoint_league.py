@@ -109,6 +109,9 @@ def update_ratings(db, profile):
       "SELECT * FROM runs WHERE profile = ? AND status = 'complete' ORDER BY created, id",
       (profile,)).fetchall():
     a, b = run['model_a'], run['model_b']
+    # Self-play measures roster performance, not relative checkpoint strength.
+    if a == b:
+      continue
     for model in (a, b):
       ratings.setdefault(model, env.create_rating())
       counts.setdefault(model, 0)
