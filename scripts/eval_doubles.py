@@ -128,6 +128,7 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
     tag = agent_config.pop('tag', None)
     agent_config.pop('name', None)
     agent_config.pop('name_change_mode', None)
+    legacy_observation_compat = agent_config.pop('legacy_observation_compat', True)
 
     requested_async_inference = agent_config.pop('async_inference', False)
     state = eval_lib.load_state(path=path, tag=tag)
@@ -166,7 +167,8 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
         group_ports, len(group_ports), path, tag,
         agent_config.get('jit_compile'), threaded_inference)
     senders = {p: ControllerSender.from_checkpoint(state['config'], port=p) for p in group_ports}
-    agent_groups.append(dict(ports=group_ports, agent=agent, senders=senders))
+    agent_groups.append(dict(ports=group_ports, agent=agent, senders=senders,
+                             legacy_observation_compat=legacy_observation_compat))
 
   dolphin = dolphin_lib.Dolphin(
       players=players,
@@ -191,11 +193,15 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
     while True:
       gamestate = dolphin.step()
       new_game = gamestate.frame == -123
-      canonical_game = get_game(gamestate, ports=PORTS)
+      canonical_games = {
+          compat: get_game(gamestate, ports=PORTS, legacy_observation_compat=compat)
+          for compat in {g['legacy_observation_compat'] for g in agent_groups}
+      }
 
       for group in agent_groups:
         group_ports = group['ports']
         agent = group['agent']
+        canonical_game = canonical_games[group['legacy_observation_compat']]
         games = []
         for port in group_ports:
           games.append(

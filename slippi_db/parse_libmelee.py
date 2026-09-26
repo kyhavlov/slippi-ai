@@ -97,7 +97,7 @@ def get_items(game: melee.GameState) -> Items:
 def get_randall(game: melee.GameState) -> Randall:
   if game.stage is not melee.Stage.YOSHIS_STORY:
     return Randall(x=np.float32(0.0), y=np.float32(0.0))
-  y, x_left, x_right = melee.randall_position(game.frame - 123)
+  y, x_left, x_right = melee.randall_position(game.frame)
   return Randall(
       x=np.float32((x_left + x_right) * 0.5),
       y=np.float32(y),

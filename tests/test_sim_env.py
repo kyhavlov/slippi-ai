@@ -3,9 +3,10 @@ from unittest import mock
 import queue
 
 import melee
+from melee_sim import dtypes
 import numpy as np
 
-from slippi_ai import dolphin, sim_env, utils
+from slippi_ai import controller_nerfs, dolphin, sim_env, utils
 
 
 class SimEnvTest(unittest.TestCase):
@@ -20,7 +21,6 @@ class SimEnvTest(unittest.TestCase):
       np.testing.assert_array_equal(env.stages, stages)
     finally:
       env.stop()
-
 
   def test_fountain_is_singles_only_for_regular_games_and_combo_practice(self):
     from slippi_ai.sim_env.jax_rollout import JaxSimRolloutWorker
@@ -43,7 +43,6 @@ class SimEnvTest(unittest.TestCase):
                                     melee.Stage.FOUNTAIN_OF_DREAMS.value)
     finally:
       env.stop()
-
 
   def test_completed_records_wait_for_published_feeder_messages(self):
     env = sim_env.MultiprocessSimEnvironment.__new__(sim_env.MultiprocessSimEnvironment)
@@ -147,6 +146,85 @@ class SimEnvTest(unittest.TestCase):
         env._wait_obs_written(1, clear=True)
     finally:
       env.stop()
+
+  def test_stock_stealing_waits_pulses_and_resets_per_lane(self):
+    env = sim_env.SimBatchedEnvironment(4, players={
+        p: dolphin.AI(melee.Character.FOX) for p in range(1, 5)}, stocks=2)
+    try:
+      slots = env._env.current_frame['slots']
+      for lane, source in enumerate(range(4)):
+        slots['stocks'][lane, slots['source_player'][lane] == source] = 0
+        slots['present'][lane, slots['source_player'][lane] == source] = 0
+      # Lane 1 has only one teammate stock; enemies still have two.
+      slots['stocks'][1, slots['source_player'][1] == 2] = 1
+      env._env._step_mask = np.array([True, True, False, False])
+      def inputs():
+        raw = env._env._inputs_for_frame(0)
+        return (dtypes.view_raw(raw, dtypes.input_dtype())['players']['buttons'] & 0x1000) != 0
+      for _ in range(119):
+        self.assertFalse(inputs().any())
+      expected = np.zeros((4, 4), bool)
+      expected[0, 0] = True
+      np.testing.assert_array_equal(inputs(), expected)
+      self.assertFalse(inputs().any())
+      np.testing.assert_array_equal(inputs(), expected)
+      np.testing.assert_array_equal(env._env._dead_frames[2:], 0)
+      env.reset([0])
+      np.testing.assert_array_equal(env._env._dead_frames[0], 0)
+      self.assertFalse(env._env._pressed[0].any())
+      # A donor becoming eligible after the wait should trigger immediately.
+      slots['stocks'][1, slots['source_player'][1] == 2] = 2
+      expected[:] = False
+      expected[1, 1] = True
+      np.testing.assert_array_equal(inputs(), expected)
+      slots['stocks'][1, slots['source_player'][1] == 1] = 1
+      self.assertFalse(inputs().any())
+      np.testing.assert_array_equal(env._env._dead_frames[1], 0)
+    finally:
+      env.stop()
+
+  def test_stock_stealing_matches_multiprocess_for_every_teammate(self):
+    for count, recipients in ((4, (1, 2, 3, 4)), (3, (2, 3))):
+      with self.subTest(players=count):
+        n = len(recipients)
+        players = {p: dolphin.AI(melee.Character.FOX) for p in range(1, count + 1)}
+        kwargs = dict(num_envs=n, players=[players]*n, stocks=2,
+            stage=[melee.Stage.FINAL_DESTINATION]*n, frame_buffer_length=16,
+            runahead=2, seed_offset=17,
+            controller_nerfs={p: controller_nerfs.Config(enabled=True) for p in players})
+        single = sim_env.AsyncSimBatchedEnvironment(**kwargs)
+        multi = None
+        try:
+          multi = sim_env.MultiprocessSimEnvironment(inner_batch_size=2, **kwargs)
+          controls = {p: sim_env.neutral_controllers(n) for p in players}
+          for lane, port in enumerate(recipients):
+            controls[port].main_stick.x[lane] = 0
+          deaths, shares = {}, {}
+          for tick in range(1000):
+            expected, actual = single.pop(), multi.pop()
+            utils.map_nt(np.testing.assert_array_equal, expected, actual)
+            np.testing.assert_array_equal(single.reward_data, multi.reward_data)
+            np.testing.assert_array_equal(single.outcome, multi.outcome)
+            for lane, port in enumerate(recipients):
+              row = (port - 1)*n + lane
+              stock = int(expected.game.p0.stocks_left[row])
+              if stock == 0:
+                deaths.setdefault(lane, tick)
+              elif lane in deaths and lane not in shares:
+                self.assertEqual(stock, 1)
+                self.assertEqual(int(expected.game.p1.stocks_left[row]), 1)
+                self.assertEqual(tick - deaths[lane], 120)
+                shares[lane] = tick
+                controls[port].main_stick.x[lane] = .5
+            if len(shares) == n:
+              break
+            single.push(controls)
+            multi.push(controls)
+          self.assertEqual(len(shares), n)
+        finally:
+          single.stop()
+          if multi is not None:
+            multi.stop()
 
 
 if __name__ == '__main__':

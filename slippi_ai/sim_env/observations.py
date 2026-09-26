@@ -18,7 +18,7 @@ from slippi_ai import utils
 from slippi_ai.controller_lib import neutral_controller
 
 from slippi_ai.types import (
-    Buttons, Controller, FoDPlatforms, Game, Item, Items, Nana, Player, Randall,
+    Buttons, Controller, Game, Nana, Player, Randall,
     reify_tuple_type
 )
 
@@ -99,6 +99,20 @@ _SIM_TO_MELEE_STAGE = {
     int(melee_sim.Stage.FINAL_DESTINATION): melee.Stage.FINAL_DESTINATION.value,
 }
 
+# Preserve the watcher's libmelee estimate for existing model inputs. Native
+# stage.randall exposes the exact collision surface; libmelee's clock-based
+# estimate differs slightly at the corners and in floating-point rounding.
+_RANDALL_POSITIONS = np.asarray([
+    ((left + right) * .5, height)
+    for height, left, right in map(melee.randall_position, range(1200))
+], dtype=np.float32)
+
+
+def _randall(frame):
+  xy = _RANDALL_POSITIONS[np.mod(frame['frame_id'], len(_RANDALL_POSITIONS))]
+  xy = np.where((frame['stage_id'] == int(melee_sim.Stage.YOSHIS_STORY))[:, None], xy, 0)
+  return Randall(x=xy[:, 0], y=xy[:, 1])
+
 # melee_sim exposes native C buffers as NumPy structured-array views. Field
 # access like frame["slots"] or slot["percent"] selects dtype field views; these
 # are not dicts.
@@ -112,61 +126,10 @@ ArrayAllocator = tp.Callable[[tuple[int, ...], tp.Any], np.ndarray]
 S = tp.TypeVar('S', bound=tuple[int, ...])
 Rank1 = tuple[int]
 
-class PlayerArrays(tp.TypedDict, tp.Generic[S]):
-  percent: np.ndarray[S, np.dtype[np.uint16]]
-  facing: np.ndarray[S, np.dtype[np.bool_]]
-  x: np.ndarray[S, np.dtype[np.float32]]
-  y: np.ndarray[S, np.dtype[np.float32]]
-  action: np.ndarray[S, np.dtype[np.uint16]]
-  invulnerable: np.ndarray[S, np.dtype[np.bool_]]
-  character: np.ndarray[S, np.dtype[np.uint8]]
-  jumps_left: np.ndarray[S, np.dtype[np.uint8]]
-  shield_strength: np.ndarray[S, np.dtype[np.float32]]
-  on_ground: np.ndarray[S, np.dtype[np.bool_]]
-
-
 class GameBatch(tp.NamedTuple, tp.Generic[S]):
   """Policy-facing observations in port-major order."""
   game: Game[S]
   needs_reset: np.ndarray[S, np.dtype[np.bool_]]
-
-
-def game_for_port(
-    frame: FrameView,
-    port: int,
-    controllers: tp.Mapping[int, Controller],
-    num_players: int | None = None,
-) -> Game:
-  """Build the ordinary port-keyed Game view used by EnvOutput."""
-  num_players = len(controllers) if num_players is None else num_players
-  slots_by_source = _slots_by_source(frame['slots'], num_players)
-  batch_size = frame.shape[0]
-  sources = perspective_sources(port - 1, num_players)
-  if num_players == 3:
-    sources = tuple(3 if source is None else source for source in sources)
-  players = [
-      _empty_player(batch_size) if source is None
-      else player_from_slot(slots_by_source[source], controllers.get(source + 1, neutral_controller([batch_size])))
-      for source in sources
-  ]
-  stage = np.zeros(frame['stage_id'].shape, dtype=np.uint8)
-  for sim_stage, melee_stage in _SIM_TO_MELEE_STAGE.items():
-    stage[frame['stage_id'] == sim_stage] = melee_stage
-  return Game(
-      p0=players[0], p1=players[1], p2=players[2], p3=players[3],
-      stage=stage,
-      randall_phase=np.mod(frame['frame_id'], 1200).astype(np.float32),
-      is_teams=frame['is_teams'].astype(np.bool_, copy=True),
-      randall=Randall(
-          x=frame['stage']['randall']['x'].astype(np.float32, copy=True),
-          y=frame['stage']['randall']['y'].astype(np.float32, copy=True),
-      ),
-      fod_platforms=FoDPlatforms(
-          left=frame['stage']['fod_platforms']['left'].copy(),
-          right=frame['stage']['fod_platforms']['right'].copy(),
-      ),
-      items=items_from_frame(frame['items']),
-  )
 
 
 def copy_controller_slice(dst: Controller, src: Controller, target: slice):
@@ -179,47 +142,12 @@ def copy_controller_slice(dst: Controller, src: Controller, target: slice):
     getattr(dst.buttons, name)[target] = getattr(src.buttons, name)
 
 
-def player_from_slot(slot: PlayerSlotView, controller: Controller) -> Player:
-  """Convert one melee_sim source-player slot into a policy-facing Player."""
-  return Player(
-      percent=slot['percent'].clip(0, np.iinfo(np.uint16).max).astype(np.uint16),
-      facing=slot['facing'].astype(np.bool_, copy=True),
-      x=slot['pos_x'].astype(np.float32, copy=True),
-      y=slot['pos_y'].astype(np.float32, copy=True),
-      action=slot['action_id'].astype(np.uint16, copy=True),
-      invulnerable=slot['invulnerable'].astype(np.bool_, copy=True),
-      character=slot['char_id'].astype(np.uint8, copy=True),
-      jumps_left=_libmelee_jumps_left(slot),
-      shield_strength=slot['shield_hp'].astype(np.float32, copy=True),
-      on_ground=slot['on_ground'].astype(np.bool_, copy=True),
-      stocks_left=slot['stocks'].astype(np.uint8, copy=True),
-      is_dead=np.logical_or(slot['present'] == 0, slot['stocks'] == 0),
-      controller=controller,
-      nana=_empty_nana(slot.shape[0]),
-  )
-
-
-def items_from_frame(items: ItemsView) -> Items:
-  """Convert melee_sim item slots into the fixed policy-facing item nest."""
-  items = _canonical_items(items)
-  return Items(**{
-      f'item_{i}': Item(
-          exists=items[:, i]['exists'].astype(np.bool_, copy=True),
-          type=items[:, i]['type'].astype(np.uint16, copy=True),
-          state=items[:, i]['state'].astype(np.uint8, copy=True),
-          x=items[:, i]['pos_x'].astype(np.float32, copy=True),
-          y=items[:, i]['pos_y'].astype(np.float32, copy=True),
-      )
-      for i in range(len(Items._fields))
-  })
-
-
 def _slots_by_source(slots: SlotsView, num_players: int = 2) -> dict[int, PlayerSlotView]:
   result = {}
   for i in range(slots.shape[1]):
-    if not np.any(slots[:, i]['present']):
-      continue
     source = slots[:, i]['source_player']
+    if np.all(source == 255):
+      continue
     if np.all(source == source[0]):
       result[int(source[0])] = slots[:, i]
   if num_players == 3:
@@ -294,6 +222,20 @@ def _libmelee_jumps_left(slot: PlayerSlotView) -> np.ndarray:
   return np.maximum(values, 0).astype(np.uint8)
 
 
+_ABSENT_PLAYER = utils.map_nt(lambda x: x[0], _empty_player(1))
+
+
+def _clear_absent_player(player, slot, target=slice(None)):
+  # The native API owns fighter presence. Encode absent slots exactly as
+  # parse_libmelee.get_game does for ports omitted by Slippi.
+  indices = np.flatnonzero(slot['present'] == 0)
+  if indices.size:
+    indices += target.start or 0
+    def clear(array, value):
+      array[indices] = value
+    utils.map_nt(clear, player, _ABSENT_PLAYER)
+
+
 def _canonical_items(items: ItemsView) -> ItemsView:
   # Native item slots are storage slots. Sort into a stable policy-facing order
   # so observations do not depend on item allocator history.
@@ -313,6 +255,23 @@ class GameBatchBuffer:
   The policy sees each env once per controlled port. Keeping this storage live lets rollout code fill arrays
   in place instead of allocating a fresh Game nest for every frame.
   """
+
+  @classmethod
+  def from_frame(
+      cls,
+      frame: FrameView,
+      needs_reset: np.ndarray,
+      controllers: tp.Mapping[int, Controller] | None = None,
+      num_players: int = 2,
+  ) -> 'GameBatchBuffer':
+    """Allocate a snapshot whose arrays are independent of the native buffers."""
+    game_batch = utils.map_single_structure(
+        lambda dtype: np.empty(frame.shape[0] * num_players, dtype=dtype),
+        reify_tuple_type(GameBatch),
+    )
+    buffer = cls(game_batch, num_players)
+    buffer.fill(frame, needs_reset, controllers)
+    return buffer
 
   def __init__(
       self,
@@ -377,6 +336,7 @@ class GameBatchBuffer:
         if controllers is not None:
           if observed_source + 1 in controllers:
             copy_controller_slice(player.controller, controllers[observed_source + 1], target)
+        _clear_absent_player(player, slots[observed_source], target)
       self._fill_stage_like(frame, target)
       self._fill_items(items, target)
 
@@ -399,8 +359,9 @@ class GameBatchBuffer:
     stage[:] = 0
     for sim_stage, melee_stage in _SIM_TO_MELEE_STAGE.items():
       stage[frame['stage_id'] == sim_stage] = melee_stage
-    self.game.randall.x[target] = frame['stage']['randall']['x']
-    self.game.randall.y[target] = frame['stage']['randall']['y']
+    randall = _randall(frame)
+    self.game.randall.x[target] = randall.x
+    self.game.randall.y[target] = randall.y
     self.game.randall_phase[target] = np.mod(frame['frame_id'], 1200)
     self.game.is_teams[target] = frame['is_teams']
     self.game.fod_platforms.left[target] = frame['stage']['fod_platforms']['left']

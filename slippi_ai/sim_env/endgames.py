@@ -198,7 +198,7 @@ class Recorder:
       if solo['stocks'] != 1:
         continue
       opponents = living[living['team_id'] != solo['team_id']]
-      dead = slots[(slots['stocks'] == 0) & (slots['present'] != 0)]
+      dead = slots[(slots['stocks'] == 0) & (slots['source_player'] != 255)]
       sources = [int(solo['source_player']), *sorted(map(int, opponents['source_player'])), int(dead[0]['source_player'])]
       order = (np.arange(len(self.frames)) + self.cursor + 1) % len(self.frames)
       self.bank.offer(env.save(int(lane)), self.frames[order, lane],

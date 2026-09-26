@@ -28,10 +28,11 @@ import numpy as np
 from slippi_ai import controller_nerfs as execution_lib
 from slippi_ai import dolphin, utils
 from slippi_ai.envs import EnvOutput
+from slippi_ai.sim_env import stock_stealing
 from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE, Matchmaker
 from slippi_ai.sim_env.observations import (
     GameBatchBuffer, copy_controller_slice as _copy_controller_slice,
-    game_for_port, GameBatch, build_trajectory_buffer, TEAM_IDS, write_reward_frames,
+    GameBatch, build_trajectory_buffer, TEAM_IDS, write_reward_frames,
     OUTCOME_DTYPE, write_outcomes,
 )
 from slippi_ai.types import Buttons, Controller, Stick, reify_tuple_type
@@ -229,7 +230,8 @@ class SimBatchedEnvironment:
     # EnvBatch owns and binds its native rollout ring. Python keeps views into
     # that storage and only writes controller actions / reads observations at
     # the current cursor.
-    self._env = melee_sim.EnvBatch(
+    env_type = stock_stealing.EnvBatch if self._num_players > 2 and self._practice is None else melee_sim.EnvBatch
+    self._env = env_type(
         batch_size=self._num_envs,
         length=self._frame_buffer_length,
         num_players=self._num_players,
@@ -356,13 +358,14 @@ class SimBatchedEnvironment:
 
   def current_state(self, needs_reset: np.ndarray | None = None) -> EnvOutput:
     needs_reset = np.zeros(self._num_envs, dtype=np.bool_) if needs_reset is None else needs_reset
+    buffer = GameBatchBuffer.from_frame(
+        self._observation_frame, needs_reset, self._last_controllers, self._num_players)
     return EnvOutput(
         gamestates={
-            port: game_for_port(
-                self._observation_frame, port, self._last_controllers, num_players=self._num_players)
+            port: utils.map_nt(lambda x: x[(port - 1) * self._num_envs:port * self._num_envs], buffer.game)
             for port in self._ports
         },
-        needs_reset=np.asarray(needs_reset, dtype=np.bool_),
+        needs_reset=buffer.needs_reset[:self._num_envs],
     )
 
   @property
@@ -743,9 +746,7 @@ def neutral_controllers(batch_size: int) -> Controller:
 def _slot_for_source(slots: np.ndarray, source_player: int) -> np.ndarray:
   for slot_index in range(slots.shape[1]):
     slot = slots[:, slot_index]
-    present = slot['present'].astype(np.bool_)
-    source = slot['source_player']
-    if np.all((~present) | (source == int(source_player))) and np.any(present):
+    if np.all(slot['source_player'] == int(source_player)):
       return slot
   raise RuntimeError(f'melee_sim gamestate did not contain source player {source_player}')
 

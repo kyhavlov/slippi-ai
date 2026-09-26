@@ -61,6 +61,14 @@ class ObservationCompatTest(unittest.TestCase):
     self.assertEqual(parsed.items.item_0.x, np.float32(3.0))
     self.assertEqual(parsed.items.item_0.y, np.float32(4.0))
 
+  def test_randall_uses_the_recorded_frame_without_another_countdown_offset(self):
+    game = self._game_with_missing_slot_and_projectile()
+    game.frame = 3433
+    parsed = parse_libmelee.get_game(game, ports=[1, 2], legacy_observation_compat=False)
+    # A player standing on Randall at replay frame 3433 has foot Y=-18.826309.
+    self.assertAlmostEqual(float(parsed.randall.y), -18.826309, places=3)
+    self.assertAlmostEqual(float(parsed.randall.x), -97.65, places=3)
+
 
 if __name__ == '__main__':
   unittest.main()
