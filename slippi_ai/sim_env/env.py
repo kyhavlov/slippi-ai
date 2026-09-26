@@ -33,7 +33,7 @@ from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE, Matchmaker
 from slippi_ai.sim_env.observations import (
     GameBatchBuffer, copy_controller_slice as _copy_controller_slice,
     GameBatch, build_trajectory_buffer, TEAM_IDS, write_reward_frames,
-    OUTCOME_DTYPE, write_outcomes,
+    OUTCOME_DTYPE, write_outcomes, timeout_winners,
 )
 from slippi_ai.types import Buttons, Controller, Stick, reify_tuple_type
 
@@ -101,12 +101,14 @@ class SimBatchedEnvironment:
       combo_attacker_max_percent=0,
       combo_defender_high_percent_probability=0,
       combo_practice_trace_dir=None,
+      adjudicate_timeouts=False,
   ):
     self._num_envs = num_envs
     self._frame_buffer_length = frame_buffer_length
     self._max_frame_id = max_frame_id
     self._fake = fake
     self._collect_combat_stats = collect_combat_stats
+    self._adjudicate_timeouts = adjudicate_timeouts
     self.num_steps = 1
 
     if players is None:
@@ -354,7 +356,8 @@ class SimBatchedEnvironment:
     if env_slice is None:
       env_slice = slice(0, self._num_envs)
     write_outcomes(self._observation_frame, self._last_step_info.terminal,
-                   needs_reset, output, self._num_players, env_slice)
+                   needs_reset, output, self._num_players, env_slice,
+                   adjudicate_timeouts=self._adjudicate_timeouts)
 
   def current_state(self, needs_reset: np.ndarray | None = None) -> EnvOutput:
     needs_reset = np.zeros(self._num_envs, dtype=np.bool_) if needs_reset is None else needs_reset
@@ -564,6 +567,8 @@ class SimBatchedEnvironment:
     slots = [_slot_for_source(frame['slots'], source)
              for source in range(self._num_players)]
     team_ids = TEAM_IDS[self._num_players]
+    timeout_results = (timeout_winners(frame, self._num_players)
+                       if self._adjudicate_timeouts else None)
     for env_id in done_ids:
       env_id = int(env_id)
       stocks = tuple(int(slot['stocks'][env_id]) for slot in slots)
@@ -576,6 +581,8 @@ class SimBatchedEnvironment:
           for team in (0, 1))
       scores = tuple((stock, -percent) for stock, percent in zip(team_stocks, team_percents))
       winner_team = None if scores[0] == scores[1] else int(scores[1] > scores[0])
+      if timeout_results is not None and terminal[env_id]['max_frame_reached']:
+        winner_team = int(timeout_results[env_id])
       winner_port = None if winner_team is None else (1, 2)[winner_team]
       terminal_row = terminal[env_id]
       stage = self._stage_by_env[env_id]

@@ -18,6 +18,7 @@ from slippi_ai.jax import jax_utils, embed, optimizers, rl_lib
 from slippi_ai.jax import value_function as vf_lib
 from slippi_ai.jax import win_probability as win_lib
 from slippi_ai.jax.policies import Policy, UnrollOutputs, ControllerType
+from slippi_ai.jax.rl import runtime_controls
 from slippi_ai.jax.networks import RecurrentState
 from slippi_ai.jax.agents import DType
 
@@ -49,7 +50,14 @@ class LearnerConfig:
   entropy_weight: float = 0
   value_cost: float = 0.5
   reward_halflife: float = 4  # measured in seconds
+  win_reward: float = 0
+  stock_reward_scale: float = 1
+  shaping_scale: float = 1
+  return_calibration: bool = False
   reward: reward_lib.RewardConfig = field(reward_lib.RewardConfig)
+  damage_final_ratio: tp.Optional[float] = None
+  damage_anneal_start_update: int = 1  # one-based policy updates, excluding burn-in
+  damage_anneal_end_update: tp.Optional[int] = None  # inclusive endpoint
   win_probability: win_lib.Config = field(win_lib.Config)
   ppo: PPOConfig = field(PPOConfig)
   fused: bool = False
@@ -70,8 +78,21 @@ class LearnerConfig:
   value_loss_scale: tp.Optional[float] = None
 
   def __post_init__(self):
+    if not all(np.isfinite(x) and x >= 0 for x in (
+        self.win_reward, self.stock_reward_scale, self.shaping_scale)):
+      raise ValueError('Reward weights must be finite and nonnegative')
     if self.optimizer not in ('adam', 'muon'):
       raise ValueError('optimizer must be adam or muon')
+    if self.damage_final_ratio is None:
+      if self.damage_anneal_start_update != 1 or self.damage_anneal_end_update is not None:
+        raise ValueError('Damage annealing requires damage_final_ratio')
+    else:
+      if (self.damage_anneal_start_update < 1 or self.damage_anneal_end_update is None
+          or self.damage_anneal_end_update <= self.damage_anneal_start_update):
+        raise ValueError('Damage annealing requires end update > start update >= 1')
+      if not all(0 <= x < float('inf') for x in (
+          self.reward.damage_ratio, self.damage_final_ratio)):
+        raise ValueError('Damage annealing ratios must be finite and nonnegative')
     if self.kl_teacher_final_weight is None:
       if (self.kl_teacher_anneal_updates != 0 or
           self.kl_teacher_anneal_start_update != 1 or
@@ -145,14 +166,25 @@ def get_delayed_frames(trajectory: Trajectory) -> data.Frames:
 def update_rewards(
     trajectory: Trajectory,
     reward_config: reward_lib.RewardConfig,
+    *, stock_scale: float = 1, shaping_scale: float = 1, win_reward: float = 0,
 ) -> Trajectory:
+  components = stock_scale != 1 or shaping_scale != 1
   if isinstance(trajectory.reward_data, np.ndarray):
     rewards = reward_lib.native_reward.compute(
-        trajectory.reward_data, **dataclasses.asdict(reward_config))
+        trajectory.reward_data, components=components, **dataclasses.asdict(reward_config))
   else:
     rewards = reward_lib.compute_rewards(
         trajectory.states, is_resetting=trajectory.is_resetting,
-        **dataclasses.asdict(reward_config))
+        components=components, **dataclasses.asdict(reward_config))
+  if components:
+    rewards, terms = rewards
+    rewards = stock_scale * terms['death'] + shaping_scale * (rewards - terms['death'])
+  if win_reward:
+    if not trajectory.outcome:
+      raise ValueError('Win rewards require outcome metadata')
+    outcome = trajectory.outcome
+    terminal = np.asarray(outcome.terminal[1:]) & ~trajectory.is_resetting[1:]
+    rewards = rewards + win_reward * np.where(terminal, 2 * outcome.result[1:] - 1, 0)
   # The packed C input is host-only; retain just the scalar rewards for JAX.
   return trajectory._replace(rewards=rewards, reward_data=())
 
@@ -210,8 +242,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       raise ValueError('win_probability.target_batches must divide ppo.num_batches')
 
     self._controller_embedding = policy.controller_head.controller_embedding
-    if config.kl_teacher_final_weight is not None:
-      self.kl_teacher_weight = nnx.Variable(jnp.array(config.kl_teacher_weight, jnp.float32))
+    self.kl_teacher_weight = nnx.Variable(jnp.array(config.kl_teacher_weight, jnp.float32))
 
     # The policy update is accumulated across the trajectories in one epoch.
     # For the first value_burnin_epochs we don't train the policy at all.
@@ -227,6 +258,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         value_function, optimizer(config.learning_rate), wrt=nnx.Param)
 
     self.discount = rl_lib.discount_from_halflife(config.reward_halflife)
+    # Negative entries use the launch configuration; values are dynamic under JIT.
+    self.live_values = nnx.Variable(jnp.full(len(runtime_controls.NAMES), -1., jnp.float32))
 
     mbs = self._config.microbatch_size
 
@@ -249,7 +282,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
 
     value_mbkwargs = MBKwargs(
         microbatch_size=self._config.value_mbs or mbs,
-        input_batch_dims=(_TRAJECTORY_AXES, _STATE_AXIS),
+        input_batch_dims=(_TRAJECTORY_AXES, _STATE_AXIS, 0),
         output_batch_dims=(_METRICS_AXIS, _STATE_AXIS, _ADVANTAGES_AXIS),
     )
     unroll_vf = jax_utils.with_compute_dtype(
@@ -351,12 +384,14 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       value_function: vf_lib.ValueFunction,
       trajectory: Trajectory,
       initial_state: RecurrentState,
+      discount: Array,
   ) -> tuple[jax_utils.Loss, Metrics, RecurrentState, Advantage]:
     value_frames = get_frames(trajectory)
     outputs, final_state = value_function.loss(
-        value_frames, initial_state, self.discount,
+        value_frames, initial_state, discount,
         outcome=trajectory.outcome,
-        win_config=None if self._policy_win else self._config.win_probability)
+        win_config=None if self._policy_win else self._config.win_probability,
+        return_predictions=self._config.return_calibration)
     # b16 metrics are annoying to log and print
     metrics = utils.map_single_structure(
         lambda x: jnp.astype(x, jnp.float32), outputs.metrics)
@@ -393,9 +428,11 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       trajectory: Trajectory,
       initial_state: LearnerState,
   ):
-    trajectory = jax.device_put(update_rewards(trajectory, self._config.reward))
+    trajectory = jax.device_put(self.prepare_rewards(trajectory))
     _, teacher_state = self.unroll_teacher(trajectory, initial_state.teacher)
-    metrics, vf_state, _ = self.unroll_vf(trajectory, initial_state.value_function)
+    metrics, vf_state, _ = self.unroll_vf(
+        trajectory, initial_state.value_function,
+        jnp.broadcast_to(self.current_discount(), trajectory.rewards.shape[1:]))
     return metrics, LearnerState(teacher=teacher_state, value_function=vf_state)
 
   def ppo_loss(
@@ -484,8 +521,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
 
     ppo_objective = jnp.minimum(rhos * advantages, clipped_rhos * advantages)
 
-    kl_teacher_weight = (self.kl_teacher_weight[...] if self._config.kl_teacher_final_weight is not None
-                         else self._config.kl_teacher_weight)
+    kl_teacher_weight = self.current_kl_weight()
     loss = (
         - self._config.policy_gradient_weight * ppo_objective
         + self._config.ppo.beta * actor_kl
@@ -604,8 +640,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         mean=jnp.sum(actor_kl * kl_weight) / jnp.maximum(jnp.sum(kl_weight), 1),
         max=jnp.max(actor_kl),
     )
-    if self._config.kl_teacher_final_weight is not None:
-      metrics['kl_teacher_weight'] = self.kl_teacher_weight[...]
+    metrics['kl_teacher_weight'] = self.current_kl_weight()
     return metrics
 
   def _ppo(
@@ -648,8 +683,13 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     advantages: list[Advantage] = []
     value_metrics_list: list[Metrics] = []
     win_predictions = []
+    return_predictions = []
     for trajectory in trajectories:
-      metrics, value_state, advantage = train_vf(trajectory, value_state)
+      metrics, value_state, advantage = train_vf(
+          trajectory, value_state,
+          jnp.broadcast_to(self.current_discount(), trajectory.rewards.shape[1:]))
+      if self._config.return_calibration:
+        return_predictions.append(metrics.pop('_return_predictions'))
       if self._config.win_probability.enabled and not self._policy_win:
         win_predictions.append(metrics.pop('_win_predictions'))
       advantages.append(advantage)
@@ -735,6 +775,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     )
     if self._config.win_probability.enabled:
       metrics['_win_predictions'] = win_predictions
+    if self._config.return_calibration:
+      metrics['_return_predictions'] = return_predictions
 
     if jit:
       metrics['timing'] = timings
@@ -767,9 +809,10 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
 
     # Compute rewards on the host, then share one device trajectory across
     # teacher, value, policy-gradient, and post-update evaluation passes.
-    trajectories = [
-        jax.device_put(update_rewards(t, self._config.reward)) for t in trajectories
-    ]
+    reward_config = self.get_reward_config()
+    shaping_scale = float(self.current_shaping_scale())
+    discount = self.current_discount()
+    trajectories = [jax.device_put(self.prepare_rewards(t)) for t in trajectories]
 
     if step < self._config.value_burnin_epochs:
       num_epochs = 0
@@ -785,6 +828,14 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       final_state, metrics = self._ppo(
           trajectories, initial_state, num_epochs, jit=jit)
 
+    metrics['damage_ratio'] = reward_config.damage_ratio
+    metrics['reward_weights'] = {name: getattr(reward_config, name) or 0.
+                                for name in runtime_controls.REWARD_NAMES}
+    metrics['discount'] = discount
+    metrics['shaping_scale'] = shaping_scale
+    metrics['critic_only'] = float(step < self._config.value_burnin_epochs)
+    if self._config.return_calibration:
+      metrics['_return_rewards'] = [t.rewards for t in trajectories]
     final_metrics = metrics['post_update']
 
     # Abort before publishing a policy that moved too far from the actor.
@@ -794,6 +845,45 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       raise ValueError(f"Mean actor KL after PPO update is too high: {final_metrics['actor_kl']['mean']}")
 
     return final_state, metrics
+
+  def set_live_values(self, values):
+    self.live_values[...] = jnp.asarray([
+        (0. if values[name] is None else values[name]) if name in values else -1.
+        for name in runtime_controls.NAMES], jnp.float32)
+
+  def current_kl_weight(self):
+    initial = (self.kl_teacher_weight[...] if self._config.kl_teacher_final_weight is not None
+               else self._config.kl_teacher_weight)
+    value = self.live_values[runtime_controls.NAMES.index('kl_teacher_weight')]
+    return jnp.where(value >= 0, value, initial)
+
+  def current_discount(self):
+    half = self.live_values[runtime_controls.NAMES.index('reward_halflife')]
+    discount = jnp.where(half == 0, 1., .5 ** (1 / (60 * jnp.maximum(half, 1e-6))))
+    return jnp.where(half >= 0, discount, self.discount)
+
+  def current_shaping_scale(self):
+    value = self.live_values[runtime_controls.NAMES.index('shaping_scale')]
+    return jnp.where(value >= 0, value, self._config.shaping_scale)
+
+  def prepare_rewards(self, trajectory):
+    return update_rewards(trajectory, self.get_reward_config(),
+        stock_scale=self._config.stock_reward_scale,
+        shaping_scale=float(self.current_shaping_scale()), win_reward=self._config.win_reward)
+
+  def get_reward_config(self) -> reward_lib.RewardConfig:
+    config = self._config
+    changes = {name: float(value) for name, value in
+               zip(runtime_controls.NAMES, np.asarray(self.live_values[...]))
+               if name in runtime_controls.REWARD_NAMES and value >= 0}
+    # Preserve the older damage schedule for archived runs without a live override.
+    if config.damage_final_ratio is not None and 'damage_ratio' not in changes:
+      update = max(int(np.asarray(self.policy_optimizer.step)) - config.optimizer_burnin_epochs, 0) + 1
+      progress = min(max((update - config.damage_anneal_start_update) / (
+          config.damage_anneal_end_update - config.damage_anneal_start_update), 0.), 1.)
+      changes['damage_ratio'] = config.reward.damage_ratio + progress * (
+          config.damage_final_ratio - config.reward.damage_ratio)
+    return dataclasses.replace(config.reward, **changes) if changes else config.reward
 
   def update_teacher_kl_weight(self) -> Array:
     config = self._config

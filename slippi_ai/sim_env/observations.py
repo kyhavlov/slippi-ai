@@ -41,7 +41,27 @@ OUTCOME_DTYPE = np.dtype([
     ('episode_terminal', np.bool_)])
 
 
-def write_outcomes(frame, terminal, needs_reset, output, num_players, env_slice):
+def timeout_winners(frame, num_players):
+  """Adjudicate by surviving sides, then team stocks/percent and physical port."""
+  slots = _slots_by_source(frame['slots'], num_players)
+  counts, stocks, percents, ports = [], [], [], []
+  for team in (0, 1):
+    players = [p for p, t in enumerate(TEAM_IDS[num_players]) if t == team]
+    counts.append(sum(slots[p]['stocks'] > 0 for p in players))
+    stocks.append(sum(slots[p]['stocks'].astype(np.int32) for p in players))
+    percents.append(sum(np.where(slots[p]['stocks'] > 0, slots[p]['percent'], 0)
+                        for p in players))
+    ports.append(np.minimum.reduce([np.where(slots[p]['stocks'] > 0, p, 4)
+                                    for p in players]))
+  winner = ((stocks[1] > stocks[0]) | ((stocks[1] == stocks[0]) &
+      ((percents[1] < percents[0]) | ((percents[1] == percents[0]) & (ports[1] < ports[0])))))
+  winner = np.where((counts[0] == 2) & (counts[1] == 1), False, winner)
+  winner = np.where((counts[1] == 2) & (counts[0] == 1), True, winner)
+  return winner.astype(np.int32)
+
+
+def write_outcomes(frame, terminal, needs_reset, output, num_players, env_slice,
+                   adjudicate_timeouts=False):
   needs_reset = np.asarray(needs_reset, np.bool_)
   rows = output.reshape(num_players, -1)[:, env_slice]
   rows.fill(0)
@@ -53,9 +73,16 @@ def write_outcomes(frame, terminal, needs_reset, output, num_players, env_slice)
       for target in (0, 1)])
   # Native max-frame limits are training cutoffs, not observed match results.
   resolved = terminal['match_ended'].astype(bool) & (alive[0] != alive[1]) & ~needs_reset
+  timed_out = (terminal['max_frame_reached'].astype(bool) & ~needs_reset
+               if adjudicate_timeouts else np.zeros_like(needs_reset))
+  winners = (timeout_winners(frame, num_players) if np.any(timed_out)
+             else np.zeros_like(needs_reset, np.int32))
+  timed_out &= ~resolved
+  resolved |= timed_out
   truncated = terminal['done'].astype(bool) & ~resolved & ~needs_reset
   for source, row in enumerate(rows):
     row['result'] = alive[TEAM_IDS[num_players][source]]
+    row['result'][timed_out] = winners[timed_out] == TEAM_IDS[num_players][source]
     row['terminal'] = resolved
     row['truncated'] = truncated
 

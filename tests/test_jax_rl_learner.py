@@ -52,7 +52,7 @@ class JaxRlLearnerTest(unittest.TestCase):
           actions=controller_heads.SampleOutputs((), ()),
           rewards=np.full((80, 2048), 2.**-12, np.float32),
           is_resetting=np.zeros((81, 2048), bool), initial_state=(), delayed_actions=[])
-      agent.train_vf(trajectory, ())
+      agent.train_vf(trajectory, (), jnp.full((2048,), agent.current_discount()))
       return float(critic.value[...])
 
     reference = update(DType.FP32)

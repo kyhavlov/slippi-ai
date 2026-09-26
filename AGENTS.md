@@ -112,6 +112,10 @@ learning before rejecting slower starts or favoring more aggressive updates.
 - Use a four-second reward half-life for new RL experiments unless explicitly overridden.
 - Fountain of Dreams is singles-only. Never use it for regular 2v1/2v2
   training games or combo drills; team formats use the other five stages.
+- For native JAX RL, retain numbered checkpoints every **1,000 policy updates**
+  (`config.runtime.save_every_policy_updates=1000`) on new runs and the next
+  restart of existing runs. Keep the rolling `latest.pkl` save separate; do not
+  restart a live run solely to change this retention interval.
 
 ### 4. Evaluation & Deployment
 - `scripts/eval_doubles.py:1` pits agents vs each other/humans using `DOLPHIN_PATH`/`ISO_PATH`.

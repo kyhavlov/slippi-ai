@@ -28,6 +28,20 @@ belongs only to the helper and is not zero-sum.
 - Transitions into reset observations yield zero; the preceding terminal
   transition retains its reward.
 
+## Native JAX damage annealing
+
+Set `config.learner.damage_final_ratio`, `damage_anneal_start_update`, and
+`damage_anneal_end_update` to linearly change the shared damage coefficient
+from `config.learner.reward.damage_ratio`. Endpoints are inclusive, one-based
+policy updates excluding optimizer burn-in. The coefficient holds before and
+after the interval; the saved optimizer count preserves progress on resume.
+For 5,000 updates after checkpoint N, use start N+1 and end N+5000.
+
+Rewards are recomputed before value and policy learning for every game mode.
+The schedule changes damage dealt and received, including friendly fire;
+other coefficients remain unchanged. `learner.damage_ratio` logs the applied
+value. Leaving `damage_final_ratio` unset preserves fixed rewards.
+
 ## Teammate-hit credit
 
 `config.learner.reward.teammate_hit_discount` is a damage-unit credit, disabled
@@ -170,3 +184,72 @@ the saved loop count on restart because `runtime.max_step` counts additional
 loops per invocation. The run starts fresh from v21 imitation, keeps the baseline
 2,560-env 40% singles/60% doubles layout, and restores Yoshi to v21's eight-character
 pool. Launch artifacts live in `reports/triage/v21_rewards_20260907/` on training-host.
+
+### Native JAX terminal wins and live controls
+
+`learner.win_reward` adds +weight/-weight once at a resolved team result, with
+full credit to each player including eliminated teammates. A nonzero setting
+also enables timeout adjudication: surviving 2v1 favors the two-player side;
+otherwise compare summed team stocks, lower living-player percent totals,
+and lowest surviving physical port. Practice drops and death-entry KOs are
+critic-bootstrapped cuts: retain the incoming stock reward, then estimate the
+remaining return from the final observation. They do not also receive a
+terminal win reward. Actual resolved match endings retain terminal rewards
+and zero continuation.
+
+`stock_reward_scale` scales only the existing death component. `shaping_scale`
+scales every other dense reward. Neither changes the separate terminal reward.
+
+Native JAX RL reads `<experiment>/runtime_controls.json` before each learner
+iteration. A minimal file holding the v51 coefficients is:
+
+```json
+{
+  "kl_teacher_weight": 0.01,
+  "reward_halflife": 16,
+  "damage_ratio": 0.0025,
+  "shaping_scale": 1
+}
+```
+
+Supported fields also include `ledge_grab_penalty`, `approaching_factor`,
+`stalling_penalty`, `zelda_penalty`, and `teammate_hit_discount`.
+`teammate_hit_discount=10` offsets 10 damage units per qualifying teammate hit,
+including actual Rest wakes, using the current `damage_ratio` and team/mode
+scaling. Each field takes a fixed nonnegative number, or an explicit linear ramp
+such as
+`{"start_update": 10001, "end_update": 14001, "from": 16, "to": 32}`.
+Ramp endpoints are inclusive absolute one-based policy updates, excluding
+optimizer burnin. Values are sampled at iteration boundaries; v51 uses one
+policy update per iteration. Half-life ramps interpolate seconds; a fixed
+`"reward_halflife": null` selects no discounting. Numeric half-lives must be
+positive. No ramps are installed by default.
+
+Replace the file atomically when editing. Omitted fields retain their last
+accepted values or ramps; replace a ramp with a number to hold a value.
+Deleting the file does not clear overrides. Invalid edits are logged and
+rejected as a whole. Accepted settings are logged and saved in checkpoints;
+changing them preserves weights, optimizer state, environments and RNN state.
+Effective KL, discount, shaping scale and supported reward weights appear in
+learner metrics. Return-calibration cohorts crossing reward/horizon changes
+contain mixed objectives and should not be treated as fixed-objective accuracy.
+
+The new v50 discount/shaping schedule fields have been removed. Restoring a
+checkpoint that used them requires explicit half-life/shaping live settings.
+Older KL and damage launch-config schedules remain supported for historical
+runs; live settings take precedence. V51 disables both at launch.
+
+### Completed-return calibration and critic warmup checkpoints
+
+`learner.return_calibration=True` scores pre-update value predictions against
+completed, unbootstrapped returns. It samples game ages 0, 120, 600 and 1,800
+frames, groups forecasts by mode and 100 learner iterations, and writes counts,
+MSE, absolute error, bias and target moments to `return_calibration.jsonl`.
+Artificial cuts and resets discard unfinished forecasts. These completed-game
+statistics are conditional on finishing; they do not measure censored combo
+attempts or playing strength. Forecast queues restart when the process resumes.
+
+During critic-only warmup, `runtime.save_every_value_updates` additionally
+retains numbered `value_001000.pkl` checkpoints at the configured interval.
+The runner saves `policy_000000.pkl` when critic burn-in finishes, before policy
+optimizer burn-in. These saves retain the rolling `latest.pkl` behavior.

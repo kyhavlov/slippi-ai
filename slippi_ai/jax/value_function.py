@@ -79,6 +79,7 @@ class ValueFunction(nnx.Module):
       discount_on_death: tp.Optional[float] = None,
       outcome=(),
       win_config: win_lib.Config | None = None,
+      return_predictions: bool = False,
   ) -> tp.Tuple[ValueOutputs, RecurrentState]:
     """Computes prediction loss on a batch of frames.
 
@@ -136,6 +137,8 @@ class ValueFunction(nnx.Module):
         'variance': jnp.full(value_loss.shape, value_variance),
         'uev': uev,  # unexplained variance
     }
+    if return_predictions:
+      metrics['_return_predictions'] = values
 
     if win_config is not None and win_config.enabled:
       if not outcome:

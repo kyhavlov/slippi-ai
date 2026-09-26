@@ -194,6 +194,7 @@ class MultiprocessSimEnvironment:
       combo_practice=False,
       combo_frozen_defender_envs=0,
       combo_practice_envs=None,
+      adjudicate_timeouts=False,
       combo_defender_characters=None,
       combo_attacker_characters=None,
       combo_attacker_max_percent=0,
@@ -315,6 +316,7 @@ class MultiprocessSimEnvironment:
               endgame_bank=self.endgame_bank,
               controller_nerfs=controller_nerfs[start:stop],
               combo_practice=group.name.startswith('combo'),
+              adjudicate_timeouts=adjudicate_timeouts,
               combo_defender_policy=(
                   ('imitation' if group.name == 'combo_frozen' else 'learning')
                   if combo_frozen_defender_envs and group.name.startswith('combo')
@@ -498,6 +500,7 @@ def _worker_main(
     endgame_bank,
     controller_nerfs,
     combo_practice,
+    adjudicate_timeouts,
     combo_defender_policy,
     combo_defender_characters,
     combo_attacker_characters,
@@ -569,6 +572,7 @@ def _worker_main(
         endgame_bank=endgame_bank,
         controller_nerfs=controller_nerfs,
         combo_practice=combo_practice,
+        adjudicate_timeouts=adjudicate_timeouts,
         combo_defender_characters=combo_defender_characters,
         combo_attacker_characters=combo_attacker_characters,
         combo_attacker_max_percent=combo_attacker_max_percent,

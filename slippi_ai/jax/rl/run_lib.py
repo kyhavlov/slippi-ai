@@ -36,6 +36,7 @@ from slippi_ai.jax import saving as jax_saving
 from slippi_ai.jax import train_lib, train_policy
 from slippi_ai.jax import win_probability as win_lib
 from slippi_ai.jax.rl import learner as learner_lib
+from slippi_ai.jax.rl import runtime_controls
 from slippi_ai.types import Game
 
 field = lambda f: dataclasses.field(default_factory=f)
@@ -52,6 +53,7 @@ class RuntimeConfig:
   log_interval: int = 10   # seconds between logging
   save_interval: int = 300  # seconds between saving to disk
   save_every_policy_updates: int = 0  # retain numbered checkpoints; excludes burnin
+  save_every_value_updates: int = 0  # retain critic warmup checkpoints
 
   reset_every_n_steps: tp.Optional[int] = None
   burnin_steps_after_reset: int = 0
@@ -253,6 +255,7 @@ class LearnerManager:
     self._hidden_state = learner.initial_state(batch_size)
     self.win_calibration = (win_lib.Calibration(batch_size)
                             if config.learner.win_probability.enabled else None)
+    self.return_calibration = None
 
     self.update_profiler = utils.Profiler(burnin=0)
     self.learner_profiler = utils.Profiler()
@@ -262,6 +265,14 @@ class LearnerManager:
     with self.reset_profiler:
       self.actor = self._build_actor()
       self.actor.start()
+      if config.learner.return_calibration:
+        from slippi_ai.jax.rl.return_calibration import Calibration
+        layout = self.actor.layout
+        modes = np.empty(layout.num_players, object)
+        for group in layout.groups:
+          modes[group.player_slice] = group.name
+        info = next(info for info in self.actor._agents if port in info.ports)
+        self.return_calibration = Calibration(modes[info.env_slice])
 
       for _ in range(self._burnin_steps_after_reset):
         self.unroll()
@@ -330,6 +341,13 @@ class LearnerManager:
 
       self._hidden_state, metrics = self._learner.ppo(
           trajectories, self._hidden_state, step=step)
+      if self.return_calibration is not None:
+        predictions = metrics.pop('_return_predictions')
+        rewards = metrics.pop('_return_rewards')
+        for trajectory, prediction, reward_values in zip(trajectories, predictions, rewards):
+          valid = trajectory.loss_weights.value[:-1] > 0
+          self.return_calibration.update(prediction, reward_values, trajectory.outcome,
+              trajectory.is_resetting, valid, float(metrics['discount']), step)
       if self.win_calibration is not None:
         for trajectory, prediction in zip(trajectories, metrics.pop('_win_predictions')):
           valid = ~trajectory.is_resetting[1:]
@@ -563,6 +581,17 @@ def run(config: Config):
 
   params = jax.tree.map(jnp.asarray, rl_state['state'])
   learner.restore_from_imitation(params, restore_optimizers=bool(restore_path))
+  controls = runtime_controls.Controls(os.path.join(expt_dir, 'runtime_controls.json'),
+      rl_state.get('runtime_controls', {}) if restore_path else {})
+  update = max(int(np.asarray(learner.policy_optimizer.step)) - config.learner.optimizer_burnin_epochs, 0) + 1
+  controls.poll(update)
+  if restore_path:
+    old = rl_state['rl_config']['learner']
+    for retired, replacement in (('discount_final', 'reward_halflife'),
+                                 ('shaping_final_scale', 'shaping_scale')):
+      if old.get(retired) is not None and replacement not in controls.settings:
+        raise ValueError(f'{retired} schedule is retired; set {replacement} explicitly in runtime_controls.json')
+  learner.set_live_values(controls.values(update))
   checkpoint_config = copy.deepcopy(rl_state['config'])
   checkpoint_config['value_function']['win_probability'] = pretraining_config.value_function.win_probability
   checkpoint_config['policy']['delay'] = policy.delay
@@ -765,6 +794,7 @@ def run(config: Config):
           combo_practice=config.actor.sim_combo_practice,
           combo_frozen_defender_envs=frozen_defender_envs,
           combo_practice_envs=config.actor.sim_combo_envs(),
+          adjudicate_timeouts=config.learner.win_reward != 0,
           combo_defender_characters=combo_defender_characters,
           combo_attacker_characters=combo_attacker_characters,
           combo_attacker_max_percent=config.actor.sim_combo_attacker_max_percent,
@@ -896,6 +926,11 @@ def run(config: Config):
       with open(os.path.join(expt_dir, 'win_probability.jsonl'), 'a') as f:
         f.write(json.dumps(dict(step=epoch, time=time.time(), **calibration),
                            allow_nan=False) + '\n')
+    if learner_manager.return_calibration is not None:
+      calibration = learner_manager.return_calibration.flush()
+      with open(os.path.join(expt_dir, 'return_calibration.jsonl'), 'a') as f:
+        f.write(json.dumps(dict(step=epoch, time=time.time(), forecasts=calibration),
+                           allow_nan=False) + '\n')
 
     metrics = logger.flush(total_steps, extras=extras)
     if metrics is None:
@@ -922,6 +957,8 @@ def run(config: Config):
     print(f'teacher_kl: {teacher_kl:.3g}')
     if 'kl_teacher_weight' in post_update:
       print(f'teacher_kl_weight: {float(post_update["kl_teacher_weight"]):.8g}')
+    if 'damage_ratio' in learner_metrics:
+      print(f'damage_ratio: {float(learner_metrics["damage_ratio"]):.8g}')
     print(f'uev: {learner_metrics["value"]["uev"]:.3f}')
     if config.opponent.type is not OpponentType.SELF:
       print(f'ko_diff: {metrics["ko_diff"]:.3f}')
@@ -932,18 +969,21 @@ def run(config: Config):
   if matchmaking is not None and wandb.run is not None:
     wandb.config.update(rl_config_dict, allow_val_change=True)
 
-  def save(step: int, policy_updates: int | None = None):
+  def save(step: int, policy_updates: int | None = None, value_updates: int | None = None):
     combined_state = dict(
         state=learner.get_state(),
         config=checkpoint_config,
         name_map=teacher_state['name_map'],
         step=step,
         rl_config=rl_config_dict,
+        runtime_controls=controls.settings,
     )
     pickled_state = pickle.dumps(combined_state)
     paths = [pickle_path]
     if policy_updates is not None:
       paths.append(os.path.join(expt_dir, f'policy_{policy_updates:06d}.pkl'))
+    if value_updates is not None:
+      paths.append(os.path.join(expt_dir, f'value_{value_updates:06d}.pkl'))
     for path in paths:
       logging.info('saving state to %s', path)
       temporary_path = path + '.tmp'
@@ -966,10 +1006,14 @@ def run(config: Config):
 
   previous_policy_updates = max(
       int(np.asarray(learner.policy_optimizer.step)) - config.learner.optimizer_burnin_epochs, 0)
+  previous_value_updates = int(np.asarray(learner.value_optimizer.step))
   try:
     iterations = itertools.count() if config.runtime.max_step is None else range(config.runtime.max_step)
     for i in iterations:
       with step_profiler:
+        update = previous_policy_updates + 1
+        controls.poll(update)
+        learner.set_live_values(controls.values(update))
         if i > 0 and reset_interval and i % reset_interval == 0:
           logging.info('Resetting environments')
           learner_manager.reset_env()
@@ -980,6 +1024,7 @@ def run(config: Config):
           flush(step-1)
         elif step == config.learner.value_burnin_epochs:
           logging.info('Policy optimizer burnin')
+          save(step, 0)
           # metrics change shape b/c ppo steps goes from 0 to 1
           flush(step-1)
         elif step == 0:
@@ -991,7 +1036,8 @@ def run(config: Config):
       record = utils.map_single_structure(lambda x: float(np.asarray(x)), logged)
       record.update(step=step, time=time.time(),
                     env_frames=config.actor.num_envs * config.actor.rollout_length * steps_per_epoch,
-                    policy_optimizer_step=int(np.asarray(learner.policy_optimizer.step)))
+                    policy_optimizer_step=int(np.asarray(learner.policy_optimizer.step)),
+                    value_optimizer_step=int(np.asarray(learner.value_optimizer.step)))
       with open(os.path.join(expt_dir, 'metrics.jsonl'), 'a') as f:
         f.write(json.dumps(record, allow_nan=False) + '\n')
       maybe_flush(step)
@@ -999,11 +1045,16 @@ def run(config: Config):
       policy_updates = max(
           record['policy_optimizer_step'] - config.learner.optimizer_burnin_epochs, 0)
       interval = config.runtime.save_every_policy_updates
+      value_updates = record['value_optimizer_step']
+      value_interval = config.runtime.save_every_value_updates
       if interval > 0 and policy_updates // interval > previous_policy_updates // interval:
         save(step + 1, policy_updates)
+      elif value_interval > 0 and value_updates // value_interval > previous_value_updates // value_interval:
+        save(step + 1, value_updates=value_updates)
       else:
         maybe_save(step + 1)
       previous_policy_updates = policy_updates
+      previous_value_updates = value_updates
       step += 1
 
     save(step)
