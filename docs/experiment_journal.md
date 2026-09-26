@@ -1,127 +1,87 @@
 # Experiment journal
 
-Started 2026-09-09. This is the maintained record of techniques, experiments,
-results, and decisions. Initial entries were reconstructed from the linked
-reports and discussion; they are not an exhaustive history of the project.
-Dates below follow the reports, with UTC stated for precise run events.
+Started 2026-09-09. This index records the current direction and links the dated
+measurements, decisions and corrections. Initial entries were reconstructed from
+reports and discussion; they are not an exhaustive project history. Dates follow
+the original records, with UTC stated for precise run events. A dated “running”
+status is a last observation, not a promise of continuous monitoring.
 
-Update an existing entry when a run progresses; add a dated follow-up when the
-interpretation changes. For new work, record: **status and question; setup and
-baseline; evidence and cost; user gameplay observations; decision and next
-question**. Missing measurements or feedback should remain explicit. A proposed
-experiment is not a launched experiment. Last-observed running status is dated,
-not a promise of continuous monitoring between sessions.
+## Current position — reviewed 2026-09-26 UTC
 
-Detailed `reports/triage/` artifacts are ignored, machine-local evidence and may
-not exist in a fresh clone. The summaries here retain the important conclusions.
-Server paths are identified where known; do not assume historical experimental
-flags or archived launchers still work with current sources.
+**V53 is the active policy experiment**, `rl_v53_horizon60_3584x80`, W&B
+`lp09j8kg` (W&B `lp09j8kg`), in
+`rl-v53` on training-host. It starts from the v21 imitation actor and accepted
+4k-update critic, with fresh optimizers: LR 1e-5, teacher KL .005, 60-second
+reward half-life, raw advantages, terminal ±5, fixed stock rewards (1 singles,
+.5 teams), singles-only approach and the 10-damage teammate-help credit.
+Extra handoff reward is off. It uses 3,584 × 80 environments, four 2,560-row
+microbatches, all input nerfs and the 17 approved character/name pairs.
+The mix is 896 singles, 1,408 combo drills (704 frozen defenders), 192 regular
+2v1 and 1,088 doubles. See the [warmup and launch](experiment_history/2026-09-26.md).
 
-## Current position — last reviewed 2026-09-18 UTC
+The first process failed during update 5,025 after nonfinite policy gradients
+contaminated Adam. The approved dynamic FP16 guard now preserves policy/Adam
+on rejected gradients and records the first failure. Resume from finite update
+5,003 used 128 rollout warmup steps; the September 26 recovery check reached
+5,563 with finite metrics and zero rejections. All 777 saved arrays restore
+exactly, while environments, random streams, recurrent state and reporting
+counters restart. Later training continued during the completed 6,743-checkpoint
+league evaluation. The five-minute crash monitor reports actionable changes;
+these dated observations are not a fresh process-health check. See the
+[guard and resume](experiment_history/2026-09-26.md#v53-guard-validated-and-resume-launched)
+and [recovery audit](experiment_history/2026-09-26.md#v53-resume-recovery-audit).
 
-- At the user's request, architecture work is stopped and its discarded code
-  is [archived](archive/retired_experiments.md). The
-  [SGU plus residual FFN run](research/sgu_ffn_test_2026_09_18.md) stopped at
-  01:37:46 UTC, after the last logged update 6,962; the intended 100k comparison
-  and its final evaluations were not completed. Its scheduled follow-up is
-  paused. Source/checkpoints/logs and research notes are preserved. Maintained
-  code returns to the existing LSTM/IL/RL baseline; 23 unit tests pass. The
-  user chooses returning to RL over more architecture or LSTM precision trials;
-  no new RL run is launched by this cleanup.
+**Latest completed V53 strength check:** its 6,743-update checkpoint wins
+803–221 (78.42%) against V51 pre-horizon 10,395, loses 243–780–1 (23.73%)
+to V52 65k, and loses 248–775–1 (24.22%) to V49 72k. Each comparison has
+1,024 full doubles games on the corrected simulator. V53 is ahead of early
+V51 and below the mature references; this does not isolate reward effects
+or compare equal training experience. See the
+[completed evaluation](experiment_history/2026-09-26.md#v53-first-historical-league-evaluation--completed).
+V52 stopped at 67,483 logged updates on September 25; its history and checkpoints
+remain preserved. Earlier runs and architecture retirements are in the dated pages.
 
-- The claimant's [new code and qualification](research/keith_sgu_review_2026_09_18.md)
-  materially narrow the external evidence: his SGU includes tiny attention and
-  a SwiGLU FFN, his optimized LSTM wins reported large-batch serving latency,
-  and his FP32 LSTM comparison is unfinished. Our current pure cgMLP experiment
-  is distinct. Our BF16 recurrent carry makes precision worth testing, but its
-  accuracy impact is unmeasured. No new precision/hybrid run is launched.
+**Discordbot:** the approved default remains `rl_doubles_d21_v6_72k`; v7 26k
+is available. The September 24 UTC corrections restore that default and give
+v7 26k and both v6 models Dragunov-first Puff choices, with Darkatma second.
+Full observations and FP16 JAX inference were deployed September 21. See the
+[model/default corrections](experiment_history/2026-09-23.md#discordbot-default-restored-to-v6-72k),
+[playstyle preferences](experiment_history/2026-09-23.md#discordbot-jigglypuff-playstyle-preferences)
+and [inference deployment](experiment_history/2026-09-21.md#discordbot-full-observations-and-fp16-inference).
 
-- The September 18 [SGU fidelity review](research/sgu_fidelity_review_2026_09_18.md)
-  distinguishes the original frontend design flaw, the revised implementation's
-  covered correctness, and remaining architecture/evaluation gaps. It is read-only;
-  no training or GPU evaluation was restarted.
+## Evaluation protocol and open questions
 
-- At 23:55 UTC the user rejects the architecture search's 2–3% gains as far
-  below the requested step change. The agent's self-imposed 3% threshold was
-  inappropriate. The marginal Hawk 100k run `jms48hek` is stopped at 23:55:58
-  UTC; no architecture GPU workload remains. Prior small gains are negative
-  results against the intended goal. Further work must target a large structural
-  improvement under the fixed recipe, rather than extend marginal candidates.
-- The archived broader architecture search held batch size and all training
-  hyperparameters fixed, using existing LSTM baselines. The first MinGRU variant
-  reached cached speed parity but finished its 5k screen 1.514% worse in action
-  NLL and slower in the live loop; it was stopped. A smaller Transformer also
-  missed the 5k loss target (+4.508%) and stopped. Hawk improves 5k NLL by
-  1.44%, with a 1.73% gain on an independent larger cohort, still below target.
-  Wider LSTM and SwiGLU variants finish only 0.44% and 0.28% better at 5k.
-  Combined Hawk actor/critic variants miss the speed target; a Griffin hybrid
-  and wider two-layer Hawk finish only 1.09% and 0.99% lower at 5k.
-  A fused recurrence cuts Hawk's cached complete update to 106.76 ms.
-  The Mamba-2 port misses speed; context-conditioned opponent pooling does not
-  improve the 5k result beyond ordinary Hawk. Joint character/action embeddings
-  finish 1.49% lower at 5k; a wider action head on a two-layer LSTM
-  gains only 0.69%. Character-routed final-block experts pass GPU correctness;
-  direct grouped kernels reach 109.33 ms cached with 18.96M actor parameters,
-  but their 5k gain is only 1.58%. Component-specific action projections improve
-  the 5k gain to 1.87%, with 2.14% on the independent larger cohort and passing
-  checkpoint/live-inference checks; smaller Mamba-2 finishes 0.46% worse than
-  LSTM. Causal convolution reaches cached speed parity with 23% more actor
-  parameters but finishes 2.52% worse at 5k and stops. Component-head Hawk's
-  sustained update averages 1.0% slower than LSTM, with effectively unchanged
-  critic error. Plain Hawk with the equivalent fused recurrence passes restore/
-  streaming checks, confirms its 1.73% loss gain and reaches sustained speed
-  parity (118.46 versus 118.60 ms). Fresh original-recipe 100k run `jms48hek`
-  starts at 23:45 UTC and stops at 23:55 UTC following the correction above.
-  Persistence remains unproven. See the
-  [comparison contract and current results](research/architecture_search_2026_09_17.md).
-- The retained FP16 critic repair scales its loss by 1024 before backward computation
-  and unscales gradients before Adam. Matched-update combo results support keeping it;
-  full-game transfer and behavioral retention remain unassessed.
-- The completed combo run `iy53qkf0` was stopped at 10:55:05 UTC on September 17
-  after an atomic checkpoint, retained for future comparison. Its setup was fresh
-  v21 imitation, Fox/Sheik attackers,
-  a frozen Sheik/Darkatma defender, 1,024 environments and 80-frame rollouts. Attacker
-  nerfs are off, defender nerfs are on, LR is 1e-5 and teacher KL weight is .003.
-  Its final continuation had no step/time caps or finite actor-KL stop. See
-  [September 16](experiment_history/2026-09-16.md) for the repair and resume history and
-  [September 17](experiment_history/2026-09-17.md) for the latest measured comparisons.
-- SGU v23 uses the user-selected 128-wide player summary and the reviewed
-  [architecture](research/sgu_v23_architecture.md). Fresh imitation run
-  `9mpfai14` started on training-host at 12:13:50 UTC through the Discord guard.
-  CPU/GPU correctness checks passed. The final learner benchmark is 151.4 ms
-  per update versus v22's 107.9 ms; the speed hypothesis was not supported.
-  Microbatching reduces activation memory while preserving the 1,024-example
-  batch. At 30k updates (13:45 UTC), held-out action NLL is 0.9765 versus
-  v22's 0.9490 at the same update; the roughly 3% gap has persisted since 5k.
-  v23 was stopped at the user's request at 15:11 UTC; its last checkpoint and
-  logs are retained. Strength and behavioral retention remain unassessed. Follow-up audit found weak initial
-  opponent information paths in the added self-only player encoder and a temporal
-  kernel worth benchmarking. Later measurements retained dense mixing because it
-  beat the convolution alternatives. A clean SGU comparison retains v22's frontend;
-  see the September 17 audit before choosing the next variant. The
-  [revised SGU design](research/sgu_revised_design.md) is now implemented with
-  28 CPU and 22 GPU checks passing. Its best complete update is 116.2 ms versus
-  the fresh LSTM's 109.1 ms at B1024, with lower live memory under its selected
-  microbatch schedule. The completed 5,000-update comparison gives held-out NLL
-  1.18497 for LSTM, 1.20248 for shared SGU and 1.18532 for per-channel SGU.
-  The early SGU advantage did not persist: shared filters are worse and
-  per-channel filters effectively tie while costing more compute. This screen
-  does not support replacing LSTM. Final end-to-end updates take 117.4 / 124.6 /
-  155.7 ms, and packed B1024 inference takes 2.48 / 3.91 / 3.98 ms, respectively.
-  Correctness, trained streaming consistency, finite-prefix precision checks and
-  checkpoint resume pass. No replacement long run has been launched.
-- The September 17 cleanup was approved to retain working infrastructure, archive the
-  captured-punish training path and unused RL frame-based LR decay, and organize this
-  history. These retirements are maintenance decisions, not proof that the hypotheses
-  cannot work. Older curriculum results predate the critic scaling repair.
-- Training, checkpoints, native simulator sources, the persistent league and its games
-  are outside the cleanup's mutation scope. Historical frozen sources remain available.
+Use the persistent [checkpoint league](checkpoint_league.md), immutable
+checkpoints and fresh games under a shared profile. Current historical comparisons
+use 17 trained character/name pairs, saved 21-frame delay and controller nerfs,
+four stocks, eight-minute cap, five team stages and paired side/layout assignments.
+Run the authorized local league on the workstation's 4090s; server workloads
+retain Discord priority. Keep completed games and compare ratings only within
+compatible profiles. The corrected September 25 profile is `8765fc4fcfeedad9`;
+older results predate simulator parity/stock-stealing fixes and remain historical.
+The latest bank audit records 62 checkpoints and 94,464 games, including 5,120
+in that corrected profile. See the [protocol and audit](experiment_history/2026-09-26.md#v53-first-historical-league-evaluation--completed).
+
+- Does subsequent V53 training close the gap to V52 65k and V49 72k under the
+  same protocol? No recurring V53 league schedule was added by the first check.
+- V53 deals more combo damage but converts fewer high-percent KOs than V51.
+  Damage relative to the direct defender-KO reward increased eightfold; this
+  is a candidate explanation, not isolated causality. See the
+  [matched-update analysis](experiment_history/2026-09-26.md#v53-combo-damage-and-ko-divergence).
+- Does post-resume entropy and longer-term learning remain consistent? Most
+  recent numerical measures recovered, but no uninterrupted control exists.
+  The rare gradient trigger remains unresolved.
+- Human gameplay variety, useful-option retention and longer-horizon teamwork
+  remain unassessed. Drill KO rate, teacher KL and bootstrapped critic UEV do
+  not establish full-game strength or completed-return calibration.
 
 ## Dated history
 
-Entries retain their original measurements, interpretations and corrections. Dates follow
-the original headings; some entries explicitly use UTC. A historical “running” or
-“proposed” status describes that observation, not the present state.
+Entries preserve original measurements, interpretations, negative results and
+superseding corrections. Historical “proposed” or “running” statuses describe
+those observations. Detailed `reports/triage/` artifacts are ignored, machine-local
+evidence and may be absent in a fresh clone; dated summaries retain the conclusions.
+Historical flags and archived launchers may not work with current sources.
 
 | Date | Topics |
 | --- | --- |
@@ -138,7 +98,15 @@ the original headings; some entries explicitly use UTC. A historical “running�
 | [2026-09-15](experiment_history/2026-09-15.md) | Fresh combo practice and SGU research |
 | [2026-09-16](experiment_history/2026-09-16.md) | Combo variants, critic scaling repair, and uncapped continuation |
 | [2026-09-17](experiment_history/2026-09-17.md) | Zero-percent grab comparisons, videos, UEV analysis, repository cleanup, and SGU v23 launch |
-| [2026-09-18](experiment_history/2026-09-18.md) | SGU fidelity review following the architecture-search stop |
+| [2026-09-18](experiment_history/2026-09-18.md) | SGU retirement, all-character combo launch, and early matchup standings |
+| [2026-09-19](experiment_history/2026-09-19.md) | V49 recovery, teacher KL, team-stage restriction, and combo progress |
+| [2026-09-20](experiment_history/2026-09-20.md) | V49 31k/44k comparisons and Discordbot v6 50k deployment |
+| [2026-09-21](experiment_history/2026-09-21.md) | V49 60k, damage annealing, escape bootstrap, nonfinite diagnostics, and Dolphin observations |
+| [2026-09-22](experiment_history/2026-09-22.md) | V49 72k/85k, bot default, V50/V51 terminal rewards, live controls, and KO cuts |
+| [2026-09-23](experiment_history/2026-09-23.md) | V51/V52 horizon transitions, critic calibration, evaluations, reward changes, and bot preferences |
+| [2026-09-24](experiment_history/2026-09-24.md) | Directed exploration proposal, MSL cleanup, and V52 40k/47k evaluations |
+| [2026-09-25](experiment_history/2026-09-25.md) | Dolphin parity, stock stealing, and corrected V52 59k/65k evaluations |
+| [2026-09-26](experiment_history/2026-09-26.md) | V53 critic warmup, policy launch, numerical guard/resume, combo tradeoff, historical league, and source cleanup |
 
 ## Maintaining this record
 
