@@ -4,7 +4,6 @@ Converts SSBM types to Tensorflow types.
 
 import abc
 import dataclasses
-import enum
 import math
 from typing import (
     Any, Callable, Dict, Generic, Iterator, Mapping, NamedTuple, Optional, Sequence,
@@ -17,6 +16,7 @@ import tensorflow as tf
 import tensorflow_probability as tfp
 import sonnet as snt
 
+from slippi_ai.policy_types import ItemsType
 from slippi_ai import utils
 from slippi_ai.types import (
     Buttons,
@@ -524,12 +524,6 @@ class PlayerConfig:
 embed_stage = OneHotEmbedding('Stage', size=64, dtype=np.uint8)
 
 embed_randall_phase = FloatEmbedding("randall_phase", scale=1/1200.)
-
-
-class ItemsType(enum.Enum):
-  SKIP = 'skip'
-  FLAT = 'flat'
-  MLP = 'mlp'
 
 
 @dataclasses.dataclass

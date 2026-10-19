@@ -44,7 +44,6 @@ class ModelSettings:
     default_model_id: str
     gpu_memory_limit_mb: int | None = None
     compile: bool = True
-    jit_compile: bool = True
     sample_temperature: float = 1.0
     character_defaults: Mapping[str, Mapping[str, tuple[str, ...]]] = dataclasses.field(
         default_factory=dict)
@@ -164,7 +163,7 @@ def load_config(path: str | Path) -> ServiceConfig:
     models_raw = dict(raw.get('models', {}))
     _expect_keys('models', models_raw, {
         'directory', 'default_model_id', 'gpu_memory_limit_mb',
-        'compile', 'jit_compile',
+        'compile',
         'sample_temperature', 'character_defaults',
     })
     required_models = ('directory', 'default_model_id')
@@ -194,7 +193,6 @@ def load_config(path: str | Path) -> ServiceConfig:
             if models_raw.get('gpu_memory_limit_mb') is not None else None
         ),
         compile=bool(models_raw.get('compile', True)),
-        jit_compile=bool(models_raw.get('jit_compile', True)),
         sample_temperature=float(models_raw.get('sample_temperature', 1.0)),
         character_defaults=parsed_defaults,
     )

@@ -1,6 +1,6 @@
 """Discord doubles bot service.
 
-The package keeps Discord, session coordination, Dolphin I/O, and TensorFlow
+The package keeps Discord, session coordination, Dolphin I/O, and JAX
 inference behind explicit boundaries.  Use ``python -m slippi_ai.discordbot``
 to start the service.
 """

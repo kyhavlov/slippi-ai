@@ -70,6 +70,9 @@ class _SessionRecord:
 
 def normalize_connect_code(value: str) -> str:
     code = value.strip().upper()
+    suffix = '%3' if code.endswith('%3') else ''
+    if suffix:
+        code = code[:-2]
     if not code:
         raise ValueError('Connect code cannot be empty.')
     if code.startswith(('EC', 'WC')):
@@ -86,7 +89,7 @@ def normalize_connect_code(value: str) -> str:
         code = name + discriminator
     elif not re.fullmatch(r'[A-Z0-9]{2,18}', code):
         raise ValueError('Connect code must contain only letters and numbers.')
-    return code
+    return code + suffix
 
 
 def _source_identity(root: Path) -> tuple[Optional[str], Optional[bool]]:

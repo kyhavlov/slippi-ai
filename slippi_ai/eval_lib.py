@@ -1,31 +1,41 @@
+from __future__ import annotations
+
 import contextlib
+import os
+import sys
 import enum
 import logging
 import threading, queue
-from typing import Callable, Optional, Tuple
+from typing import Callable, Optional, Tuple, TYPE_CHECKING
 import typing as tp
 
 import numpy as np
 import fancyflags as ff
-import tensorflow as tf
 
 import melee
 
 from slippi_ai import observations
 from slippi_ai import (
-  embed, policies, dolphin, saving, data, utils, tf_utils, nametags
+  dolphin, saving, data, utils, nametags, types
 )
 from slippi_ai.controller_lib import neutral_controller, ControllerSender
-from slippi_ai.controller_heads import SampleOutputs
+from slippi_ai.policy_types import SampleOutputs
 from slippi_db.parse_libmelee import get_game
 
+if TYPE_CHECKING:
+  import tensorflow as tf
+  from slippi_ai import embed, policies, tf_utils
+
+
 def disable_gpus():
-  tf.config.set_visible_devices([], 'GPU')
+  os.environ['CUDA_VISIBLE_DEVICES'] = ''
+  if 'tensorflow' in sys.modules:
+    sys.modules['tensorflow'].config.set_visible_devices([], 'GPU')
 
 
 Sample = Callable[
-    [embed.StateAction, policies.RecurrentState],
-    Tuple[embed.Action, policies.RecurrentState]]
+    [data.StateAction, tp.Any],
+    Tuple[data.Action, tp.Any]]
 
 def dummy_sample_outputs(
     controller_embedding: embed.Embedding[tp.Any, embed.Action],
@@ -54,7 +64,7 @@ class FakeAgent:
         policy.controller_embedding, [batch_size])
     self._prev_controller = self._sample_outputs.controller_state
     self.hidden_state = policy.initial_state(batch_size)
-    self._name_code = embed.NAME_DTYPE(0)
+    self._name_code = types.NAME_DTYPE(0)
 
   def step(
       self,
@@ -89,6 +99,9 @@ class BasicAgent:
       assume_game_is_from_state: bool = False,
       legacy_controller_compat: bool = True,
   ):
+    import tensorflow as tf
+    from slippi_ai import tf_utils
+
     sample_kwargs = {} if sample_kwargs is None else sample_kwargs
     self._policy = policy
     self._embed_controller = policy.controller_embedding
@@ -130,7 +143,7 @@ class BasicAgent:
       actions: list[SampleOutputs] = []
       hidden_state = initial_state
       for game, needs_reset in states:
-        state_action = embed.StateAction(
+        state_action = data.StateAction(
             state=game,
             action=prev_action,
             name=name_code,
@@ -179,6 +192,8 @@ class BasicAgent:
     self.hidden_state = self._policy.initial_state(batch_size)
 
   def sample_signature(self) -> tf_utils.Signature:
+    from slippi_ai import tf_utils
+
     dummy_state_action = self._policy.embed_state_action.dummy([self._batch_size])
     dummy_state_action = utils.map_nt(
         lambda x: tf_utils.ArraySpec(
@@ -198,6 +213,8 @@ class BasicAgent:
     return (dummy_state_action, prev_state, needs_reset)
 
   def multi_sample_signature(self, num_steps: int) -> tf_utils.Signature:
+    from slippi_ai import tf_utils
+
     dummy_game = self._policy.embed_game.dummy([self._batch_size])
     dummy_game = utils.map_nt(
         lambda x: tf_utils.ArraySpec(
@@ -217,7 +234,7 @@ class BasicAgent:
     initial_state = None
     name_code = tf_utils.ArraySpec(
         shape=(self._batch_size,),
-        dtype=np.dtype(embed.NAME_DTYPE),
+        dtype=np.dtype(types.NAME_DTYPE),
     )
     return (states, prev_action, initial_state, name_code)
 
@@ -226,7 +243,7 @@ class BasicAgent:
       name_code = [name_code] * self._batch_size
     elif len(name_code) != self._batch_size:
       raise ValueError(f'name_code list must have length batch_size={self._batch_size}')
-    self._name_code = np.array(name_code, dtype=embed.NAME_DTYPE)
+    self._name_code = np.array(name_code, dtype=types.NAME_DTYPE)
 
   def warmup(self):
     """Warm up the agent by running a dummy step."""
@@ -242,7 +259,7 @@ class BasicAgent:
     """Doesn't take into account delay."""
     if not self._assume_game_is_from_state:
       game = self._policy.embed_game.from_state(game)
-    state_action = embed.StateAction(
+    state_action = data.StateAction(
         state=game,
         action=self._prev_controller,
         name=self._name_code,
@@ -300,6 +317,8 @@ class BasicAgent:
       game: embed.Game,
       needs_reset: bool
   ) -> SampleOutputs:
+    import tensorflow as tf
+
     assert self._batch_size == 1
     batched_game = tf.nest.map_structure(
         lambda x: tf.expand_dims(x, 0), game)
@@ -785,6 +804,8 @@ class AsyncDelayedAgent:
 
     config = state['config']
     policy_delay = config['policy']['delay']
+    from slippi_ai import embed
+
     self.embed_controller = embed.get_controller_embedding(
         **config['embed']['controller'])
 

@@ -1,4 +1,3 @@
-import abc
 import typing as tp
 
 import sonnet as snt
@@ -6,39 +5,9 @@ import tensorflow as tf
 
 from slippi_ai import embed
 
-ControllerType = tp.TypeVar('ControllerType')
-
-class SampleOutputs(tp.NamedTuple, tp.Generic[ControllerType]):
-  controller_state: ControllerType
-  logits: ControllerType
-
-class DistanceOutputs(tp.NamedTuple, tp.Generic[ControllerType]):
-  distance: ControllerType
-  logits: ControllerType
-
-class ControllerHead(abc.ABC, tp.Generic[ControllerType]):
-
-  @abc.abstractmethod
-  def sample(
-      self,
-      inputs: tf.Tensor,
-      prev_controller_state: ControllerType,
-      temperature: tp.Optional[float] = None,
-  ) -> SampleOutputs:
-    """Sample a controller state given input features and previous state."""
-
-  @abc.abstractmethod
-  def distance(
-      self,
-      inputs: tf.Tensor,
-      prev_controller_state: ControllerType,
-      target_controller_state: ControllerType,
-  ) -> DistanceOutputs:
-    """A struct of distances (generally, negative log probs)."""
-
-  @abc.abstractmethod
-  def controller_embedding(self) -> embed.Embedding[embed.Controller, ControllerType]:
-    """Determines how controllers are embedded (e.g. discretized)."""
+from slippi_ai.policy_types import (
+    ControllerType, SampleOutputs, DistanceOutputs, ControllerHead,
+)
 
 class Independent(ControllerHead, snt.Module):
   """Models each component of the controller independently."""

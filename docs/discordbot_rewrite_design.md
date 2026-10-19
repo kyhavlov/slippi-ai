@@ -13,7 +13,7 @@ This describes the implementation in `slippi_ai/discordbot`. See the
 | `SessionRuntime` Ray actor | One lobby's frame loop, game boundaries, model switches, Dolphin recovery |
 | `DolphinWorker` Ray actor, one per bot | Dolphin I/O, menuing, finalized observations, controller output |
 | `ModelHost` Ray actor | All resident GPU checkpoints, compiled runners, isolated policy state per session |
-| Temporary metadata actor | Read checkpoint metadata without importing TensorFlow into Discord |
+| Temporary metadata actor | Read exported checkpoint metadata outside Discord |
 
 Ray is the current transport and process manager. Each session has a supervisor
 thread so status and stop RPCs can run while Dolphin reads block. Independent
@@ -101,7 +101,38 @@ increments the epoch and starts with safe initial controls. Stock stealing
 neutralizes input, presses Start for one frame, then releases it even if revival
 happens immediately. Game completion uses physical team stocks.
 
-The libmelee menu helper dismisses matchmaking errors and resumes navigation.
+An explicit Slippstream `end_game` message returns a neutral non-game state
+immediately, discarding any partial old-game observation. The worker can then
+advance and flush controller input before waiting for the first menu packet.
+Without this boundary, a final-frame rollback can leave Dolphin waiting for
+input while libmelee waits for a menu packet, wedging one peer in postgame drain.
+The repair is in the editable libmelee `console.py` dependency. The real
+integration suite covers consecutive normal endings with final-stock timing
+variation and rejects rematches that require recovery to escape a stall.
+
+The libmelee menu helper checks the current online character selection on every
+menu observation, rather than trusting a selection cached before a rematch.
+A mismatch invalidates the cache; matching observations must still let
+`choose_character` finish and release A before team setup. Promoting the cache
+early can turn that inherited A release into a false team-color toggle.
+Once selection and team setup are complete, autostart sends neutralized
+Start press/release pulses based on the previously sent input. Online Ready
+must not depend on the offline Ready-to-Fight banner or menu-frame parity:
+spectator menu observations may skip frames. Error dismissal (Z) and the
+postgame scores screen use the same pulse helper. Name entry, team setup,
+and the offline banner gate remain distinct prerequisites.
+
+The implementation is in the editable `libmelee/melee/menuhelper.py` dependency;
+deployment must include that dependency change. The regression suite is
+`slippi_ai.discordbot.tests.test_flows`, using online Dolphin games and actual
+in-game character/team observations across consecutive games. The October 13 repair was validated in local headless online
+rematches and deployed to training-host on October 13, 2026 (PDT). Production
+startup and the installed regression tests passed.
+The October 14 team-color regression was corrected and deployed after real
+headless online Dolphin runs reproduced a requested blue bot entering red with
+the broken helper and entering blue with the correction. The normal character
+and team-selection methods ran in both checks.
+
 If a worker disconnects, fails, stops advancing, or fails to complete a reset or
 drain barrier, the runtime stops the entire lobby's Dolphin group and re-searches
 with the same accounts, connect code, model, characters, teams, and playstyles.
@@ -133,15 +164,19 @@ worker waits, recoveries, frame disagreement, model switches, and timing samples
 
 ## Validation boundaries
 
-Run the package unittest suite from `.linuxvenv`. It covers delay constraints,
-finalization, rollback actions, stock stealing, shared-memory cleanup, admission,
-warmup cancellation, model switches, and simulated Dolphin recovery.
+Run the real integration suite documented in the package README. It uses the
+production coordinator, model catalog and GPU host, real checkpoints, online
+Dolphin workers, and an independent client observing actual game state. It
+covers admission/cancellation, concurrent session isolation, all team colors,
+character persistence, normal endings, LRAS, model switching, and forced
+Dolphin-group recovery. Completed replays verify game endings and controller
+output; final assertions verify resource release. Mocked flow tests were
+removed on October 14, 2026 because they did not establish these behaviors.
 
-`real_dolphin_check.py` exercises the production coordinator and GPU path with
-consecutive games. Real network disconnects, matchmaking recovery, custom-build
-runahead headroom, and forced shutdown during incomplete Dolphin construction
-still require deployment testing. Passing simulated worker tests does not
-establish those properties.
+Discord gateway delivery/message editing, stock stealing, sudden death, GPU
+actor failure, and production runahead performance remain outside this suite.
+Those properties require their own real integration scenarios; passing these
+three scenarios must not be reported as coverage of them.
 
 ## Remaining work
 

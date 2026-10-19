@@ -8,12 +8,12 @@ from pathlib import Path
 
 from flax import nnx
 
+from slippi_ai import saving as checkpoint_saving
 from slippi_ai.flag_utils import dataclass_from_dict
 from slippi_ai.jax import jax_utils
 from slippi_ai.jax import networks
 from slippi_ai.jax import saving
 from slippi_ai.jax import tf_checkpoint
-from slippi_ai.jax import train_lib
 
 
 def convert_state(
@@ -21,6 +21,8 @@ def convert_state(
     *,
     learner_param_dtype: str = 'float32',
 ) -> dict:
+  from slippi_ai.jax import train_lib
+
   if learner_param_dtype != 'float32':
     raise ValueError('Keep converted master weights in float32; select fp16 compute in the learner or agent.')
   config = tf_checkpoint.jax_config_from_tf_config(source_state['config'])
@@ -57,20 +59,34 @@ def convert_state(
   return converted
 
 
+def export_policy_state(source_state: dict) -> dict:
+  """Export an inference-only JAX policy, retaining checkpoint metadata."""
+  source_state = {**source_state, 'config': copy.deepcopy(source_state['config'])}
+  if not isinstance(source_state['state']['policy'], dict):
+    checkpoint_saving.upgrade_config(source_state['config'])
+  policy = tf_checkpoint.load_policy_from_tf_state(source_state)
+  config = tf_checkpoint.jax_config_from_tf_config(source_state['config'])
+  config['version'] = saving.VERSION
+  return {
+      **{key: value for key, value in source_state.items()
+         if key not in ('state', 'config')},
+      'config': config,
+      'state': {'policy': jax_utils.get_module_state(policy)},
+  }
+
+
 def convert_file(
     source_path: str | Path,
     output_path: str | Path,
     *,
     learner_param_dtype: str = 'float32',
+    policy_only: bool = False,
 ) -> None:
   source_path = Path(source_path)
   output_path = Path(output_path)
-  with source_path.open('rb') as f:
-    source_state = pickle.load(f)
-  converted = convert_state(
-      source_state,
-      learner_param_dtype=learner_param_dtype,
-  )
+  source_state = checkpoint_saving.load_state_from_disk(str(source_path))
+  converted = (export_policy_state(source_state) if policy_only else convert_state(
+      source_state, learner_param_dtype=learner_param_dtype))
   output_path.parent.mkdir(parents=True, exist_ok=True)
   with output_path.open('wb') as f:
     pickle.dump(converted, f)

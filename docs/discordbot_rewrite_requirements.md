@@ -30,6 +30,7 @@
 - Provide `/play2` for adding two AI-controlled players to a direct doubles lobby.
 - Provide `/play3` for adding three AI-controlled players to a direct doubles lobby.
 - Trim surrounding whitespace, accept an optional `#`, normalize Slippi direct-lobby connect codes to uppercase, and validate their complete format before allocating resources.
+- Preserve the optional `%3` suffix when normalizing and validating a three-player teams lobby code.
 - Reject connect codes beginning with `EC` or `WC` with a specific user-facing explanation.
 - Allow only one active session per immutable Discord user ID while continuing to display readable Discord names.
 - Reject a second play request from a user who already owns an active session.
@@ -84,17 +85,16 @@
 - Validate the configured default model during startup and reload.
 - Before connecting to Discord, validate model metadata, GPU availability, Dolphin and ISO paths, bot-account files and connect-code uniqueness, UDP-port availability, and replay-directory writability.
 - Keep active sessions stable when the model catalog is reloaded.
-- Support the existing TensorFlow imitation and RL checkpoint formats, including their configuration-upgrade path.
-- Serve TensorFlow and native JAX checkpoints through their matching backend in the shared GPU host.
+- Serve native JAX policy exports in the shared GPU host; convert legacy TensorFlow checkpoints offline before adding them to the catalog.
 - Serve every checkpoint from one shared GPU process with configurable memory limits and isolated recurrent state per session.
-- Keep TensorFlow, JAX, and GPU ownership out of Discord and Dolphin processes and admit sessions according to bot identities, session count, and model availability.
+- Keep JAX and GPU ownership out of Discord and Dolphin processes and admit sessions according to bot identities, session count, and model availability.
 - Load and JIT-compile only the configured default checkpoint in the shared GPU process before Discord login, then load all other checkpoints lazily while the service is idle.
 - Retain loaded checkpoints for reuse and permit active-session switching only to checkpoints already resident in the shared GPU process.
 - Never load or compile a cold checkpoint while another session is active because doing so can interrupt real-time inference.
 - Isolate recurrent state, previous actions, and playstyle identity across sessions and bots while rejecting duplicate registrations and exposing per-model batch counters.
 - Preserve checkpoint policy delay through validated finalized-observation delay and ordered inference pipelining with at most one outstanding result per session.
 - Overlap one frame of inference with Dolphin stepping when delay permits and apply each completed action to the observation that preceded it.
-- Support configurable sampling temperature, TensorFlow graph compilation, and JIT compilation without changing live inference semantics.
+- Support configurable sampling temperature and JAX JIT compilation without changing live inference semantics.
 - Sustain at least real-time 60 FPS at the configured maximum bot and session concurrency on supported deployment hardware.
 - Provide enough unthrottled headroom above 60 FPS to establish and recover the configured bot future-input buffer.
 - Isolate each Dolphin's stepping, Slippstream parsing, observation conversion, and controller output in an independently schedulable process.
@@ -117,6 +117,8 @@
 - Configure every Dolphin's selected character and desired team before entering the lobby.
 - Expose one local standard-controller port per bot Dolphin and unplug unused local controller ports.
 - Automatically navigate menus, ready up, and continue rematching without user intervention.
+- Treat an explicit Slippstream game-end message as a non-game boundary, allowing the next controller flush before waiting for a menu packet.
+- Recheck online character selection after every menu observation; send neutralized Ready press/release pulses independent of the offline Ready-to-Fight banner and menu-frame parity. Preserve name entry and team setup before readying.
 - Continue controlling bots through Slippi sudden-death gameplay as well as ordinary in-game states.
 - Use normal finite-match rules rather than evaluation-only infinite-time rules.
 - Support custom headless doubles Dolphin builds with rendering and audio disabled in production.
@@ -152,5 +154,5 @@
 - Protect shared session registries and mutable session state from concurrent command and maintenance-task races.
 - Tolerate Discord gateway reconnects without killing active game sessions or starting duplicate maintenance loops.
 - Preserve identical menuing, rematch, control, status, cleanup, and diagnostic behavior for every checkpoint.
-- Cover command validation, model metadata, player ordering, finalized buffering, rollback actions, stock stealing, inference resets, lifecycle transitions, and cleanup with automated tests.
+- Keep Discordbot flow tests lean and integrated: use real production components, model checkpoints, and Dolphin sessions; do not substitute unit tests, mocked workers/model hosts, or patched menu/controller behavior. Assert actual game outcomes, resource cleanup, and failure handling, and document uncovered requirements explicitly.
 - Provide repeatable real-Dolphin regression coverage for consecutive model-driven rematches and for one Dolphin blocking while its peers continue matchmaking.

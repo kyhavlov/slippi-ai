@@ -7,12 +7,12 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
-from slippi_ai.controller_heads import (
+from slippi_ai.policy_types import (
     SampleOutputs,
     DistanceOutputs,
     ControllerType,
 )
-from slippi_ai import controller_heads
+from slippi_ai import policy_types
 
 from slippi_ai.jax import embed, jax_utils
 from slippi_ai.types import Controller
@@ -20,7 +20,7 @@ from slippi_ai.types import Controller
 Array = jax.Array
 
 
-class ControllerHead(nnx.Module, controller_heads.ControllerHead[ControllerType]):
+class ControllerHead(nnx.Module, policy_types.ControllerHead[ControllerType]):
 
   @abc.abstractmethod
   def sample(

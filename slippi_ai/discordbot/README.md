@@ -40,14 +40,22 @@ available for later sessions and game-boundary switches. Selecting a model with
 `/agent` also loads it immediately when the service is idle. Models are never
 run on CPU.
 
-The host selects TensorFlow or JAX from each checkpoint's saved policy parameters.
-Both backends share the session protocol and fixed maximum batch shape. Each JAX
-session owns its recurrent state, previous controller, and RNG key. JAX uses FP16
-computation and recurrent state with FP32 master weights, matching simulator
-training, and JIT when `models.compile` is enabled; `models.jit_compile` controls TensorFlow
-XLA compilation. `models.gpu_memory_limit_mb` caps each backend's allocator
-separately, so serving both can use twice that budget plus GPU context overhead.
-JAX preallocation is disabled before GPU initialization.
+The host serves native JAX policy checkpoints. Each session owns its recurrent
+state, previous controller, and RNG key. Inference uses FP16 computation and
+recurrent state with FP32 master weights, and JIT when `models.compile` is enabled.
+`models.gpu_memory_limit_mb` caps the JAX allocator; preallocation is disabled.
+TensorFlow is not required by the service.
+
+Export training checkpoints before placing them in `discordbot/models`:
+
+```bash
+PYTHONPATH=. python scripts/convert_tf_checkpoint_to_jax.py SOURCE OUTPUT --policy-only
+```
+
+This converts legacy TensorFlow policies and strips optimizer, teacher, and value
+weights from both legacy and native JAX checkpoints. Names, character support,
+delay, and training metadata are retained. Keep training originals elsewhere;
+the exported files are for inference only.
 
 All checkpoints receive full live observations, including projectiles and
 Randall coordinates (`legacy_observation_compat=False`). Each checkpoint's
@@ -146,27 +154,63 @@ python -m slippi_ai.discordbot.ctl preflight \
 - `operations.py` and `ctl.py` provide the local machine-readable control path.
 - `telemetry.py` owns structured events, status files, and incident captures.
 
-## Validate Locally
+## Integration tests
 
-```bash
-source .linuxvenv/bin/activate
-CUDA_VISIBLE_DEVICES='' PYTHONPATH=. python -m unittest discover \
-  -s slippi_ai/discordbot/tests -t .
-```
+Discordbot flow coverage uses real checkpoints, the production coordinator,
+Ray model/session/worker actors, real shared-memory transport, the installed
+libmelee, and online headless Dolphin. Do not add mocked workers, model hosts,
+menu helpers, controller methods, or isolated unit tests for these flows.
 
-The end-to-end local exercise uses the production coordinator, real model
-checkpoints, three production bot Dolphins, one model-controlled client Dolphin,
-and four consecutive games. It switches among three checkpoints in the shared
-GPU process and verifies final process, capacity, and session cleanup:
+Run from the repository root on a local machine with one available GPU, the
+custom doubles Dolphin, the Melee ISO, the selected checkpoint files, and four
+Slippi accounts (three configured bot accounts plus the client account):
 
 ```bash
 CUDA_VISIBLE_DEVICES=1 PYTHONPATH=. .linuxvenv/bin/python \
-  -m slippi_ai.discordbot.real_dolphin_check \
+  -m slippi_ai.discordbot.tests.test_flows \
+  --artifacts=/tmp/discordbot-integration-$(date +%s) \
   --force-lan-ip="$SLIPPI_LAN_IP"
 ```
 
-The command prints the artifact directory on success. It contains all replay
-files, the client log, the per-session orchestration log, and Dolphin logs.
+The default checkpoint pair is `rl_doubles_d21_v6_72k` and `imitation_d18_v2`.
+Override it with `--first-model` and `--second-model`; files must exist in the
+configured model directory. The suite creates an isolated catalog and runtime
+under the artifact directory. Missing dependencies or accounts fail the run;
+there are no skips or substitutes. Run `--help` for account and host options.
+
+The three scenarios are:
+
+| Scenario | Actual behavior checked |
+| --- | --- |
+| `admission` | Invalid requests, duplicate interaction delivery, duplicate ownership, capacity, simultaneous one- and two-bot sessions with separate accounts/ports, responsive operations socket/HTTP activity, cancellation during real cold-model compilation, stopping one session without stopping its peer, and cancellation after a real Dolphin starts during launch. |
+| `teams` | Three Fox bots enter with red/red/blue teams; a separate online Dolphin checks each bot's identity, character, and physical team in all three games. Real checkpoints switch only at game boundaries, then switch back. Completed LRAS replays must contain changing controller inputs for every bot. |
+| `rematches` | Green Falco/Puff bots play two normal stock-exhaustion endings and enter a third game without recovery masking a stall. A real emulator is then killed while its peer is suspended; the entire group must be replaced, preserve configuration, and play again. |
+
+Use `--case=admission`, `--case=teams`, or `--case=rematches` for a focused
+failure. The human-side client sends real controller input to end games;
+none of the bot behavior is replaced. During the last stock, a Python profile
+callback observes real Slippstream returns and Console calls in the client. It
+requires an actual end-game packet to return a non-game state before another
+packet read, preventing fast LAN timing from hiding the postgame regression.
+No transport or controller method is patched. The fault case shortens the real stall
+deadline to ten seconds. Each scenario has a deadline and checks final account
+capacity, policy registrations, transport shared memory, and actual emulator process cleanup.
+
+`results.json` contains assertions' evidence, `source.json` identifies the
+installed libmelee files, and the directory retains client observations,
+replays, runtime logs, and final status. A run only passes after its assertions
+and cleanup checks pass. Run against the exact dependency versions being
+deployed; loading a different menu helper invalidates that evidence.
+
+The suite checks training-host's activity endpoint before using shared accounts
+and during each scenario, and aborts if production becomes active. It does not
+reserve accounts in the separate production process; dedicated test accounts
+are preferable when production is busy. Do not run it concurrently with another
+suite using the same accounts. It never sends Discord messages. Discord command
+registration is inspected locally, while command behavior is exercised through
+the real service coordinator and operations API; gateway delivery and message
+editing are outside this suite. Stock stealing, sudden death, and GPU actor
+failure are also not established by these scenarios.
 
 The production data plane retains one process per bot Dolphin. Bot Dolphins
 run unthrottled until the custom build reaches its configured future-input

@@ -34,7 +34,6 @@ import numpy as np
 from slippi_ai import eval_lib, flag_utils, utils
 from slippi_ai import dolphin as dolphin_lib
 from slippi_ai.controller_lib import ControllerSender
-from slippi_ai.rl import run_lib
 from slippi_db.parse_libmelee import get_game
 
 PORTS = (1, 2, 3, 4)
@@ -58,8 +57,6 @@ DOLPHIN = ff.DEFINE_dict(
     'dolphin', **flag_utils.get_flags_from_default(dolphin_config))
 
 FLAGS = flags.FLAGS
-
-CHARACTER_WEIGHTINGS = run_lib.CHARACTER_WEIGHTINGS
 
 USE_GPU = flags.DEFINE_bool(
     'use_gpu',
@@ -264,7 +261,6 @@ def _run_unfused_loop(players: dict[int, dolphin_lib.Player]):
     player = players[port]
     if isinstance(player, dolphin_lib.AI):
       '''if port == 1 or port == 4:'''
-      #player.character_weight_table = CHARACTER_WEIGHTINGS
       agent = eval_lib.build_agent(
           port=port,
           teammate_port=teammate_port,
@@ -272,7 +268,6 @@ def _run_unfused_loop(players: dict[int, dolphin_lib.Player]):
           console_delay=DOLPHIN.value['online_delay'],
           **PLAYERS[port].value['ai'],
       )
-      #player.character_weight_table = CHARACTER_WEIGHTINGS
       agent.start()
       agents.append(agent)
 

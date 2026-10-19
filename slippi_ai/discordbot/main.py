@@ -60,8 +60,6 @@ def run(argv=None) -> None:
     args = _parse_args(argv)
     config = load_config(args.config)
     log_listener = _configure_logging(config.runtime.log_dir)
-    os.environ.setdefault('TF_NUM_INTRAOP_THREADS', '2')
-    os.environ.setdefault('TF_NUM_INTEROP_THREADS', '1')
     os.environ.setdefault('OMP_NUM_THREADS', '1')
 
     telemetry = None

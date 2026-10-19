@@ -16,9 +16,9 @@ import jax
 import jax.numpy as jnp
 import optax
 import numpy as np
-import tensorflow_probability.substrates.jax as tfp
 from flax import nnx
 
+from slippi_ai.policy_types import ItemsType
 from slippi_ai import utils, types
 from slippi_ai.jax import jax_utils
 from slippi_ai.types import (
@@ -28,6 +28,9 @@ from slippi_ai.types import (
 from slippi_ai.controller_lib import LEGAL_BUTTONS
 from slippi_ai.data import StateAction
 from slippi_ai.action_space import custom_v1 as cv1
+
+if tp.TYPE_CHECKING:
+  from tensorflow_probability.substrates import jax as tfp
 
 Array = jax.Array
 In = TypeVar('In')
@@ -88,7 +91,7 @@ class Embedding(Generic[In, Out], abc.ABC):
     """Negative log-prob of the target sample."""
     raise NotImplementedError
 
-  def distribution(self, distribution: Array) -> tfp.distributions.Distribution:
+  def distribution(self, distribution: Array) -> "tfp.distributions.Distribution":
     raise NotImplementedError(
         f'{type(self).__name__} does not support distribution')
 
@@ -131,7 +134,9 @@ class BoolEmbedding(Embedding[np.bool, np.bool]):
     probs = jax.nn.sigmoid(logits)
     return jax.random.bernoulli(rng, probs)
 
-  def distribution(self, distribution: Array) -> tfp.distributions.Bernoulli:
+  def distribution(self, distribution: Array) -> "tfp.distributions.Bernoulli":
+    from tensorflow_probability.substrates import jax as tfp
+
     logits = jnp.squeeze(distribution, axis=-1).astype(jnp.float32)
     return tfp.distributions.Bernoulli(logits=logits)
 
@@ -258,7 +263,9 @@ class OneHotEmbedding(Embedding[int, T]):
       logits = logits / temperature
     return jax.random.categorical(rng, logits, axis=-1).astype(self.dtype)
 
-  def distribution(self, distribution: Array) -> tfp.distributions.Categorical:
+  def distribution(self, distribution: Array) -> "tfp.distributions.Categorical":
+    from tensorflow_probability.substrates import jax as tfp
+
     return tfp.distributions.Categorical(logits=distribution.astype(jnp.float32), dtype=self.dtype)
 
 NT = TypeVar("NT")
@@ -510,10 +517,6 @@ def make_item_embedding(xy_scale: float) -> StructEmbedding[Item]:
       x=embed_xy, y=embed_xy,
   ))
 
-class ItemsType(enum.Enum):
-  SKIP = 'skip'
-  FLAT = 'flat'
-  MLP = 'mlp'
 
 def _items_type(value: ItemsType | enum.Enum | str) -> ItemsType:
   if isinstance(value, ItemsType):
@@ -701,7 +704,7 @@ class CompoundEmbedding(Embedding[In, Out]):
   def distance(self, distribution: Array, target: Out) -> Out:
     return self._embed_mid.distance(distribution, target)
 
-  def distribution(self, distribution: Array) -> tfp.distributions.Distribution:
+  def distribution(self, distribution: Array) -> "tfp.distributions.Distribution":
     return self._embed_mid.distribution(distribution)
 
   def kl_divergence(self, logits_p: Array, logits_q: Array) -> Array:

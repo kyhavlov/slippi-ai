@@ -1,7 +1,8 @@
 import dataclasses
-import enum
 from typing import Any, Tuple
 import typing as tp
+
+from slippi_ai.policy_types import Platform
 
 import sonnet as snt
 import tensorflow as tf
@@ -21,10 +22,6 @@ RecurrentState = networks.RecurrentState
 ControllerType = tp.TypeVar('ControllerType')
 RecurrentStateT = tp.TypeVar('RecurrentStateT')
 
-
-class Platform(enum.Enum):
-  TF = 'tf'
-  JAX = 'jax'
 
 def _mean_nest(x, y):
   return tf.nest.map_structure(lambda a, b: 0.5 * (a + b), x, y)

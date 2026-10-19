@@ -1,22 +1,19 @@
+from __future__ import annotations
+
 import dataclasses
 import pickle
+import io
+from typing import TYPE_CHECKING
 
 import logging
 import numpy as np
 import tree
-import tensorflow as tf
+from slippi_ai import policy_types
 
-from slippi_ai import (
-    data,
-    embed,
-    opponent_pooling as opponent_pooling_lib,
-    policies,
-    networks,
-    controller_heads,
-    embed,
-    s3_lib,
-)
 from slippi_ai.flag_utils import dataclass_from_dict
+
+if TYPE_CHECKING:
+  from slippi_ai import embed, policies
 
 VERSION = 5
 
@@ -41,6 +38,8 @@ def upgrade_config(config: dict):
     logging.warning('Upgraded config version 1 -> 2')
 
   if config['version'] == 2:
+    from slippi_ai import embed
+
     assert 'embed' not in config
     old_embed_config = embed.EmbedConfig(
         num_players=2,
@@ -61,6 +60,8 @@ def upgrade_config(config: dict):
     logging.warning('Upgraded config version 2 -> 3')
 
   if config['version'] == 3:
+    from slippi_ai import embed
+
     embed_cfg = config['embed']
     embed_cfg.setdefault('with_randall_phase', True)
     embed_cfg.setdefault('with_randall_xy', False)
@@ -75,6 +76,8 @@ def upgrade_config(config: dict):
     logging.warning('Upgraded config version 3 -> 4')
 
   if config['version'] == 4:
+    from slippi_ai import opponent_pooling as opponent_pooling_lib
+
     policy_cfg = config.setdefault('policy', {})
     policy_cfg.setdefault(
         'opponent_pooling',
@@ -105,6 +108,8 @@ def build_policy(
   embed_game: embed.Embedding,
   **policy_kwargs,
 ) -> policies.Policy:
+  from slippi_ai import controller_heads, networks, policies
+
   controller_head_config = dict(
       controller_head_config,
       embed_controller=embed_controller)
@@ -118,6 +123,8 @@ def build_policy(
   )
 
 def policy_from_config(config: dict) -> policies.Policy:
+  from slippi_ai import embed
+
   # TODO: Take config dataclasses instead of dictionaries
   config = upgrade_config(config)
 
@@ -138,6 +145,8 @@ def policy_from_config(config: dict) -> policies.Policy:
   )
 
 def load_policy_from_state(state: dict) -> policies.Policy:
+  import tensorflow as tf
+
   policy = policy_from_config(state['config'])
   policy.initialize_variables()
 
@@ -190,10 +199,12 @@ def load_policy_from_state(state: dict) -> policies.Policy:
   return policy
 
 def load_state_from_s3(tag: str) -> dict:
+  from slippi_ai import s3_lib
+
   key = s3_lib.get_keys(tag).combined
   store = s3_lib.get_store()
   obj = store.get(key)
-  return pickle.loads(obj)
+  return CheckpointUnpickler(io.BytesIO(obj)).load()
 
 def load_policy_from_s3(tag: str) -> policies.Policy:
   state = load_state_from_s3(tag)
@@ -201,8 +212,22 @@ def load_policy_from_s3(tag: str) -> policies.Policy:
 
 def load_state_from_disk(path: str) -> dict:
   with open(path, 'rb') as f:
-    return pickle.load(f)
+    return CheckpointUnpickler(f).load()
 
 def load_policy_from_disk(path: str) -> policies.Policy:
   state = load_state_from_disk(path)
   return load_policy_from_state(state)
+
+
+class CheckpointUnpickler(pickle.Unpickler):
+  """Read historical config enums without importing their training backend."""
+
+  def find_class(self, module, name):
+    if (module, name) in (
+        ('slippi_ai.embed', 'ItemsType'),
+        ('slippi_ai.jax.embed', 'ItemsType'),
+    ):
+      return policy_types.ItemsType
+    if (module, name) == ('slippi_ai.jax.rl.run_lib', 'OpponentType'):
+      return policy_types.OpponentType
+    return super().find_class(module, name)

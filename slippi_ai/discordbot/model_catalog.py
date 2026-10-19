@@ -14,7 +14,7 @@ from typing import Any, Iterable, Mapping, Optional
 import ray
 
 from slippi_ai import data as data_lib
-from slippi_ai import nametags
+from slippi_ai import nametags, saving
 from slippi_ai.discordbot.config import ModelSettings
 from slippi_ai.discordbot.domain import (
     BotSpec,
@@ -103,7 +103,7 @@ class _MetadataLoader:
                         with path.open('rb') as checkpoint:
                             opened_signature = _stat_signature(
                                 os.fstat(checkpoint.fileno()))
-                            state = pickle.load(checkpoint)
+                            state = saving.CheckpointUnpickler(checkpoint).load()
                         if opened_signature != signature:
                             del state
                             continue
@@ -123,6 +123,10 @@ class _MetadataLoader:
                 else:
                     raise RuntimeError(
                         'Checkpoint changed repeatedly while reading metadata.')
+                if metadata['backend'] != 'jax':
+                    raise ValueError(
+                        'Export legacy checkpoints with scripts/convert_tf_checkpoint_to_jax.py '
+                        '--policy-only before adding them to Discordbot.')
                 records[raw_path] = {
                     'metadata': metadata,
                     'size_bytes': signature[0],

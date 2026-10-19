@@ -14,7 +14,8 @@ from slippi_ai.jax.controller_heads import (
 )
 from slippi_ai.jax import embed, networks, jax_utils, opponent_pooling as opponent_pooling_lib
 from slippi_ai.jax import win_probability as win_lib
-from slippi_ai import data, types, utils, policies
+from slippi_ai import data, types, utils
+from slippi_ai.policy_types import Platform
 from slippi_ai.types import S
 
 Array = jax.Array
@@ -46,8 +47,8 @@ Rank2 = tuple[int, int]
 class Policy(nnx.Module, tp.Generic[ControllerType]):
 
   @property
-  def platform(self) -> policies.Platform:
-    return policies.Platform.JAX
+  def platform(self) -> Platform:
+    return Platform.JAX
 
   def __init__(
       self,

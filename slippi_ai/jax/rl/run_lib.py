@@ -2,7 +2,6 @@
 
 import dataclasses
 import copy
-import enum
 import itertools
 import json
 import time
@@ -29,6 +28,7 @@ from slippi_ai import (
     saving as generic_saving,
     utils,
 )
+from slippi_ai.policy_types import OpponentType
 from slippi_ai.jax.agents import DType
 from slippi_ai.jax import jax_utils
 from slippi_ai.jax import train_vf
@@ -168,12 +168,6 @@ class AgentConfig:
       for char in self.char:
         if char not in allowed_chars:
           raise ValueError(f'Character {char} not in {allowed_chars}')
-
-
-class OpponentType(enum.Enum):
-  CPU = 'cpu'
-  SELF = 'self'
-  OTHER = 'other'
 
 
 @dataclasses.dataclass

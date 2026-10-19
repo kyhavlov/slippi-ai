@@ -4,7 +4,7 @@ import typing as tp
 import numpy as np
 
 from slippi_ai.data import Game, NAME_DTYPE
-from slippi_ai.controller_heads import SampleOutputs, ControllerType
+from slippi_ai.policy_types import SampleOutputs, ControllerType
 
 RecurrentState = tp.TypeVar('RecurrentState')
 

@@ -70,14 +70,12 @@ class ModelHost:
         self,
         online_delay_frames: int,
         compile: bool,
-        jit_compile: bool,
         sample_temperature: float,
         gpu_memory_limit_mb: Optional[int],
         maximum_batch_size: int,
     ):
         self._online_delay_frames = int(online_delay_frames)
         self._compile = bool(compile)
-        self._jit_compile = bool(jit_compile)
         self._sample_temperature = float(sample_temperature)
         self._maximum_batch_size = int(maximum_batch_size)
         if self._maximum_batch_size <= 0:
@@ -96,7 +94,7 @@ class ModelHost:
             return
         if memory_limit_mb <= 0:
             raise ValueError('gpu_memory_limit_mb must be positive.')
-        # Configure JAX before either framework can initialize its GPU client.
+        # Configure JAX before initializing its GPU client.
         gpu_id = os.environ.get('CUDA_VISIBLE_DEVICES', '0').split(',')[0]
         total_mb = float(subprocess.check_output([
             'nvidia-smi', f'--id={gpu_id}', '--query-gpu=memory.total',
@@ -104,20 +102,10 @@ class ModelHost:
         os.environ['XLA_PYTHON_CLIENT_ALLOCATOR'] = 'bfc'
         os.environ.pop('XLA_PYTHON_CLIENT_MEM_FRACTION', None)
         os.environ['XLA_CLIENT_MEM_FRACTION'] = str(memory_limit_mb / total_mb)
-        import tensorflow as tf
-
-        gpus = tf.config.list_physical_devices('GPU')
-        if not gpus:
-            raise RuntimeError(
-                'The Discordbot GPU model host has no visible GPU.')
-        config = [tf.config.LogicalDeviceConfiguration(
-            memory_limit=int(memory_limit_mb))]
-        for gpu in gpus:
-            tf.config.set_logical_device_configuration(gpu, config)
 
     def load_model(self, descriptor: ModelDescriptor) -> dict[str, Any]:
-        from slippi_ai import eval_lib
-        from slippi_ai.discordbot.inference.backends import JaxRunner, TensorFlowRunner
+        from slippi_ai import saving
+        from slippi_ai.discordbot.inference.runner import PolicyRunner
 
         if self._closed:
             raise RuntimeError('Model host is closed.')
@@ -128,12 +116,12 @@ class ModelHost:
 
         started = time.perf_counter()
         _validate_checkpoint_identity(descriptor)
-        loaded_state = eval_lib.load_state(path=descriptor.path)
+        loaded_state = saving.load_state_from_disk(descriptor.path)
         _validate_checkpoint_identity(descriptor)
-        runner_type = (JaxRunner if isinstance(loaded_state['state']['policy'], dict)
-                       else TensorFlowRunner)
-        runner = runner_type(loaded_state, self._maximum_batch_size,
-                             self._sample_temperature, self._compile, self._jit_compile)
+        if not isinstance(loaded_state['state']['policy'], dict):
+            raise ValueError('Discordbot requires an exported JAX policy checkpoint.')
+        runner = PolicyRunner(loaded_state, self._maximum_batch_size,
+                              self._sample_temperature, self._compile)
         state = {
             key: loaded_state[key]
             for key in ('config', 'name_map', 'rl_config', 'agent_config')
@@ -171,7 +159,7 @@ class ModelHost:
         return self._model_stats(model)
 
     def register(self, request: RegisterPolicySession) -> PolicyRegistration:
-        from slippi_ai import embed, eval_lib
+        from slippi_ai import data, eval_lib
 
         if self._closed:
             raise RuntimeError('Model host is closed.')
@@ -220,7 +208,7 @@ class ModelHost:
                 runner_batch_size,
                 eval_lib.get_name_code(
                     model.state, model.descriptor.default_playstyle),
-                embed.NAME_DTYPE,
+                data.NAME_DTYPE,
             ),
             actual_batch_size=actual_batch_size,
             observation_filter=observations.ObservationFilter(

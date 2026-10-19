@@ -9,8 +9,7 @@ from flax import nnx
 from slippi_ai import utils, data, agents
 from slippi_ai.types import Game, S
 from slippi_ai.data import StateAction
-from slippi_ai.policies import Platform
-from slippi_ai.controller_heads import SampleOutputs, ControllerType
+from slippi_ai.policy_types import Platform, SampleOutputs, ControllerType
 from slippi_ai.jax import policies, jax_utils
 
 class DType(enum.Enum):

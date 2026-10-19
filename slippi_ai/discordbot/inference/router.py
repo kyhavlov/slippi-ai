@@ -104,7 +104,6 @@ class InferenceRouter:
         ).remote(
             online_delay_frames=self.online_delay_frames,
             compile=self.settings.compile,
-            jit_compile=self.settings.jit_compile,
             sample_temperature=self.settings.sample_temperature,
             gpu_memory_limit_mb=self.settings.gpu_memory_limit_mb,
             maximum_batch_size=self.maximum_batch_size,
