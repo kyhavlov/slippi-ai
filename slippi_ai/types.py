@@ -75,6 +75,8 @@ class Player(NamedTuple, Generic[S]):
   stocks_left: UInt8Array[S]
   controller: Controller[S]
   nana: Nana[S]
+  ledge_remaining: FloatArray[S] = ()
+  ledge_exceeded: BoolArray[S] = ()
 
 
 class Randall(NamedTuple, Generic[S]):
@@ -114,6 +116,7 @@ class Game(NamedTuple, Generic[S]):
   items: Items
   is_teams: BoolArray[S]
   fod_platforms: FoDPlatforms = ()
+  match_time: FloatArray[S] = ()
 
 # maps pyarrow types back to NamedTuples
 PA_TO_NT = {}

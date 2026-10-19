@@ -6,6 +6,9 @@ import melee
 from melee_sim import dtypes
 import numpy as np
 
+from slippi_ai.sim_env.scenarios import Scenario
+from slippi_ai.sim_env.layout import Layout
+
 from slippi_ai import controller_nerfs, dolphin, sim_env, utils
 
 
@@ -30,11 +33,11 @@ class SimEnvTest(unittest.TestCase):
       with self.subTest(players=count, combo=combo):
         with self.assertRaisesRegex(ValueError, 'Fountain of Dreams is only available for 1v1'):
           sim_env.SimBatchedEnvironment(num_envs=1, players=players,
-              stage=melee.Stage.FOUNTAIN_OF_DREAMS, stocks=1, combo_practice=combo)
+              stage=melee.Stage.FOUNTAIN_OF_DREAMS, scenario=Scenario(type='combo' if combo else {3:'2v1',4:'2v2'}[count], stocks=1))
         with self.assertRaisesRegex(ValueError, 'Fountain of Dreams is only available for 1v1'):
           JaxSimRolloutWorker(agent_kwargs={}, num_envs=1, rollout_length=80,
               dolphin_kwargs=dict(players=players, stage=melee.Stage.FOUNTAIN_OF_DREAMS),
-              combo_practice=combo)
+              layout=Layout([Scenario(type='combo' if combo else {3:'2v1',4:'2v2'}[count])], [1]))
 
     env = sim_env.SimBatchedEnvironment(num_envs=1, stage=melee.Stage.FOUNTAIN_OF_DREAMS)
     try:
@@ -90,6 +93,54 @@ class SimEnvTest(unittest.TestCase):
       finally:
         env.stop()
 
+  def test_inactivity_resets_on_damage_or_stock_change_but_not_healing(self):
+    env=sim_env.SimBatchedEnvironment(1,stop_after_game=True,inactivity_frames=30)
+    controllers={p:sim_env.neutral_controllers(1) for p in (1,2)}
+    try:
+      while env._env.current_frame['frame_id'][0] < 10:env.advance(controllers)
+      self.assertGreater(env._inactive_frames[0],0)
+      percent,stocks=env._previous_progress
+      env._previous_progress=(percent-1,stocks)
+      env.advance(controllers)
+      self.assertEqual(env._inactive_frames[0],0)
+      for _ in range(10):env.advance(controllers)
+      percent,stocks=env._previous_progress
+      env._previous_progress=(percent,stocks+1)
+      env.advance(controllers)
+      self.assertEqual(env._inactive_frames[0],0)
+      percent,stocks=env._previous_progress
+      env._previous_progress=(percent+1,stocks)
+      env.advance(controllers)
+      self.assertEqual(env._inactive_frames[0],1)
+      for _ in range(28):env.advance(controllers)
+      self.assertFalse(env.pop_completed_games())
+      env.advance(controllers)
+      self.assertEqual(len(env.pop_completed_games()),1)
+    finally:env.stop()
+
+  def test_evaluation_stops_once_and_adjudicates_inactivity(self):
+    players={p:dolphin.AI(melee.Character.FOX) for p in range(1,5)}
+    env=sim_env.SimBatchedEnvironment(1,players,stop_after_game=True,inactivity_frames=30)
+    controllers={p:sim_env.neutral_controllers(1) for p in players}
+    try:
+      for _ in range(180):
+        env.advance(controllers)
+      records=env.pop_completed_games()
+      self.assertEqual(len(records),1)
+      r=records[0]
+      self.assertTrue(r['inactivity_timeout'])
+      self.assertEqual(r['inactivity_frames'],30)
+      self.assertFalse(r['max_frame_reached'])
+      self.assertEqual(r['stocks'],(4,4,4,4))
+      # The league's regular match rules retain an exact stock/percent tie as a draw.
+      self.assertIsNone(r['winner_team'])
+      frame=env._env.current_frame.copy()
+      for _ in range(32):env.advance(controllers)
+      np.testing.assert_array_equal(frame,env._env.current_frame)
+      self.assertEqual(env.pop_completed_games(),[])
+      self.assertEqual(env.episode_ids.tolist(),[0])
+    finally:env.stop()
+
   def test_terminal_frame_precedes_reset(self):
     env = sim_env.SimBatchedEnvironment(num_envs=1, max_frame_id=1, collect_combat_stats=True)
     controllers = {port: sim_env.neutral_controllers(1) for port in (1, 2)}
@@ -107,6 +158,36 @@ class SimEnvTest(unittest.TestCase):
       self.assertEqual(env._env.current_frame['frame_id'][0], -123)
       self.assertEqual(env.episode_ids[0], 1)
       self.assertEqual(env.pop_completed_games(), [])
+    finally:
+      env.stop()
+
+  def test_doubles_stockout_records_the_decisive_frame(self):
+    players = {port: dolphin.AI(melee.Character.FOX) for port in (1, 2, 3, 4)}
+    env = sim_env.SimBatchedEnvironment(1, players, stocks=1, collect_combat_stats=True)
+    controllers = {port: sim_env.neutral_controllers(1) for port in players}
+    try:
+      # Both team-zero fighters leave the stage; team one stays alive.
+      for source in (0, 3):
+        slots = env._env.current_frame['slots'][0]
+        slot = slots[slots['source_player'] == source][0]
+        controllers[source + 1].main_stick.x[:] = float(slot['pos_x'] > 0)
+      for _ in range(500):
+        resetting = env.advance(controllers)
+        slots = env._env.current_frame['slots'][0]
+        stocks = slots['stocks'][np.argsort(slots['source_player'])]
+        if stocks[0] == stocks[3] == 0:
+          self.assertFalse(resetting.any())
+          self.assertTrue(env.last_step_info.terminal['done'][0])
+          records = env.pop_completed_games()
+          self.assertEqual(len(records), 1)
+          self.assertEqual(records[0]['winner_team'], 1)
+          self.assertEqual(records[0]['stocks'], tuple(stocks))
+          self.assertEqual(records[0]['frame_id'], env._env.current_frame[0]['frame_id'])
+          self.assertTrue(env.advance(controllers).all())
+          self.assertFalse(env.pop_completed_games())
+          break
+      else:
+        self.fail('scripted stockout did not finish')
     finally:
       env.stop()
 
@@ -144,42 +225,6 @@ class SimEnvTest(unittest.TestCase):
       env._processes[0].join(timeout=5)
       with self.assertRaisesRegex(RuntimeError, 'exited with code'):
         env._wait_obs_written(1, clear=True)
-    finally:
-      env.stop()
-
-  def test_stock_stealing_waits_pulses_and_resets_per_lane(self):
-    env = sim_env.SimBatchedEnvironment(4, players={
-        p: dolphin.AI(melee.Character.FOX) for p in range(1, 5)}, stocks=2)
-    try:
-      slots = env._env.current_frame['slots']
-      for lane, source in enumerate(range(4)):
-        slots['stocks'][lane, slots['source_player'][lane] == source] = 0
-        slots['present'][lane, slots['source_player'][lane] == source] = 0
-      # Lane 1 has only one teammate stock; enemies still have two.
-      slots['stocks'][1, slots['source_player'][1] == 2] = 1
-      env._env._step_mask = np.array([True, True, False, False])
-      def inputs():
-        raw = env._env._inputs_for_frame(0)
-        return (dtypes.view_raw(raw, dtypes.input_dtype())['players']['buttons'] & 0x1000) != 0
-      for _ in range(119):
-        self.assertFalse(inputs().any())
-      expected = np.zeros((4, 4), bool)
-      expected[0, 0] = True
-      np.testing.assert_array_equal(inputs(), expected)
-      self.assertFalse(inputs().any())
-      np.testing.assert_array_equal(inputs(), expected)
-      np.testing.assert_array_equal(env._env._dead_frames[2:], 0)
-      env.reset([0])
-      np.testing.assert_array_equal(env._env._dead_frames[0], 0)
-      self.assertFalse(env._env._pressed[0].any())
-      # A donor becoming eligible after the wait should trigger immediately.
-      slots['stocks'][1, slots['source_player'][1] == 2] = 2
-      expected[:] = False
-      expected[1, 1] = True
-      np.testing.assert_array_equal(inputs(), expected)
-      slots['stocks'][1, slots['source_player'][1] == 1] = 1
-      self.assertFalse(inputs().any())
-      np.testing.assert_array_equal(env._env._dead_frames[1], 0)
     finally:
       env.stop()
 

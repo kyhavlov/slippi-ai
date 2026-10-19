@@ -6,6 +6,7 @@ import pyarrow as pa
 import melee
 
 from slippi_ai import utils
+from slippi_ai.match_rules import MatchRulesTracker, MATCH_FRAMES, LEDGE_LIMIT
 from slippi_ai.types import (
   GAME_TYPE,
   LIBMELEE_BUTTONS,
@@ -126,6 +127,8 @@ def get_player(
       is_dead=np.bool_(player.stock == 0),
       stocks_left=np.uint8(player.stock),
       controller=_EMPTY_CONTROLLER,
+      ledge_remaining=np.float32(0),
+      ledge_exceeded=np.bool_(False),
   )
 
   if player.nana is not None:
@@ -184,6 +187,10 @@ def get_game(
       )
       if include_controller_state:
         player = player._replace(controller=get_controller(game.players[p].controller_state))
+      ledges = game.custom.get('ledge_grabs', np.zeros(4, np.uint32))[p - 1]
+      player = player._replace(
+          ledge_remaining=np.float32(max(LEDGE_LIMIT - int(ledges), 0) / LEDGE_LIMIT),
+          ledge_exceeded=np.bool_(ledges > LEDGE_LIMIT))
       players[f'p{i}'] = player
     else:
       state = melee.PlayerState()
@@ -192,7 +199,10 @@ def get_game(
           state,
           clamp_embedding_ids=not legacy_observation_compat,
       )
-      players[f'p{i}'] = player._replace(is_dead=True)
+      ledges = game.custom.get('ledge_grabs', np.zeros(4, np.uint32))[p - 1]
+      players[f'p{i}'] = player._replace(is_dead=True,
+          ledge_remaining=np.float32(max(LEDGE_LIMIT - int(ledges), 0) / LEDGE_LIMIT),
+          ledge_exceeded=np.bool_(ledges > LEDGE_LIMIT))
 
   if len(game.players) == 0:
     print("================== NO PLAYERS LEFT IN GAME ====================")
@@ -239,6 +249,7 @@ def get_game(
           else get_items(game)
       ),
       is_teams=not is_singles,
+      match_time=np.float32(game.custom.get('match_time', min(max(game.frame, 0) / MATCH_FRAMES, 1.))),
       **players,
   )
 
@@ -255,8 +266,10 @@ def get_slp(path: str) -> pa.StructArray:
     raise InvalidGameError(f'Not a 2-player game.')
 
   frames = []
+  match_rules = MatchRulesTracker()
 
   while gamestate:
+    match_rules.update(gamestate)
     if sorted(gamestate.player) != ports:
       raise InvalidGameError(f'Ports changed on frame {len(frames)}')
     game = get_game(gamestate)

@@ -2,33 +2,29 @@
 
 Combo practice uses fresh native three-player starts: two attackers attempt to
 convert a grab into damage or a KO against one defender. It can share a training
-batch with ordinary matches and use frozen or learning defenders. The detector
+batch with ordinary matches and use frozen or learning defenders. Sampling, setup, boundaries
 and reward arithmetic stay native; Python handles configuration, trajectories
 and complete-attempt summaries. The captured-state curriculum is
 [archived](archive/retired_experiments.md).
 
 ## Modes and policy ownership
 
-Enable `config.actor.sim_combo_practice=True` with native asynchronous environments,
-`sim_endgame_capacity=0`, `sim_2v1_stocks=1`, an AI opponent and
-`config.learner.reward.handoff_damage_ratio=0`. The main learner controls team1
-(the attackers); team0 is the defender. Use `sim_env_mix='2v1:1'` for an all-drill
-batch, or mix in ordinary matches. Singles and doubles retain four-stock starts
-and full-game boundaries; ordinary 2v1 uses the configured one-stock start.
+Add an explicit `combo` [scenario](sim_scenarios.md) with native asynchronous
+environments and `handoff_damage_ratio=0` in its reward configuration. Physical
+player 1 is the defender; players 2/3 are attackers. Full-game and 2v1 entries
+keep their own setup and endings, including captured endgames in the same batch.
 
-`actor.sim_combo_practice_fraction` selects the fraction of three-player lanes
-that become drills (default 1). The remaining three-player lanes play ordinary
-2v1. With `sim_env_mix='1v1:1,2v1:2,2v2:1'` and practice fraction 1, the batch
-is 25% singles, 50% combo practice and 25% doubles. Practice allocation must
-occupy whole workers of `actor.inner_batch_size` environments.
+Use separate named entries and weights for frozen and learning defenders:
 
-- `opponent.type=other` keeps the opponent frozen; only attacker trajectories train.
-- `opponent.type=self` with `opponent.train=True` trains one shared policy in all
-  three roles and all ordinary-game perspectives.
-- Under shared self-play, `actor.sim_combo_frozen_defender_fraction=0.5` assigns
-  half the drill defenders to the frozen imitation teacher. The other drills
-  retain a learning defender. This fraction defaults to zero and must also
-  allocate whole workers. Frozen defenders receive no learner updates or loss.
+- `"policies":["teacher","main","main"]` uses the frozen imitation defender.
+- `"policies":["main","main","main"]` trains the shared policy in every role.
+- `"policies":["opponent","main","main"]` uses the configured opponent;
+  shared self-play resolves that role to the main learner when opponent training
+  is enabled.
+
+Weights allocate whole `actor.inner_batch_size` workers. For equal weights on
+singles, frozen combos, learning combos and doubles, each gets 25% of environments.
+Frozen players contribute no learner rows or loss.
 
 The frozen and learning combo groups stay distinct. Each group's mean policy/value
 loss receives its environment fraction even when frozen players, eliminated
@@ -40,18 +36,18 @@ hardware. The [v49 correction](experiment_history/2026-09-18.md#v49-environment-
 records why that experiment retained 2,304 environments.
 
 `controller_nerfs.enabled` supplies the training override for all players.
-`actor.sim_combo_defender_nerfs` overrides only physical combo defenders,
+`combo.defender_nerfs` overrides only physical combo defenders,
 independently of policy ownership, and never ordinary-game port 1. Its default
 `None` inherits the controlling policy's setting. For defender-only nerfs, use
-`controller_nerfs.enabled=False` and `sim_combo_defender_nerfs=True`.
+`controller_nerfs.enabled=False` and `combo.defender_nerfs=true`.
 
 ## Sampling and stages
 
 The supported characters are Fox, Falco, Sheik, Marth, Captain Falcon, Peach,
-Jigglypuff and Yoshi. An empty `actor.sim_combo_attacker_pool` keeps Fox/Sheik;
-a comma-separated subset samples both attackers independently at each reset,
-including duplicates. `actor.sim_combo_defender_pool` independently samples the
-defender; empty means all eight, and `sheik` restricts it to Sheik.
+Jigglypuff and Yoshi. An omitted or empty `combo.attackers` keeps Fox/Sheik;
+a character-name list samples both attackers independently at each reset,
+including duplicates. `combo.defenders` independently samples the defender;
+omitted means all eight, and `["sheik"]` restricts it to Sheik.
 `actor.sim_character_pool` must contain the selected attackers and defenders.
 All-eight sampling yields 512 ordered rosters uniformly by attempt; differing
 attempt durations can still produce unequal frame exposure.
@@ -61,10 +57,10 @@ all roles. Names resolve against the controlling model, with balanced reset-time
 exposure within each character/port and deduplicated aliases. Characters with
 more permitted names do not receive extra character exposure.
 
-`actor.sim_combo_attacker_max_percent` defaults to 0; setting it to 150 samples
+`combo.attacker_max_percent` defaults to 0; setting it to 150 samples
 each attacker independently from integer percents 0–150. The default defender
 starts at 0% with probability 20%, otherwise uniformly at 1–100%.
-`actor.sim_combo_defender_high_percent_probability=0.2` instead uses a uniform
+`combo.high_percent_probability=0.2` instead uses a uniform
 101–150% branch 20% of the time, giving overall probabilities 16% zero,
 64% 1–100 and 20% 101–150. The high-percent branch defaults to zero.
 
@@ -87,18 +83,20 @@ remain gameplay mechanics.
 
 Escape is the default outside forced states. Hitstun, all hitlag, capture/release,
 knockdown/getup/tech, shield break and forced status recovery preserve the attempt.
-Attacks, specials, dodges and their landing/recovery lag count toward escape,
-without testing animation interruptibility. A ledge grab ends the attempt
-immediately; four consecutive free grounded frames or six consecutive free air
-frames end it anywhere, including offstage. New hits/forced states reset both
+Grounded attacks, shields, dodges, grabs and specials end the attempt immediately;
+committing to one proves that control returned, regardless of animation
+interruptibility. This grounded escape rule is shared with edgeguards. Movement
+and landing use four consecutive free grounded frames; six consecutive free air
+frames end a combo anywhere, including offstage. A ledge grab ends immediately. New hits/forced states reset both
 counters; switching ground/air resets the previous mode's counter. Defender
 death ends the drill at death entry, and a 1,800-frame limit classifies stalls.
 
-Escapes, duration cutoffs and defender death-entry cuts bootstrap the final
-critic value with the configured discount. A KO retains its incoming stock
+While the match is unresolved, escapes, duration cutoffs and defender
+death-entry cuts bootstrap the final critic value with the configured discount. A KO retains its incoming stock
 reward, including bottom deaths, and resets the following frame without waiting
 for death animations or adding a drill terminal-win reward. Native resolved
-match endings retain the configured team-win reward and zero continuation.
+match endings take precedence over coincident practice cuts, retaining the
+configured team-win reward (zero for a simultaneous draw) and zero continuation.
 The next reset contributes no reward or value to the previous attempt. Other
 [reward coefficients](rewards.md) remain configured normally; only the extra
 handoff damage reward must be zero, while handoff counters remain available.
@@ -111,7 +109,7 @@ seed and physical-input history so PPO reconstructs actor likelihoods correctly.
 
 ## Metrics and replay
 
-The experiment's `combo_practice/` directory contains `attempts.jsonl`,
+Each scenario's `scenarios/<name>/` directory contains `attempts.jsonl`,
 `summary.json` and `matchups.json`. Records retain ordered attackers, defender,
 physical grabber, stage, starting percents/geometry, end reason, added hostile
 damage, KO direction, duration, friendly fire and attacker deaths. Summaries
@@ -119,49 +117,46 @@ include all-KO/top-side/bottom rates, overall duration and time-to-KO, defender
 character and percent bands 0, 1–25, 26–50, 51–75, 76–100, 101–125 and 126–150.
 Missing groups and undefined rates remain absent, not zero success.
 
-Summaries exclude ordinary matches and separate `defender_policy/imitation`
-from `defender_policy/learning`. Mode/name exposure distinguishes `1v1`,
+Summaries exclude ordinary matches and separate `defender_policy/imitation`,
+`defender_policy/learning`, and `defender_policy/opponent`. Mode/name exposure distinguishes `1v1`,
 `combo_frozen`, `combo`, `2v1` and `2v2`. `matchups.json` combines attacker order
 into up to 288 attacker-pair/defender groups; its detailed keys are file-only.
 The launch wrapper also keeps detailed character/name exposure in local
-`metrics.jsonl`. W&B `combo_practice` reports each logging window;
-`combo_practice_cumulative` reports the current process lifetime. Counters restart
+`metrics.jsonl`. W&B `scenarios.<name>` reports each logging window;
+`scenarios_cumulative.<name>` reports the current process lifetime. Counters restart
 on resume, so compare compatible windows and keep restart segments separate.
 
 Collection waits for worker publication counts so queue feeder threads do not
-leave charts behind simulation. Each traced group's first eight lane-0 attempts
-retain native state, requested/executed inputs, observations and executor
-configuration/state in `combo_practice/traces/<group>/attempt_*`. Verify with
-`slippi_ai.sim_env.combo_practice.verify_trace`. Frozen-defender, shared-start
+leave charts behind simulation. Each traced group's first worker records one attempt from up to eight evenly
+spaced lanes. Traces retain native state, requested/executed inputs, observations and executor
+configuration/state in `scenarios/<name>/traces/attempt_*`. Verify with
+`slippi_ai.sim_env.practice.verify_trace`. Frozen-defender, shared-start
 comparisons separate attacker progress from changing defense and sampling;
 drill success alone does not establish full-game strength.
 
 ## Mixed-batch example
 
-Run on training-host from the configured project environment. Set `V21_TEACHER`
+Use the host authorized for the workload. While training-host training is active,
+keep short, modest validation local; this example does not authorize another
+training run. Set `V21_TEACHER`
 to an immutable checkpoint, `NAME_ALLOWLIST` to the desired character/name
 mapping and `MSL_ROOT` to the matching simulator checkout. The existing launch
 script supplies Discord priority and defaults to a bounded 154-step smoke;
 choose the runtime limit explicitly for an authorized long run. This illustrates
 the mixed-batch API, not the current V53 experiment's reward/learning recipe.
 
+Create `combo_mix.json` with four equal-weight entries: `1v1`, a named frozen
+`combo`, a named learning `combo`, and `2v2`. Put sampling settings inside each
+combo entry as shown in the [scenario schema](sim_scenarios.md). Then:
+
 ```bash
 NUM_ENVS=2304 INNER_BATCH_SIZE=64 MICROBATCH_SIZE=2112 \
-SIM_ENV_MIX='1v1:1,2v1:2,2v2:1' \
+SCENARIOS=@combo_mix.json \
 CHARACTER_POOL='fox,falco,sheik,marth,cptfalcon,peach,jigglypuff,yoshi' \
 bash scripts/rl_decomp_demo.sh \
   --config.teacher="$V21_TEACHER" \
   --config.agent.name_allowlist="$NAME_ALLOWLIST" \
   --config.dolphin.stage=RANDOM_STAGE \
-  --config.actor.sim_combo_practice=True \
-  --config.actor.sim_combo_practice_fraction=1 \
-  --config.actor.sim_2v1_stocks=1 \
-  --config.actor.sim_combo_frozen_defender_fraction=0.5 \
-  --config.actor.sim_endgame_capacity=0 \
-  --config.actor.sim_combo_attacker_pool=fox,falco,sheik,marth,cptfalcon,peach,jigglypuff,yoshi \
-  --config.actor.sim_combo_defender_pool=fox,falco,sheik,marth,cptfalcon,peach,jigglypuff,yoshi \
-  --config.actor.sim_combo_attacker_max_percent=150 \
-  --config.actor.sim_combo_defender_high_percent_probability=0.2 \
   --config.controller_nerfs.enabled=True \
   --config.learner.teacher_mbs=2112 \
   --config.learner.value_mbs=2112 \
@@ -212,3 +207,13 @@ Dated pages preserve launch configurations, measurements and corrections:
   explain the current stage and return semantics.
 
 See the [experiment index](experiment_journal.md) for the active run and open questions.
+
+
+## Continuing combos into edgeguards
+
+Set `combo.allow_edgeguard: true` on a combo scenario to use the existing
+edgeguard escape rules while retaining grabbed combo starts. Offstage freedom
+and protected recovery states continue the attempt; ledge attachment and a
+qualifying onstage escape still end it. The default is false, preserving normal
+combo endings. Policy ownership, reward overrides and combo critic context stay
+unchanged through the attempt; no reset occurs merely because it moves offstage.

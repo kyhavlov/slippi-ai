@@ -43,7 +43,7 @@ class Trajectory(tp.NamedTuple):
   states: Game  # [T+1, B]
   name: np.ndarray  # [T+1, B]
   actions: SampleOutputs  # [T+1, B]
-  rewards: np.ndarray  # [T, B]
+  rewards: np.ndarray | tuple  # [T, B], or () until computed from native reward_data
   is_resetting: bool  # [T+1, B]
   initial_state: policies.RecurrentState  # [B]
   delayed_actions: list[SampleOutputs]  # [D, B]
@@ -53,6 +53,8 @@ class Trajectory(tp.NamedTuple):
   outcome: GameOutcome | tuple = ()
   policy_seed: tp.Any = ()  # Previous future controller at an episode reset
   policy_seed_mask: tp.Any = ()
+  scenario_id: np.ndarray | tuple = ()  # [T+1, B], indexes the compiled scenario list
+  combo_rewards: np.ndarray | tuple = ()  # [T, B], extra reward for the current combo attempt
 
   @classmethod
   def batch(cls, trajectories: list['Trajectory']) -> 'Trajectory':
@@ -77,6 +79,8 @@ class Trajectory(tp.NamedTuple):
         outcome=1,
         policy_seed=1,
         policy_seed_mask=1,
+        scenario_id=1,
+        combo_rewards=1,
     )
 
 

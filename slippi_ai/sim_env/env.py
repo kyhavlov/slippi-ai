@@ -22,18 +22,19 @@ import typing as tp
 
 import melee
 import melee_sim
-from melee_sim import reward as native_reward
+from melee_sim import reward as native_reward, punish
 import numpy as np
 
 from slippi_ai import controller_nerfs as execution_lib
 from slippi_ai import dolphin, utils
 from slippi_ai.envs import EnvOutput
-from slippi_ai.sim_env import stock_stealing
 from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE, Matchmaker
+from slippi_ai.sim_env.scenarios import Scenario
+from slippi_ai.sim_env import team_holds
 from slippi_ai.sim_env.observations import (
     GameBatchBuffer, copy_controller_slice as _copy_controller_slice,
     GameBatch, build_trajectory_buffer, TEAM_IDS, write_reward_frames,
-    OUTCOME_DTYPE, write_outcomes, timeout_winners,
+    OUTCOME_DTYPE, timeout_winners,
 )
 from slippi_ai.types import Buttons, Controller, Stick, reify_tuple_type
 
@@ -90,25 +91,32 @@ class SimBatchedEnvironment:
       fake: bool = False,
       seed_offset: int = 0,
       stocks: int = 4,
+      scenario: Scenario | None = None,
       endgame_bank=None,
       action_delay: int = 0,
       collect_combat_stats: bool = False,
+      collect_team_holds: bool = False,
+      stop_after_game: bool = False,
+      inactivity_frames: int = 0,
       matchmaking=None,
       controller_nerfs=None,
-      combo_practice=False,
-      combo_defender_characters=None,
-      combo_attacker_characters=None,
-      combo_attacker_max_percent=0,
-      combo_defender_high_percent_probability=0,
-      combo_practice_trace_dir=None,
-      adjudicate_timeouts=False,
+      scenario_trace_dir=None,
   ):
     self._num_envs = num_envs
     self._frame_buffer_length = frame_buffer_length
     self._max_frame_id = max_frame_id
+    self._seed_offset = seed_offset
     self._fake = fake
     self._collect_combat_stats = collect_combat_stats
-    self._adjudicate_timeouts = adjudicate_timeouts
+    if inactivity_frames and not stop_after_game:
+      raise ValueError('Inactivity adjudication is only supported for one-game evaluation')
+    self._stop_after_game = stop_after_game
+    self._inactivity_limit = inactivity_frames
+    self._evaluation_active = np.ones(num_envs, dtype=bool)
+    self._inactive_frames = np.zeros(num_envs, dtype=np.int32)
+    self._inactivity_timeout = np.zeros(num_envs, dtype=bool)
+    self._tail_timeout = np.zeros(num_envs, dtype=bool)
+    self._previous_progress = None
     self.num_steps = 1
 
     if players is None:
@@ -130,6 +138,15 @@ class SimBatchedEnvironment:
     self._num_players = len(self._ports)
     if any(tuple(sorted(players)) != self._ports for players in self._players_by_env):
       raise ValueError('Every environment must have the same player ports.')
+    self.scenario = scenario or Scenario(type={2: '1v1', 3: '2v1', 4: '2v2'}[self._num_players], stocks=stocks)
+    if self.scenario.num_players != self._num_players:
+      raise ValueError('Player ports must match the scenario format')
+    if bool(self.scenario.source or self.scenario.capture) != (endgame_bank is not None):
+      raise ValueError('Captured scenarios require their configured endgame bank')
+    stocks = self.scenario.stocks
+    if self.scenario.max_frames is not None:
+      self._max_frame_id = self.scenario.max_frames
+    self._scenario = self.scenario.make_runtime(self, endgame_bank, action_delay, scenario_trace_dir)
 
     execution_configs = controller_nerfs or {}
     if not isinstance(execution_configs, tp.Mapping):
@@ -153,16 +170,6 @@ class SimBatchedEnvironment:
       if self._num_players > 2 and item == melee.Stage.FOUNTAIN_OF_DREAMS:
         raise ValueError('Fountain of Dreams is only available for 1v1 environments')
     self._stage_by_env = np.asarray(stages, dtype=object)
-    self._practice = None
-    if combo_practice:
-      if self._num_players != 3 or stocks != 1 or endgame_bank is not None:
-        raise ValueError('Combo practice requires fresh three-player one-stock environments')
-      from slippi_ai.sim_env.combo_practice import Practice
-      self._practice = Practice(num_envs, seed_offset, combo_practice_trace_dir, action_delay,
-                                defender_characters=combo_defender_characters,
-                                attacker_characters=combo_attacker_characters,
-                                attacker_max_percent=combo_attacker_max_percent,
-                                defender_high_percent_probability=combo_defender_high_percent_probability)
 
     # Static lanes use explicit rosters or cycle through the supplied pool.
     # Dynamic matchmaking replaces these rosters before native initialization.
@@ -193,24 +200,12 @@ class SimBatchedEnvironment:
       character_assignments = tuple(
           matrix[i % len(matrix)] for i in range(self._num_envs))
 
-    if self._practice is not None:
-      character_assignments = [[melee.Character(int(c)) for c in row]
-                               for row in self._practice.characters]
     self.matchmaking = matchmaking
     self._matchmaker = None
     self._assignments = np.empty((num_envs, self._num_players), ASSIGNMENT_DTYPE)
     self._assignments['character'] = [[c.value for c in cs] for cs in character_assignments]
     self._assignments['name'] = -1
     self._episode_active_frames = np.zeros((num_envs, self._num_players), np.int64)
-    if matchmaking is not None:
-      self._matchmaker = Matchmaker(matchmaking, num_envs, self._num_players, seed_offset)
-      self._matchmaker.reset(np.arange(num_envs), self._episode_active_frames,
-                            np.zeros(num_envs),
-                            None if self._practice is None else self._practice.characters)
-      self._assignments = self._matchmaker.assignments
-      character_assignments = [[melee.Character(int(c)) for c in row]
-                               for row in self._assignments['character']]
-
     # Native seeds use the global env index; static rosters are reproducible
     # across process partitions. Dynamic matchmaking has worker-local history.
     match_configs = [
@@ -232,30 +227,40 @@ class SimBatchedEnvironment:
     # EnvBatch owns and binds its native rollout ring. Python keeps views into
     # that storage and only writes controller actions / reads observations at
     # the current cursor.
-    env_type = stock_stealing.EnvBatch if self._num_players > 2 and self._practice is None else melee_sim.EnvBatch
-    self._env = env_type(
+    self._env = melee_sim.EnvBatch(
         batch_size=self._num_envs,
         length=self._frame_buffer_length,
         num_players=self._num_players,
         data_dir=data_dir,
     )
     self._env.configure_matches(match_configs)
-    self._percent_rngs = ([np.random.default_rng(seed_offset + i)
-                          for i in range(num_envs)] if self._num_players == 3 else [])
-    self._prepare_start_percents(np.arange(num_envs))
+    self._scenario.configure()
+    self._scenario.prepare_reset(np.arange(num_envs))
+    self._assignments['character'] = self._env.match_config_view['players']['character'][:, :self._num_players]
+    if matchmaking is not None:
+      self._matchmaker = Matchmaker(matchmaking, num_envs, self._num_players, seed_offset)
+      self._matchmaker.reset(np.arange(num_envs), self._episode_active_frames,
+                            np.zeros(num_envs),
+                            self._scenario.characters)
+      self._assignments = self._matchmaker.assignments
+      character_assignments = [[melee.Character(int(c)) for c in row]
+                               for row in self._assignments['character']]
+
+    self._env.match_config_view['players']['character'][:, :self._num_players] = self._assignments['character']
     self._env.reset_all()
-    if self._practice is not None:
-      self._practice.start(self._env, np.arange(num_envs), self._execution)
-    self._prepare_start_percents(np.arange(num_envs))
+    self._scenario.start(np.arange(num_envs))
     self.team_passes = np.zeros(num_envs, np.uint32)
     self.team_pass_frames = np.zeros(num_envs, np.uint8)
+    self.team_hold_counts = np.zeros((num_envs, *team_holds.SHAPE), np.uint32)
+    self._team_holds = (team_holds.Tracker(num_envs, TEAM_IDS[self._num_players])
+                        if collect_team_holds and self._num_players > 2 else None)
+    self._hold_windows = np.empty((num_envs, 4), punish.WINDOW_DTYPE)
 
     # Previous-controller observations are policy-visible, so they live beside
     # the native env and are reset for lanes as games finish.
     self._last_controllers = {
         port: neutral_controllers(self._num_envs) for port in self._ports
     }
-    self._practice_neutral = neutral_controllers(num_envs) if self._practice is not None else None
 
     self._last_step_info = SimStepInfo(
         terminal=np.zeros(self._num_envs, dtype=melee_sim.terminal_dtype()),
@@ -272,82 +277,56 @@ class SimBatchedEnvironment:
         reify_tuple_type(GameBatch),
     )
     self._game_batch_buffer = GameBatchBuffer(game_batch, self._num_players)
-    self._recorder = self._receiver = None
-    self._requested_input = None
-    if self._practice is not None and combo_practice_trace_dir is not None:
-      self._requested_input = np.empty_like(self._env.current_action_frame)
-    if endgame_bank is not None:
-      from melee_sim import dtypes
-      from slippi_ai.sim_env.endgames import Recorder, Receiver
-      if self._num_players == 4:
-        self._recorder = Recorder(self._env, endgame_bank, self._assignments, self._execution)
-        self._recorded_input = np.empty(num_envs, dtypes.controller_input_dtype())
-        self._requested_input = (np.empty_like(self._recorded_input) if self._execution is not None else None)
-      elif self._num_players == 3:
-        self._receiver = Receiver(self._env, endgame_bank, action_delay, seed_offset, self._execution)
-    if self._receiver is not None:
-      from melee_sim import dtypes
-      self._last_controllers[4] = neutral_controllers(num_envs)
-      self._logical_action = np.zeros(num_envs, dtypes.controller_input_dtype())
-      for field in ('main_stick_x', 'main_stick_y', 'c_stick_x', 'c_stick_y'):
-        self._logical_action['players'][field] = .5
-      self._receiver.reset(self._env, np.arange(num_envs))
-      self._restore_assignments(np.arange(num_envs))
+    self._scenario.initialize()
+    self._scenario.restore(np.arange(num_envs))
     self._controller_writer = execution_lib.NativeWriter(
         self._ports, self._last_controllers, self._execution, num_envs,
         self._env.current_action_frame.dtype)
     self._observation_frame = self._env.current_frame
     self._refresh_observation()
+    if self._team_holds is not None:
+      self._hold_slot_order = np.argsort(
+          self._env.current_frame['slots']['source_player'][0, :self._num_players])
+      np.testing.assert_array_equal(self._env.current_frame['slots']['source_player'][:, self._hold_slot_order],
+          np.broadcast_to(np.arange(self._num_players), (num_envs, self._num_players)))
+      self._track_team_holds(np.zeros(num_envs, bool), np.ones(num_envs, bool),
+                             np.zeros(num_envs, bool))
+
+  def _track_team_holds(self, active, resetting, terminal):
+    if self._team_holds is None:
+      return
+    punish.windows(self._env, self._hold_windows)
+    actions = self._env.action_view[max(0, self._env.t - 1)]['players']
+    self.team_hold_counts[:] = self._team_holds.step(
+        self._env.current_frame['slots'][:, self._hold_slot_order],
+        self._hold_windows['previous_holder'], actions, active, resetting, terminal)
 
   def _refresh_observation(self):
-    self._observation_frame = self._env.current_frame
-    if self._receiver is not None:
-      self._observation_frame = self._receiver.observe(self._observation_frame, self._last_controllers)
-      starting = np.flatnonzero(self._receiver.age == 0)
-      for lane in starting:
-        self._stage_by_env[lane] = next(stage for stage, native in _MELEE_TO_SIM_STAGE.items()
-                                       if int(native) == int(self._observation_frame[lane]['stage_id']))
+    self._observation_frame = self._scenario.observe()
 
   def write_replay_inputs(self, output, env_slice=None):
-    if self._receiver is not None:
-      self._receiver.write_inputs(output, self._last_controllers, env_slice)
-    elif self._practice is not None:
-      self._practice.write_inputs(output, self._episode_frames, self._practice_neutral, env_slice)
+    self._scenario.write_inputs(output, env_slice)
 
   def write_assignments(self, output, env_slice=None):
     env_slice = slice(0, self._num_envs) if env_slice is None else env_slice
     output.reshape(self._num_players, -1)[:, env_slice] = self._assignments.T
 
   def _prepare_matchups(self, ids):
-    if self._practice is not None and ids.size:
-      self._practice.prepare(ids)
-      self._env.match_config_view['players']['character'][ids, :3] = self._practice.characters[ids]
-      self._prepare_start_percents(ids)
+    self._scenario.prepare_reset(ids)
     if self._matchmaker is not None and ids.size:
+      characters = self._scenario.characters
       self._matchmaker.reset(ids, self._episode_active_frames[ids], self._episode_frames[ids],
-                            None if self._practice is None else self._practice.characters[ids])
+                            None if characters is None else characters[ids])
       self._env.match_config_view['players']['character'][ids, :self._num_players] = (
           self._assignments['character'][ids])
-
-  def _restore_assignments(self, ids):
-    restored = ids[self._receiver.restored[ids]]
-    if not restored.size:
-      return
-    assignments = self._receiver.assignments[restored, :self._num_players]
-    if self._matchmaker is not None:
-      self._matchmaker.restore(restored, assignments)
-    else:
-      self._assignments[restored] = assignments
 
   def write_reward_data(self, output, needs_reset, env_slice=None):
     if env_slice is None:
       env_slice = slice(0, self._num_envs)
-    events = self._env.buffers.reward_events[self._env.t - 1]
-    if self._receiver is not None:
-      events = np.take_along_axis(events, self._receiver.sources, axis=1)
-      events[self._receiver.age <= self._receiver.bank.prefix] = 0
+    events = self._scenario.reward_events()
     write_reward_frames(self._observation_frame, events, needs_reset,
                         output, self._num_players, env_slice)
+    self._scenario.mark_reward_frames(output, env_slice)
 
   def stop(self):
     self._env.close()
@@ -355,9 +334,7 @@ class SimBatchedEnvironment:
   def write_outcomes(self, output, needs_reset, env_slice=None):
     if env_slice is None:
       env_slice = slice(0, self._num_envs)
-    write_outcomes(self._observation_frame, self._last_step_info.terminal,
-                   needs_reset, output, self._num_players, env_slice,
-                   adjudicate_timeouts=self._adjudicate_timeouts)
+    self._scenario.write_outcomes(output, needs_reset, env_slice)
 
   def current_state(self, needs_reset: np.ndarray | None = None) -> EnvOutput:
     needs_reset = np.zeros(self._num_envs, dtype=np.bool_) if needs_reset is None else needs_reset
@@ -401,13 +378,16 @@ class SimBatchedEnvironment:
     self._prepare_matchups(ids)
     self._env.reset_matches(ids)
     self.team_passes[ids] = self.team_pass_frames[ids] = 0
+    if self._team_holds is not None:
+      self._team_holds.eligible[ids] = False
+      self._team_holds.holder[ids] = -1
     self._finish_reset(ids)
-    if self._receiver is not None:
-      self._receiver.reset(self._env, ids)
-      self._restore_assignments(ids)
+    self._scenario.restore(ids)
     self._refresh_observation()
     needs_reset = np.zeros(self._num_envs, dtype=np.bool_)
     needs_reset[ids] = True
+    self._track_team_holds(np.zeros(self._num_envs, bool), needs_reset,
+                           np.zeros(self._num_envs, bool))
     return needs_reset
 
   def _finish_reset(self, ids: np.ndarray):
@@ -422,24 +402,12 @@ class SimBatchedEnvironment:
     self._episode_frames[ids] = 0
     self._episode_active_frames[ids] = 0
     self._last_step_info.terminal['done'][ids] = False
-    if self._practice is not None:
-      self._practice.start(self._env, ids, self._execution)
-    self._prepare_start_percents(ids)
+    self._scenario.start(ids)
     if ids.size:
       neutral = neutral_controllers(ids.size)
       for port in self._last_controllers:
         _copy_controller_slice(
             self._last_controllers[port], neutral, ids)
-
-  def _prepare_start_percents(self, ids):
-    # Prepare the next fresh reset; the native reset owner consumes these
-    # before creating fighters. Restoring an endgame ignores fresh config.
-    if self._practice is not None:
-      self._env.match_config_view['players']['start_percent'][ids, :3] = self._practice.percents[ids]
-    elif self._percent_rngs:
-      for lane in ids:
-        self._env.match_config_view['players']['start_percent'][lane, :3] = (
-            self._percent_rngs[lane].integers(0, 101, size=3))
 
   @property
   def buffers(self):
@@ -478,28 +446,21 @@ class SimBatchedEnvironment:
     ]
 
   def advance(self, controllers: Controllers):
+    if self._stop_after_game and not self._evaluation_active.any():
+      return np.zeros(self._num_envs, dtype=bool)
+    if self._stop_after_game and self._env.t >= self._env.length:
+      self._env.reset_cursor()
     if isinstance(controllers, Controller):
       controllers = {port: utils.map_nt(lambda x, i=i: x[i*self._num_envs:(i+1)*self._num_envs],
                                         controllers)
                      for i, port in enumerate(self._ports)}
-    if self._practice is not None:
-      # These queued commands belong to the previous episode (or startup).
-      # Discard them before the executor can retain them as pending input.
-      cold = self._episode_frames < self._practice.action_delay
-      if np.any(cold):
-        controllers = {port: utils.map_nt(lambda current, neutral: np.where(cold, neutral, current),
-                                          controller, self._practice_neutral)
-                       for port, controller in controllers.items()}
-    native_action = self._env.current_action_frame
-    action = self._logical_action if self._receiver is not None else native_action
-    active = None
-    if self._execution is not None:
-      active = ~self._last_step_info.terminal['done'].astype(bool)
-      if self._receiver is not None:
-        active &= ~self._receiver.warmup
-    self._controller_writer.write(action, controllers, active, self._requested_input)
-    if self._practice is not None and self._practice.trace is not None:
-      self._practice.before_step(self._requested_input, native_action)
+    controllers = self._scenario.controllers(controllers)
+    active = self._scenario.execution_active() if self._execution is not None else None
+    self._controller_writer.write(self._scenario.action_frame(), controllers,
+                                  active, self._scenario.requested)
+    hold = self._scenario.before_step()
+    if self._stop_after_game:
+      hold = ~self._evaluation_active if hold is None else hold | ~self._evaluation_active
     if self._fake:
       needs_reset = np.zeros(self._num_envs, dtype=np.bool_)
       return needs_reset
@@ -507,42 +468,43 @@ class SimBatchedEnvironment:
     # Resets are deferred by one step: a finishing lane publishes its terminal
     # frame (with the game-ending reward intact), then resets on the next
     # advance, publishing the new episode's entry frame flagged is_resetting.
-    if self._receiver is not None:
-      from slippi_ai.sim_env.endgames import copy_controller
-      copy_controller(self._last_controllers[4], action['players'][:, 3])
-      native_action['players'][np.arange(self._num_envs)[:, None], self._receiver.sources] = action['players']
-      hold = self._receiver.warmup
-      self._receiver.age += 1
+    step_mask = None if hold is None or not np.any(hold) else ~hold
+    if self._stop_after_game:
+      self._env.step(step_mask)
+      is_resetting = np.zeros(self._num_envs, dtype=bool)
+      terminal = self._env.terminal_view[self._env.t - 1].copy()
     else:
-      hold = None
-    if self._recorder is not None:
-      np.copyto(self._recorded_input.view(np.uint8), native_action.view(np.uint8))
-    # The previous terminal frame has already been published. Configure only
-    # those lanes immediately before the native owner performs their reset.
-    if self._matchmaker is not None or self._practice is not None:
       self._prepare_matchups(np.flatnonzero(self._last_step_info.terminal['done']))
-    is_resetting, terminal = self._env.step_and_reset(
-        None if hold is None or not np.any(hold) else ~hold)
-    terminal = terminal.copy()
+      is_resetting, terminal = self._env.step_and_reset(step_mask)
+      terminal = terminal.copy()
     self.team_pass_frames[:] = ~is_resetting if hold is None else ~is_resetting & ~hold
     self.team_passes[:] = self._env.buffers.team_passes[self._env.t - 1].sum(axis=1) * self.team_pass_frames
-    if self._practice is not None:
-      endings, attempts = self._practice.finish_step(self._env, ~is_resetting, terminal, self._episode_ids)
-      if endings.size:
-        self._env.truncate(endings)
-        terminal['done'][endings] = True
-        self._completed_games.extend(attempts)
+    self._scenario.finish_step(is_resetting, terminal)
     self._episode_frames += (~is_resetting if hold is None else ~is_resetting & ~hold)
     self._last_step_info = SimStepInfo(terminal=terminal, step_t=self._env.t - 1)
     self._refresh_observation()
-    if self._practice is None:
-      self._record_completed_games(terminal, self._observation_frame)
+    if self._stop_after_game:
+      terminal['done'] &= self._evaluation_active
+      if self._inactivity_limit:
+        slots = [_slot_for_source(self._observation_frame['slots'], p) for p in range(self._num_players)]
+        percent = np.stack([p['percent'] for p in slots], axis=1)
+        stocks = np.stack([p['stocks'] for p in slots], axis=1)
+        progressed = np.ones(self._num_envs, dtype=bool)
+        if self._previous_progress is not None:
+          last_percent, last_stocks = self._previous_progress
+          progressed = (percent > last_percent).any(axis=1) | (stocks != last_stocks).any(axis=1)
+        counting = self._evaluation_active & (self._observation_frame['frame_id'] >= 0)
+        self._inactive_frames = np.where(counting & ~progressed, self._inactive_frames + 1, 0)
+        self._previous_progress = (percent.copy(), stocks.copy())
+        self._inactivity_timeout = counting & ~terminal['done'].astype(bool) & (self._inactive_frames >= self._inactivity_limit)
+        terminal['done'][self._inactivity_timeout] = True
+        terminal['frame_id'][self._inactivity_timeout] = self._observation_frame['frame_id'][self._inactivity_timeout]
+      self._evaluation_active &= ~terminal['done'].astype(bool)
+    self._scenario.record_completed(terminal, self._observation_frame)
     ids = np.flatnonzero(is_resetting)
     if ids.size:
       self._finish_reset(ids)
-      if self._receiver is not None:
-        self._receiver.reset(self._env, ids)
-        self._restore_assignments(ids)
+      self._scenario.restore(ids)
       self._refresh_observation()
     if self._matchmaker is not None:
       valid = ~is_resetting if hold is None else ~is_resetting & ~hold
@@ -554,10 +516,22 @@ class SimBatchedEnvironment:
           if teammate != port and team == TEAM_IDS[self._num_players][port]:
             active |= slots[teammate]['stocks'] > 1
         self._episode_active_frames[:, port] += active & valid
-    if self._recorder is not None:
-      self._recorder.update(self._env, self._recorded_input, is_resetting, terminal,
-                            requested=self._requested_input)
+    self._scenario.after_step(is_resetting, terminal)
+    valid = ~is_resetting if hold is None else ~is_resetting & ~hold
+    self._track_team_holds(valid, is_resetting, terminal['done'].astype(bool))
     return is_resetting
+
+  def finish_games(self):
+    """Adjudicate remaining evaluation lanes at their current frame."""
+    if not self._stop_after_game:
+      raise ValueError('Forced adjudication requires one-game evaluation')
+    terminal = np.zeros_like(self._last_step_info.terminal)
+    terminal['done'] = self._evaluation_active
+    terminal['frame_id'] = self._observation_frame['frame_id']
+    self._tail_timeout = self._evaluation_active.copy()
+    self._inactivity_timeout[:] = False
+    self._record_completed_games(terminal, self._observation_frame)
+    self._evaluation_active[:] = False
 
   def _record_completed_games(self, terminal: np.ndarray, frame: np.ndarray):
     done_ids = np.flatnonzero(terminal['done'])
@@ -568,7 +542,7 @@ class SimBatchedEnvironment:
              for source in range(self._num_players)]
     team_ids = TEAM_IDS[self._num_players]
     timeout_results = (timeout_winners(frame, self._num_players)
-                       if self._adjudicate_timeouts else None)
+                       if self.scenario.adjudicate_timeouts else None)
     for env_id in done_ids:
       env_id = int(env_id)
       stocks = tuple(int(slot['stocks'][env_id]) for slot in slots)
@@ -581,7 +555,7 @@ class SimBatchedEnvironment:
           for team in (0, 1))
       scores = tuple((stock, -percent) for stock, percent in zip(team_stocks, team_percents))
       winner_team = None if scores[0] == scores[1] else int(scores[1] > scores[0])
-      if timeout_results is not None and terminal[env_id]['max_frame_reached']:
+      if timeout_results is not None and (terminal[env_id]['max_frame_reached'] or self._inactivity_timeout[env_id] or self._tail_timeout[env_id]):
         winner_team = int(timeout_results[env_id])
       winner_port = None if winner_team is None else (1, 2)[winner_team]
       terminal_row = terminal[env_id]
@@ -594,7 +568,8 @@ class SimBatchedEnvironment:
           'frame_id': int(terminal_row['frame_id']),
           'frames': int(self._episode_frames[env_id]),
           'mode': {2: '1v1', 3: '2v1', 4: '2v2'}[self._num_players],
-          'natural_start': bool(self._receiver is not None and self._receiver.restored[env_id]),
+          'scenario': self.scenario.name,
+          'natural_start': self._scenario.natural_start(env_id),
           'winner_port': winner_port,
           'winner_team': winner_team,
           'team_stocks': team_stocks,
@@ -606,6 +581,9 @@ class SimBatchedEnvironment:
           'match_ended': bool(terminal_row['match_ended']),
           'stockout': bool(terminal_row['stockout']),
           'max_frame_reached': bool(terminal_row['max_frame_reached']),
+          **(dict(tail_timeout=bool(self._tail_timeout[env_id]),
+                  inactivity_timeout=bool(self._inactivity_timeout[env_id]),
+                  inactivity_frames=int(self._inactive_frames[env_id])) if self._stop_after_game else {}),
       })
       if combat is not None:
         self._completed_games[-1]['combat'] = [
@@ -683,6 +661,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     self._outcome_buffer = np.empty((self._capacity, self._num_envs * self._num_players),
                                     OUTCOME_DTYPE)
     self._team_pass_buffer = np.zeros((self._capacity, self._num_envs, 2), np.uint32)
+    self._team_hold_buffer = np.zeros((self._capacity, self._num_envs, *team_holds.SHAPE), np.uint32)
     self._assignment_buffer = np.empty((self._capacity, self._num_envs * self._num_players),
                                        ASSIGNMENT_DTYPE)
     self.write_current_game(
@@ -692,6 +671,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     self.write_assignments(self._assignment_buffer[self._write_index])
     self._team_pass_buffer[self._write_index, :, 0] = self.team_passes
     self._team_pass_buffer[self._write_index, :, 1] = self.team_pass_frames
+    self._team_hold_buffer[self._write_index] = self.team_hold_counts
 
   def pop(self) -> GameBatch:
     self._pushed_minus_popped -= 1
@@ -703,6 +683,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     self.outcome = self._outcome_buffer[self._read_index]
     self.assignments = self._assignment_buffer[self._read_index]
     self.team_pass_data = self._team_pass_buffer[self._read_index]
+    self.team_hold_data = self._team_hold_buffer[self._read_index]
     self._read_index = (self._read_index + 1) % self._capacity
     return obs
 
@@ -720,6 +701,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     self.write_assignments(self._assignment_buffer[self._write_index])
     self._team_pass_buffer[self._write_index, :, 0] = self.team_passes
     self._team_pass_buffer[self._write_index, :, 1] = self.team_pass_frames
+    self._team_hold_buffer[self._write_index] = self.team_hold_counts
 
   def peek(self) -> GameBatch:
     if not (self._pushed_minus_popped > 0):
@@ -728,6 +710,7 @@ class AsyncSimBatchedEnvironment(SimBatchedEnvironment):
     self.outcome = self._outcome_buffer[self._read_index]
     self.assignments = self._assignment_buffer[self._read_index]
     self.team_pass_data = self._team_pass_buffer[self._read_index]
+    self.team_hold_data = self._team_hold_buffer[self._read_index]
     return self._trajectory_buffer.slots[self._read_index]
 
 

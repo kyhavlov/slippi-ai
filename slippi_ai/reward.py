@@ -156,6 +156,15 @@ class RewardConfig:
   doubles_scale: float | None = None
   handoff_damage_ratio: Optional[float] = None
   teammate_hit_discount: float = 0  # damage units credited to a qualifying helper
+  stock_scale: float = 1
+  win_reward: float = 0
+  # Paid +/- by team when practice player zero escapes (e.g. a teammate saved).
+  escape_reward: float = 0
+
+  def __post_init__(self):
+    if not all(np.isfinite(x) and x >= 0 for x in (
+        self.stock_scale, self.win_reward, self.escape_reward)):
+      raise ValueError('Reward weights must be finite and nonnegative')
 
 
 def reward_frames(game: Game, is_resetting=None) -> np.ndarray:
@@ -193,6 +202,11 @@ def compute_rewards(
     handoff_damage_ratio: float | None = None,
     teammate_hit_discount: float = 0,
     *,
+    stock_scale: float = 1,
+    win_reward: float = 0,
+    escape_reward: float = 0,
+    results=None,
+    terminal=None,
     is_resetting=None,
     components: bool = False,
 ):
@@ -210,6 +224,8 @@ def compute_rewards(
       zelda_penalty=zelda_penalty, team_size_normalization=team_size_normalization,
       singles_scale=singles_scale, doubles_scale=doubles_scale,
       handoff_damage_ratio=handoff_damage_ratio, teammate_hit_discount=teammate_hit_discount,
+      stock_scale=stock_scale, win_reward=win_reward, escape_reward=escape_reward,
+      results=results, terminal=terminal,
       components=components)
 
 def ko_diff(game: Game) -> np.ndarray:

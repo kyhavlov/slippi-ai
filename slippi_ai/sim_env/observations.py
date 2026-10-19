@@ -44,9 +44,12 @@ OUTCOME_DTYPE = np.dtype([
 def timeout_winners(frame, num_players):
   """Adjudicate by surviving sides, then team stocks/percent and physical port."""
   slots = _slots_by_source(frame['slots'], num_players)
-  counts, stocks, percents, ports = [], [], [], []
+  counts, stocks, percents, ports, exceeded = [], [], [], [], []
   for team in (0, 1):
     players = [p for p, t in enumerate(TEAM_IDS[num_players]) if t == team]
+    if num_players == 3 and team == 0:
+      players.append(3)  # Captured doubles teammate, absent in fresh 2v1.
+    exceeded.append(np.logical_or.reduce([slots[p]['ledge_grabs'] > 60 for p in players]))
     counts.append(sum(slots[p]['stocks'] > 0 for p in players))
     stocks.append(sum(slots[p]['stocks'].astype(np.int32) for p in players))
     percents.append(sum(np.where(slots[p]['stocks'] > 0, slots[p]['percent'], 0)
@@ -57,6 +60,7 @@ def timeout_winners(frame, num_players):
       ((percents[1] < percents[0]) | ((percents[1] == percents[0]) & (ports[1] < ports[0])))))
   winner = np.where((counts[0] == 2) & (counts[1] == 1), False, winner)
   winner = np.where((counts[1] == 2) & (counts[0] == 1), True, winner)
+  winner = np.where(exceeded[0] != exceeded[1], exceeded[0], winner)
   return winner.astype(np.int32)
 
 
@@ -71,8 +75,10 @@ def write_outcomes(frame, terminal, needs_reset, output, num_players, env_slice,
                             for source, team in enumerate(TEAM_IDS[num_players])
                             if team == target])
       for target in (0, 1)])
-  # Native max-frame limits are training cutoffs, not observed match results.
-  resolved = terminal['match_ended'].astype(bool) & (alive[0] != alive[1]) & ~needs_reset
+  # A practice ending can coincide with an actual match result. Preserve the
+  # incoming terminal reward instead of bootstrapping a completed state.
+  resolved = terminal['match_ended'].astype(bool) & ~(alive[0] & alive[1]) & ~needs_reset
+  draw = resolved & ~alive.any(axis=0)
   timed_out = (terminal['max_frame_reached'].astype(bool) & ~needs_reset
                if adjudicate_timeouts else np.zeros_like(needs_reset))
   winners = (timeout_winners(frame, num_players) if np.any(timed_out)
@@ -82,6 +88,7 @@ def write_outcomes(frame, terminal, needs_reset, output, num_players, env_slice,
   truncated = terminal['done'].astype(bool) & ~resolved & ~needs_reset
   for source, row in enumerate(rows):
     row['result'] = alive[TEAM_IDS[num_players][source]]
+    row['result'][draw] = .5
     row['result'][timed_out] = winners[timed_out] == TEAM_IDS[num_players][source]
     row['terminal'] = resolved
     row['truncated'] = truncated
@@ -211,6 +218,8 @@ def _empty_player(batch_size: int) -> Player:
       stocks_left=zeros_u8.copy(),
       controller=neutral_controller([batch_size]),
       nana=_empty_nana(batch_size),
+      ledge_remaining=zeros_f32.copy(),
+      ledge_exceeded=zeros_bool.copy(),
   )
 
 
@@ -364,6 +373,10 @@ class GameBatchBuffer:
           if observed_source + 1 in controllers:
             copy_controller_slice(player.controller, controllers[observed_source + 1], target)
         _clear_absent_player(player, slots[observed_source], target)
+        # Eliminated teammates still count toward timeout LGL adjudication.
+        ledges = slots[observed_source]['ledge_grabs']
+        player.ledge_remaining[target] = np.maximum(60 - ledges.astype(np.int64), 0) / 60
+        player.ledge_exceeded[target] = ledges > 60
       self._fill_stage_like(frame, target)
       self._fill_items(items, target)
 
@@ -391,6 +404,7 @@ class GameBatchBuffer:
     self.game.randall.y[target] = randall.y
     self.game.randall_phase[target] = np.mod(frame['frame_id'], 1200)
     self.game.is_teams[target] = frame['is_teams']
+    self.game.match_time[target] = frame['match_time']
     self.game.fod_platforms.left[target] = frame['stage']['fod_platforms']['left']
     self.game.fod_platforms.right[target] = frame['stage']['fod_platforms']['right']
 

@@ -1,0 +1,6 @@
+[
+  {"type": "1v1", "weight": 2},
+  {"type": "edgeguard_1v1", "weight": 1, "policies": ["main", "main"]},
+  {"type": "edgeguard_2v1", "weight": 1, "policies": ["main", "main", "main"]},
+  {"type": "2v2", "weight": 2}
+]

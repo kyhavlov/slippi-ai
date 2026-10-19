@@ -22,7 +22,7 @@ from melee_sim import reward as native_reward
 import numpy as np
 
 from slippi_ai import utils
-from slippi_ai.sim_env import env as sim_env
+from slippi_ai.sim_env import env as sim_env, team_holds
 from slippi_ai.sim_env.layout import Layout, Group
 from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE
 from slippi_ai.sim_env.observations import (
@@ -185,21 +185,15 @@ class MultiprocessSimEnvironment:
       fake: bool = False,
       seed_offset: int = 0,
       stocks: int | tp.Sequence[int] = 4,
-      endgame_capacity: int = 0,
-      endgame_warmup: int = 128,
+      layout: Layout | None = None,
       action_delay: int = 0,
       collect_combat_stats: bool = False,
+      collect_team_holds: bool = False,
+      stop_after_game: bool = False,
+      inactivity_frames: int = 0,
       matchmaking=None,
       controller_nerfs=None,
-      combo_practice=False,
-      combo_frozen_defender_envs=0,
-      combo_practice_envs=None,
-      adjudicate_timeouts=False,
-      combo_defender_characters=None,
-      combo_attacker_characters=None,
-      combo_attacker_max_percent=0,
-      combo_defender_high_percent_probability=0,
-      combo_practice_trace_dir=None,
+      scenario_trace_dir=None,
   ):
     self._num_envs = num_envs
     if controller_nerfs is None or isinstance(controller_nerfs, tp.Mapping):
@@ -221,16 +215,12 @@ class MultiprocessSimEnvironment:
     # GameBatch without gathering per-worker Python objects every frame.
 
     self._env_runahead = runahead + 1
-    self.layout = Layout(players, combo_practice=combo_practice,
-                         combo_frozen_defender_envs=combo_frozen_defender_envs,
-                         combo_practice_envs=combo_practice_envs)
+    self.layout = layout or Layout.from_players(players, stocks)
+    self.layout.validate_players(players)
     if self.layout.num_envs != num_envs:
-      raise ValueError('players must contain one configuration per environment')
+      raise ValueError('Layout must describe every environment')
     if any(g.num_envs % inner_batch_size for g in self.layout.groups):
-      raise ValueError('Each player-count group must contain whole workers')
-    stocks = [stocks] * num_envs if isinstance(stocks, int) else list(stocks)
-    if len(stocks) != num_envs:
-      raise ValueError('stocks must contain one value per environment')
+      raise ValueError('Each scenario must contain whole workers')
     self._ports = tuple(sorted(players[0]))
     num_players = self.layout.num_players
     self._player_slices = {
@@ -251,6 +241,7 @@ class MultiprocessSimEnvironment:
     self._outcome_buffer = self._misc_owner.array(
         (self._env_runahead, num_players), sim_env.OUTCOME_DTYPE)
     self._team_pass_buffer = self._misc_owner.array((self._env_runahead, num_envs, 2), np.uint32)
+    self._team_hold_buffer = self._misc_owner.array((self._env_runahead, num_envs, *team_holds.SHAPE), np.uint32)
     self._assignment_buffer = self._misc_owner.array(
         (self._env_runahead, num_players), ASSIGNMENT_DTYPE)
 
@@ -263,16 +254,16 @@ class MultiprocessSimEnvironment:
 
     # Each ring slot has events for publishing actions and completed observations.
     self._context = mp.get_context('spawn')
-    self.endgame_bank = None
+    self.endgame_banks = {}
     self._replay_raw = None
     self.replay_inputs = None
-    if endgame_capacity < 0:
-      raise ValueError('Endgame capacity cannot be negative')
-    if endgame_capacity or combo_practice:
+    if self.layout.uses_replay:
       from slippi_ai.sim_env.endgames import EndgameBank, REPLAY_DTYPE, replay_inputs
-      if endgame_capacity:
-        self.endgame_bank = EndgameBank(self._context, endgame_capacity, endgame_warmup,
-                                       controller_nerfs=execution_enabled)
+      for group in self.layout.groups:
+        capture = group.scenario.capture
+        if capture is not None:
+          self.endgame_banks[group.name] = EndgameBank(
+              self._context, capture.capacity, capture.warmup, controller_nerfs=execution_enabled)
       self._replay_raw = self._misc_owner.array((self._env_runahead, num_players), REPLAY_DTYPE)
       self._replay_buffer = trajectory_buffer_from_struct(replay_inputs(self._replay_raw))
     self._obs_written_events = [
@@ -284,6 +275,9 @@ class MultiprocessSimEnvironment:
         for _ in range(self._env_runahead)
     ]
     self._stop_event = self._context.Event()
+    self._finish_event = self._context.Event()
+    self._finish_ack = [self._context.Event() for _ in range(self._num_workers)]
+    self._stop_after_game = stop_after_game
     self._completed_queue = self._context.Queue()
     self._completed_counts = self._context.RawArray('q', self._num_workers)
     self._completed_received = 0
@@ -296,8 +290,6 @@ class MultiprocessSimEnvironment:
       start = worker_id * self._inner_batch_size
       stop = start + self._inner_batch_size
       group = next(g for g in self.layout.groups if g.start <= start < g.stop)
-      if len(set(stocks[start:stop])) != 1:
-        raise ValueError('Starting stock count must be constant within each worker')
 
       obs_events = [event[worker_id] for event in self._obs_written_events]
       action_events = [event[worker_id] for event in self._action_written_events]
@@ -312,27 +304,20 @@ class MultiprocessSimEnvironment:
               batch_size=self._inner_batch_size,
               total_envs=self._num_envs,
               group=group,
-              stocks=stocks[start],
-              endgame_bank=self.endgame_bank,
+              endgame_bank=self.endgame_banks.get(group.scenario.source or group.name),
               controller_nerfs=controller_nerfs[start:stop],
-              combo_practice=group.name.startswith('combo'),
-              adjudicate_timeouts=adjudicate_timeouts,
-              combo_defender_policy=(
-                  ('imitation' if group.name == 'combo_frozen' else 'learning')
-                  if combo_frozen_defender_envs and group.name.startswith('combo')
-                  else None),
-              combo_defender_characters=combo_defender_characters,
-              combo_attacker_characters=combo_attacker_characters,
-              combo_attacker_max_percent=combo_attacker_max_percent,
-              combo_defender_high_percent_probability=combo_defender_high_percent_probability,
-              combo_practice_trace_dir=(
-                  str(Path(combo_practice_trace_dir) / group.name)
-                  if combo_practice_trace_dir and group.name.startswith('combo') and start == group.start
-                  else None),
+              # Review samples come from the first shard; team saves keep every save.
+              scenario_trace_dir=(str(Path(scenario_trace_dir) / group.name / 'traces')
+                                  if scenario_trace_dir and (start == group.start or
+                                                             group.scenario.type == 'team_save')
+                                  else None),
               replay_enabled=self._replay_raw is not None,
               action_delay=action_delay,
               collect_combat_stats=collect_combat_stats,
-              matchmaking=matchmaking,
+              collect_team_holds=collect_team_holds,
+              stop_after_game=stop_after_game,
+              inactivity_frames=inactivity_frames,
+              matchmaking=(matchmaking.get(group.name) if isinstance(matchmaking, dict) else matchmaking),
               players=players[start:stop],
               stages=stage[start:stop],
               frame_buffer_length=frame_buffer_length,
@@ -346,6 +331,8 @@ class MultiprocessSimEnvironment:
               obs_written_events=obs_events,
               action_written_events=action_events,
               stop_event=self._stop_event,
+              finish_event=self._finish_event,
+              finish_ack=self._finish_ack[worker_id],
               completed_queue=self._completed_queue,
               completed_counts=self._completed_counts,
               error_queue=self._error_queue,
@@ -353,6 +340,18 @@ class MultiprocessSimEnvironment:
       )
       process.start()
       self._processes.append(process)
+
+  def finish_games(self):
+    """Finish at a consumed observation boundary, without another simulation step."""
+    if not self._stop_after_game or self._pushed_minus_popped != 0:
+      raise RuntimeError('Forced adjudication requires a consumed one-game observation')
+    self._finish_event.set()
+    for event in self._action_written_events[self._action_index]:
+      event.set()
+    for event in self._finish_ack:
+      while not event.wait(timeout=.1):
+        self._check_worker_errors()
+    return self.pop_completed_games()
 
   def stop(self):
     if self._closed:
@@ -402,6 +401,7 @@ class MultiprocessSimEnvironment:
     self.outcome = self._outcome_buffer[self._obs_index]
     self.assignments = self._assignment_buffer[self._obs_index]
     self.team_pass_data = self._team_pass_buffer[self._obs_index]
+    self.team_hold_data = self._team_hold_buffer[self._obs_index]
     if self._replay_raw is not None:
       self.replay_inputs = self._replay_buffer.slots[self._obs_index]
       self.replay_frame = self._replay_raw[self._obs_index]
@@ -440,6 +440,7 @@ class MultiprocessSimEnvironment:
     self.outcome = self._outcome_buffer[self._obs_index]
     self.assignments = self._assignment_buffer[self._obs_index]
     self.team_pass_data = self._team_pass_buffer[self._obs_index]
+    self.team_hold_data = self._team_hold_buffer[self._obs_index]
     if self._replay_raw is not None:
       self.replay_inputs = self._replay_buffer.slots[self._obs_index]
       self.replay_frame = self._replay_raw[self._obs_index]
@@ -496,20 +497,15 @@ def _worker_main(
     batch_size: int,
     total_envs: int,
     group: Group,
-    stocks: int,
     endgame_bank,
     controller_nerfs,
-    combo_practice,
-    adjudicate_timeouts,
-    combo_defender_policy,
-    combo_defender_characters,
-    combo_attacker_characters,
-    combo_attacker_max_percent,
-    combo_defender_high_percent_probability,
-    combo_practice_trace_dir,
+    scenario_trace_dir,
     replay_enabled,
     action_delay: int,
     collect_combat_stats: bool,
+    collect_team_holds: bool,
+    stop_after_game: bool,
+    inactivity_frames: int,
     matchmaking,
     players: tp.Sequence[sim_env.PlayerConfigs],
     stages: tp.Sequence[melee.Stage],
@@ -524,6 +520,8 @@ def _worker_main(
     obs_written_events: list[Event],
     action_written_events: list[Event],
     stop_event: Event,
+    finish_event: Event,
+    finish_ack: Event,
     completed_queue: mp.Queue,
     completed_counts,
     error_queue: mp.Queue,
@@ -551,6 +549,7 @@ def _worker_main(
     outcome_slots = misc_attacher.array(
         (env_runahead, obs_buffer.slots[0].needs_reset.size), sim_env.OUTCOME_DTYPE)
     team_pass_slots = misc_attacher.array((env_runahead, total_envs, 2), np.uint32)
+    team_hold_slots = misc_attacher.array((env_runahead, total_envs, *team_holds.SHAPE), np.uint32)
     assignment_slots = misc_attacher.array(
         (env_runahead, obs_buffer.slots[0].needs_reset.size), ASSIGNMENT_DTYPE)
     replay_slots = None
@@ -568,18 +567,15 @@ def _worker_main(
         fake=fake,
         # Seed matches by global env index so sharding doesn't change games.
         seed_offset=seed_offset,
-        stocks=stocks,
+        scenario=group.scenario,
         endgame_bank=endgame_bank,
         controller_nerfs=controller_nerfs,
-        combo_practice=combo_practice,
-        adjudicate_timeouts=adjudicate_timeouts,
-        combo_defender_characters=combo_defender_characters,
-        combo_attacker_characters=combo_attacker_characters,
-        combo_attacker_max_percent=combo_attacker_max_percent,
-        combo_defender_high_percent_probability=combo_defender_high_percent_probability,
-        combo_practice_trace_dir=combo_practice_trace_dir,
+        scenario_trace_dir=scenario_trace_dir,
         action_delay=action_delay,
         collect_combat_stats=collect_combat_stats,
+        collect_team_holds=collect_team_holds,
+        stop_after_game=stop_after_game,
+        inactivity_frames=inactivity_frames,
         matchmaking=matchmaking,
     )
     del frame_buffer_length  # don't confuse with env runahead
@@ -615,6 +611,7 @@ def _worker_main(
                             slice(offset - group.start, offset - group.start + batch_size))
       team_pass_slots[index, env_slice, 0] = env.team_passes
       team_pass_slots[index, env_slice, 1] = env.team_pass_frames
+      team_hold_slots[index, env_slice] = env.team_hold_counts
       if replay_slots is not None:
         env.write_replay_inputs(replay_slots[index],
                                 slice(offset - group.start, offset - group.start + batch_size))
@@ -635,17 +632,23 @@ def _worker_main(
           port: slice_map(s, action_buffer.slots[index])
           for port, s in port_slices.items()
       }
-      local_reset = env.advance(controllers)
+      if finish_event.is_set():
+        env.finish_games()
+      else:
+        local_reset = env.advance(controllers)
 
       episode_ids[env_slice] = env.episode_ids
       completed_games = env.pop_completed_games()
       if completed_games:
         for game in completed_games:
           game['env_id'] += offset
-          if combo_defender_policy is not None:
-            game['defender_policy'] = combo_defender_policy
         completed_queue.put(completed_games)
         completed_counts[worker_id] += len(completed_games)
+
+      if finish_event.is_set():
+        finish_ack.set()
+        stop_event.wait()
+        break
 
       index = (index + 1) % env_runahead
   except BaseException:

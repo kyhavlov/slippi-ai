@@ -5,6 +5,20 @@ import jax.numpy as jnp
 import optax
 
 
+
+def with_learning_rate(unit_optimizer, learning_rate):
+  """Apply a live LR to a unit-rate optimizer without changing its state tree.
+
+  The unit optimizer retains any burn-in schedule. Scaling its updates rather
+  than gradients preserves Adam/Muon moments and existing checkpoint layouts.
+  """
+  def update(updates, state, params=None, *, learning_rate=learning_rate):
+    updates, state = unit_optimizer.update(updates, state, params)
+    return jax.tree.map(lambda g: jnp.asarray(learning_rate, g.dtype) * g, updates), state
+
+  return optax.GradientTransformationExtraArgs(unit_optimizer.init, update)
+
+
 def muon(learning_rate):
   """PufferLib Muon for Flax kernels, with FP32 momentum and orthogonalization.
 

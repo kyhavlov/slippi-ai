@@ -17,11 +17,12 @@ import numpy as np
 from slippi_ai import observations, controller_nerfs
 from slippi_ai import eval_lib
 from slippi_ai import data
-from slippi_ai import reward
 from slippi_ai import sim_env
 from slippi_ai import utils
 from slippi_ai.sim_env.observations import OUTCOME_DTYPE, build_trajectory_buffer, trajectory_buffer_from_struct
 from slippi_ai.sim_env.layout import Layout, loss_weights
+from slippi_ai.sim_env import team_holds
+from slippi_ai.sim_env.practice import Metrics as PracticeMetrics
 from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE
 from slippi_ai.controller_heads import SampleOutputs
 from slippi_ai.evaluators import GameOutcome, Port, Timings, Trajectory
@@ -74,37 +75,21 @@ class JaxSimRolloutWorker:
       max_game_frames: int = 28800,
       agent_indices: tp.Mapping[int, np.ndarray] | None = None,
       stocks: int | tp.Sequence[int] = 4,
-      endgame_capacity: int = 0,
-      endgame_warmup: int = 128,
+      layout: Layout | None = None,
       collect_combat_stats: bool = False,
       matchmaking=None,
-      combo_practice=False,
-      combo_frozen_defender_envs=0,
-      combo_practice_envs=None,
-      adjudicate_timeouts=False,
-      combo_defender_characters=None,
-      combo_attacker_characters=None,
-      combo_attacker_max_percent=0,
-      combo_defender_high_percent_probability=0,
-      combo_defender_nerfs=None,
-      combo_practice_log_dir=None,
+      scenario_log_dir=None,
   ):
     self._num_envs = num_envs
     initial_kwargs = dolphin_kwargs if isinstance(dolphin_kwargs, dict) else dolphin_kwargs[0]
     self.ports = tuple(sorted(initial_kwargs['players']))
     if self.ports not in ((1, 2), (1, 2, 3), (1, 2, 3, 4)):
       raise ValueError('Sim rollout requires two, three, or four player ports.')
-    self._num_players = self._num_envs * len(self.ports)
     self._rollout_length = rollout_length
     self._per_agent_outputs = per_agent_outputs
     self._copy_data = copy_data
     self._keep_agent_outputs_on_device = keep_agent_outputs_on_device
-    self.matchmaking = matchmaking
 
-    self._batch_slice_by_port = {
-        port: slice(i * self._num_envs, (i + 1) * self._num_envs)
-        for i, port in enumerate(self.ports)
-    }
     if isinstance(dolphin_kwargs, dict):
       dolphin_kwargs = [dolphin_kwargs.copy() for _ in range(self._num_envs)]
     elif self._num_envs != len(dolphin_kwargs):
@@ -115,24 +100,33 @@ class JaxSimRolloutWorker:
       dolphin_kwargs = list(dolphin_kwargs)
 
 
-    self.layout = Layout([kwargs['players'] for kwargs in dolphin_kwargs],
-                         combo_practice=combo_practice,
-                         combo_frozen_defender_envs=combo_frozen_defender_envs,
-                         combo_practice_envs=combo_practice_envs)
+    self.layout = layout or Layout.from_players([kwargs['players'] for kwargs in dolphin_kwargs], stocks)
+    self.layout.validate_players([kwargs['players'] for kwargs in dolphin_kwargs])
+    self.matchmaking = ({g.name: matchmaking for g in self.layout.groups} if matchmaking is not None
+                        and not isinstance(matchmaking, dict) else dict(matchmaking or {}))
+    if self.matchmaking and set(self.matchmaking) != {g.name for g in self.layout.groups}:
+      raise ValueError('Matchmaking must describe every scenario')
+    self._name_catalog = tuple(dict.fromkeys(n for config in self.matchmaking.values() for n in config.names))
+    for name, config in self.matchmaking.items():
+      self.matchmaking[name] = dataclasses.replace(config, names=self._name_catalog,
+          allowed=tuple(tuple(tuple(self._name_catalog.index(config.names[n]) for n in ns)
+                              for ns in group) for group in config.allowed))
     stages = []
     for group in self.layout.groups:
       pool = sim_env.SUPPORTED_STAGES if group.num_players == 2 else sim_env.DOUBLES_STAGES
       for index, kwargs in enumerate(dolphin_kwargs[group.start:group.stop]):
-        stage = kwargs['stage']
+        stage = (melee.Stage(group.scenario.stages[index % len(group.scenario.stages)])
+                 if group.scenario.stages else kwargs['stage'])
         if stage == melee.Stage.RANDOM_STAGE:
           stage = pool[index % len(pool)]
         if group.num_players > 2 and stage == melee.Stage.FOUNTAIN_OF_DREAMS:
           raise ValueError('Fountain of Dreams is only available for 1v1 environments')
         stages.append(stage)
-    combo_envs = np.zeros(num_envs, bool)
+    defender_nerfs = [None] * num_envs
     for group in self.layout.groups:
-      if group.name.startswith('combo'):
-        combo_envs[group.start:group.stop] = True
+      practice = group.scenario.combo or group.scenario.edgeguard
+      if practice is not None:
+        defender_nerfs[group.start:group.stop] = [practice.defender_nerfs] * group.num_envs
     self._num_players = self.layout.num_players
     self._flat_actions = agent_indices is not None
     if len(self.layout.groups) > 1 and (not self._flat_actions or not async_envs):
@@ -157,7 +151,7 @@ class JaxSimRolloutWorker:
         ports = (ports,)
 
       for port in ports:
-        if port not in self.ports:
+        if not self._flat_actions and port not in self.ports:
           raise ValueError(f'Invalid port {port} in agent_kwargs, expected one of {self.ports}')
         if port in given_ports:
           raise ValueError(f'Multiple entries for port {port} in agent_kwargs')
@@ -202,21 +196,23 @@ class JaxSimRolloutWorker:
       execution_config = controller_nerfs.config_from_checkpoint(kwargs['state']['config'])
       for row in np.arange(self._num_players)[env_slice]:
         port = int(execution_ports[row])
-        config = (dataclasses.replace(execution_config, enabled=combo_defender_nerfs)
-                  if combo_envs[self.layout.env_indices[row]] and port == 1
-                  and combo_defender_nerfs is not None
-                  else execution_config)
+        override = defender_nerfs[self.layout.env_indices[row]] if port == 1 else None
+        config = (dataclasses.replace(execution_config, enabled=override)
+                  if override is not None else execution_config)
         execution_configs[self.layout.env_indices[row]][port] = config
 
       name_lookup = None
-      if matchmaking is not None:
+      if self.matchmaking:
         name_map = kwargs['state']['name_map']
         name_lookup = np.array([eval_lib.get_name_code(kwargs['state'], name)
-                               if name in name_map else -1 for name in matchmaking.names], np.int32)
-        for team in np.unique(self.layout.teams[env_slice]):
-          required = {n for names in matchmaking.allowed[int(team)] for n in names}
-          if any(name_lookup[n] < 0 for n in required):
-            raise ValueError('Character/name allowlist references a name absent from the checkpoint')
+                               if name in name_map else -1 for name in self._name_catalog], np.int32)
+        rows = np.arange(self._num_players)[env_slice]
+        for group in self.layout.groups:
+          selected = rows[(rows >= group.player_slice.start) & (rows < group.player_slice.stop)]
+          for port in np.unique(execution_ports[selected]):
+            allowed = self.matchmaking[group.name].for_port(int(port) - 1, group.num_players)
+            if any(name_lookup[n] < 0 for names in allowed for n in names):
+              raise ValueError('Character/name allowlist references a name absent from the checkpoint')
       self._agents.append(AgentInfo(
           agent=agent,
           ports=ports,
@@ -270,37 +266,40 @@ class JaxSimRolloutWorker:
         num_envs=self._num_envs,
         players=[kwargs['players'] for kwargs in dolphin_kwargs],
         stage=stages,
-        max_frame_id=(
-            -1 if dolphin_kwargs_0['infinite_time'] else max_game_frames - 123),
+        max_frame_id=(-1 if dolphin_kwargs_0['infinite_time'] else max_game_frames),
         fake=use_fake_envs,
         frame_buffer_length=max(16, self._env_runahead + 2),
         runahead=self._env_runahead,
         seed_offset=seed,
-        stocks=stocks,
         collect_combat_stats=collect_combat_stats,
-        matchmaking=matchmaking,
+        collect_team_holds=True,
         controller_nerfs=execution_configs,
-        combo_practice=combo_practice,
-        adjudicate_timeouts=adjudicate_timeouts,
-        combo_defender_characters=combo_defender_characters,
-        combo_attacker_characters=combo_attacker_characters,
-        combo_attacker_max_percent=combo_attacker_max_percent,
-        combo_defender_high_percent_probability=combo_defender_high_percent_probability,
-        combo_practice_trace_dir=(None if not combo_practice_log_dir else
-                                  str(Path(combo_practice_log_dir) / 'traces')),
     )
-    self._practice_metrics = None
     if async_envs:
-      self._env_kwargs['combo_frozen_defender_envs'] = combo_frozen_defender_envs
-      self._env_kwargs['combo_practice_envs'] = combo_practice_envs
-    elif combo_frozen_defender_envs:
-      raise ValueError('Frozen combo defenders require async environments')
-    if combo_practice:
-      from slippi_ai.sim_env.combo_practice import Metrics
-      self._practice_metrics = Metrics(combo_practice_log_dir)
+      self._env_kwargs.update(layout=self.layout, matchmaking=self.matchmaking or None,
+                              scenario_trace_dir=scenario_log_dir)
+    else:
+      scenario = self.layout.groups[0].scenario
+      self._env_kwargs.update(scenario=scenario, matchmaking=self.matchmaking.get(scenario.name),
+          scenario_trace_dir=(None if scenario_log_dir is None else
+                              str(Path(scenario_log_dir) / scenario.name / 'traces')))
+    self._combo_metrics = (PracticeMetrics() if any(
+        g.scenario.type == 'combo' for g in self.layout.groups) else None)
+    self._edgeguard_metrics = (PracticeMetrics(edgeguard=True) if any(
+        g.scenario.edgeguard is not None for g in self.layout.groups) else None)
+    # Team saves: the recoverer is the "defender", so ko_rate is the failure rate.
+    self._team_save_metrics = (PracticeMetrics() if any(
+        g.scenario.team_save is not None for g in self.layout.groups) else None)
+    self._hold_metrics = team_holds.Metrics()
+    self._scenario_metrics = {}
+    for group in self.layout.groups:
+      directory = None if scenario_log_dir is None else Path(scenario_log_dir) / group.name
+      metrics = group.scenario.make_metrics(directory)
+      if metrics is not None:
+        self._scenario_metrics[group.name] = metrics
 
     self._replay_history = None
-    if endgame_capacity or combo_practice:
+    if self.layout.uses_replay:
       if not async_envs or use_fake_envs or not per_agent_outputs:
         raise ValueError('Fresh practice and endgame replay require real async sim envs and per-agent outputs')
       if any(info.agent._batch_steps == 0 for info in self._agents):
@@ -309,10 +308,10 @@ class JaxSimRolloutWorker:
       if len(delays) != 1:
         raise ValueError('Endgame agents must have the same action delay')
       delay = delays.pop()
-      if endgame_capacity and endgame_warmup < delay:
+      if any(g.scenario.capture is not None and g.scenario.capture.warmup < delay
+             for g in self.layout.groups):
         raise ValueError('Endgame warmup must cover action delay')
-      self._env_kwargs.update(endgame_capacity=endgame_capacity,
-                              endgame_warmup=endgame_warmup, action_delay=delay)
+      self._env_kwargs['action_delay'] = delay
       from slippi_ai.sim_env.endgames import REPLAY_DTYPE, replay_inputs
       self._replay_raw = np.empty((rollout_length + 1, self._num_players), REPLAY_DTYPE)
       self._replay_history = trajectory_buffer_from_struct(replay_inputs(self._replay_raw))
@@ -321,7 +320,6 @@ class JaxSimRolloutWorker:
       self._seed_buffers = [info.agent.embed_controller.dummy((len(info.agent.name_code),))
                             for info in self._agents]
     self._build_env()
-    self._needs_reset = np.ones(self._num_envs, dtype=np.bool_)
     # TODO: consider per-agent buffers to avoid some extra slicing
     self._state_buffer = build_trajectory_buffer(
         sim_env.GameBatch,
@@ -329,6 +327,7 @@ class JaxSimRolloutWorker:
         rollout_length=self._rollout_length + 1)
     self._team_passes = np.empty((rollout_length + 1, self._num_envs), np.uint32)
     self._team_pass_frames = np.empty_like(self._team_passes)
+    self._team_hold_counts = np.empty((rollout_length + 1, self._num_envs, *team_holds.SHAPE), np.uint32)
     self._reward_data = np.empty((self._rollout_length + 1, self._num_players),
                                  native_reward.FRAME_DTYPE)
     self._outcomes = np.empty((self._rollout_length + 1, self._num_players),
@@ -461,6 +460,7 @@ class JaxSimRolloutWorker:
       np.copyto(self._assignments[t], self._env.assignments)
       self._team_passes[t] = self._env.team_pass_data[:, 0]
       self._team_pass_frames[t] = self._env.team_pass_data[:, 1]
+      self._team_hold_counts[t] = self._env.team_hold_data
       for info in self._agents:
         names = info.agent.name_code
         if info.name_lookup is not None:
@@ -537,13 +537,13 @@ class JaxSimRolloutWorker:
             state_buffer.slots[num_steps].game, filtered, info.env_slice)
 
     build_start = time.perf_counter()
-    rewards = reward.ko_diff(state_buffer.time_major.game)
 
     # Record the delayed actions.
     assert len(self._prev_agent_outputs) == 1 + self._env_runahead
     remaining_actions = list(self._prev_agent_outputs)[1:]
 
     trajectories: dict[Port, Trajectory] = {}
+    scenario_ids = np.broadcast_to(self.layout.scenario_ids, (num_steps + 1, self._num_players))
     for i, agent_info in enumerate(self._agents):
       initial_state = initial_states[i]
       agent = agent_info.agent
@@ -563,7 +563,11 @@ class JaxSimRolloutWorker:
       delayed_actions.extend(agent_info.agent.peek_n(num_left))
 
       if self._per_agent_outputs:
-        if self._copy_data:
+        if isinstance(env_slice, np.ndarray):
+          # Gather in time-major order; advanced indexing creates a transposed
+          # copy that reward calculation and device transfer must repack.
+          slice_trajectory = lambda x: np.take(x, env_slice, axis=1)
+        elif self._copy_data:
           slice_trajectory = lambda x: x[:, env_slice].copy()
         else:
           slice_trajectory = lambda x: x[:, env_slice]
@@ -572,11 +576,12 @@ class JaxSimRolloutWorker:
             states=encode_game(states.game),
             name=slice_trajectory(self._names),
             actions=actions,
-            rewards=rewards[:, env_slice].astype(np.float32),
+            rewards=(),
             is_resetting=states.needs_reset,
             initial_state=initial_state,
             delayed_actions=delayed_actions,
             reward_data=slice_trajectory(self._reward_data),
+            scenario_id=slice_trajectory(scenario_ids),
             outcome=GameOutcome(*(slice_trajectory(self._outcomes[name])
                                   for name in GameOutcome._fields)),
         )
@@ -595,7 +600,7 @@ class JaxSimRolloutWorker:
                 actions.controller_state, recorded, replay.previous_forced))
         if self._flat_actions or self._replay_history is not None:
           trajectory = trajectory._replace(loss_weights=loss_weights(
-              trajectory, self.layout, env_slice, agent.delay, warmup))
+              trajectory, agent.delay, warmup))
         trajectories[agent_info.ports[0]] = trajectory
       else:
         for port, env_to_port_slice, agent_to_port_slice in zip(
@@ -611,11 +616,12 @@ class JaxSimRolloutWorker:
               states=encode_game(states.game),
               name=slice_trajectory(self._names),
               actions=slice_map((slice(None), agent_to_port_slice), actions),
-              rewards=rewards[:, env_to_port_slice].astype(np.float32),
+              rewards=(),
               is_resetting=states.needs_reset,
               initial_state=slice_map(agent_to_port_slice, initial_state),
               delayed_actions=slice_map(agent_to_port_slice, delayed_actions),
               reward_data=slice_trajectory(self._reward_data),
+              scenario_id=slice_trajectory(scenario_ids),
               outcome=GameOutcome(*(slice_trajectory(self._outcomes[name])
                                     for name in GameOutcome._fields)),
           )
@@ -638,6 +644,7 @@ class JaxSimRolloutWorker:
           warmup_fraction=warm / (num_steps * group.num_envs))
       passes = int(self._team_passes[1:, group.start:group.stop].sum())
       pass_frames = int(self._team_pass_frames[1:, group.start:group.stop].sum())
+      self._hold_metrics.record(group, self._team_hold_counts[1:, group.start:group.stop].sum(axis=(0, 1), dtype=np.uint64))
       mode_stats[group.name].update(team_passes=passes, team_pass_frames=pass_frames,
           team_passes_per_minute=3600 * passes / max(pass_frames, 1))
       # One perspective per physical game avoids counting doubles events four times.
@@ -655,7 +662,7 @@ class JaxSimRolloutWorker:
       rest_wakes += np.sum(packet['players']['rest_wakes'][1:] * eligible[..., None])
       eligible_frames += np.sum(eligible)
     assignment_stats = {}
-    if self.matchmaking is not None:
+    if self.matchmaking:
       changed = self._assignments[1:] != self._assignments[:-1]
       if np.any(changed & ~state_buffer.time_major.needs_reset[1:]):
         raise RuntimeError('Character/name assignment changed without an episode reset')
@@ -664,18 +671,27 @@ class JaxSimRolloutWorker:
         mode = group.name
         assigned = self._assignments[:-1, group.player_slice]
         group_stats = {}
-        for index, character in enumerate(self.matchmaking.characters):
-          for name in sorted({n for team in self.matchmaking.allowed for n in team[index]}):
+        config = self.matchmaking[group.name]
+        for index, character in enumerate(config.characters):
+          for name in sorted({n for rules in config.allowed for n in rules[index]}):
             selected = (assigned['character'] == character) & (assigned['name'] == name)
-            label = f'{melee.Character(character).name.lower()}/{self.matchmaking.names[name]}'
+            label = f'{melee.Character(character).name.lower()}/{config.names[name]}'
             group_stats[label] = dict(frames=int(selected.sum()), fraction=float(selected.mean()))
         assignment_stats[mode] = group_stats
-    bank = getattr(self._env, 'endgame_bank', None)
+    banks = getattr(self._env, 'endgame_banks', {})
     completed = self._env.pop_completed_games()
-    practice_stats = {} if self._practice_metrics is None else self._practice_metrics.record(
-        [game for game in completed if game['mode'] == 'combo_practice'])
+    scenario_stats = {name: metrics.record([game for game in completed if game['scenario'] == name])
+                      for name, metrics in self._scenario_metrics.items()}
+    combo_stats = ({} if self._combo_metrics is None else self._combo_metrics.record(
+        [game for game in completed if game.get('mode') == 'combo_practice']))
+    if self._edgeguard_metrics is not None:
+      self._edgeguard_metrics.record([game for game in completed if game.get('mode') == 'edgeguard'])
+    if self._team_save_metrics is not None:
+      self._team_save_metrics.record([game for game in completed if game.get('mode') == 'team_save'])
     return trajectories, {
         'modes': mode_stats,
+        'combo_practice': combo_stats,
+        'team_holds': self._hold_metrics.counters(),
         'reward': dict(
             damage_per_game_frame=float(damage / max(eligible_frames, 1)),
             handoff_damage_per_game_frame=float(handoff_damage / max(eligible_frames, 1)),
@@ -684,8 +700,8 @@ class JaxSimRolloutWorker:
             offstage_teammate_hits_per_minute=float(3600 * offstage_teammate_hits / max(eligible_frames, 1)),
             rest_wake_damage_per_game_frame=float(rest_wake_damage / max(eligible_frames, 1)),
             rest_wakes_per_minute=float(3600 * rest_wakes / max(eligible_frames, 1))),
-        'endgames': {} if bank is None else bank.stats(),
-        'combo_practice': practice_stats,
+        'endgames': {name: bank.stats() for name, bank in banks.items()},
+        'scenarios': scenario_stats,
         'matchmaking': assignment_stats,
         'live_env_fraction': 1 - warm_frames / (num_steps * self._num_envs),
         'timing': timing,
@@ -705,8 +721,32 @@ class JaxSimRolloutWorker:
     else:
       self._env = sim_env.AsyncSimBatchedEnvironment(**self._env_kwargs)
 
-  def combo_practice_summary(self):
-    return self._practice_metrics.summary()
+  def team_hold_summary(self):
+    return self._hold_metrics.summary()
 
-  def combo_practice_interval(self):
-    return self._practice_metrics.flush()
+  def team_hold_interval(self):
+    return self._hold_metrics.flush()
+
+  def combo_summary(self):
+    return {} if self._combo_metrics is None else self._combo_metrics.summary()
+
+  def combo_interval(self):
+    return {} if self._combo_metrics is None else self._combo_metrics.flush()
+
+  def edgeguard_summary(self):
+    return {} if self._edgeguard_metrics is None else self._edgeguard_metrics.summary()
+
+  def edgeguard_interval(self):
+    return {} if self._edgeguard_metrics is None else self._edgeguard_metrics.flush()
+
+  def team_save_summary(self):
+    return {} if self._team_save_metrics is None else self._team_save_metrics.summary()
+
+  def team_save_interval(self):
+    return {} if self._team_save_metrics is None else self._team_save_metrics.flush()
+
+  def scenario_summary(self):
+    return {name: metrics.summary() for name, metrics in self._scenario_metrics.items()}
+
+  def scenario_interval(self):
+    return {name: metrics.flush() for name, metrics in self._scenario_metrics.items()}

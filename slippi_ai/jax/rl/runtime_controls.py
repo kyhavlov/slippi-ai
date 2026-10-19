@@ -9,7 +9,8 @@ from absl import logging
 
 REWARD_NAMES = ('damage_ratio', 'ledge_grab_penalty', 'approaching_factor',
                 'stalling_penalty', 'zelda_penalty', 'teammate_hit_discount')
-NAMES = ('kl_teacher_weight', 'reward_halflife', 'shaping_scale') + REWARD_NAMES
+NAMES = ('kl_teacher_weight', 'reward_halflife') + REWARD_NAMES + (
+    'learning_rate', 'value_learning_rate')
 
 
 def validate(settings):
@@ -36,7 +37,8 @@ def validate(settings):
 class Controls:
   def __init__(self, path, settings=None):
     self.path = Path(path)
-    self.settings = dict(settings or {})
+    # Restore only controls still supported by this version.
+    self.settings = {name: value for name, value in (settings or {}).items() if name in NAMES}
     validate(self.settings)
     self._stamp = None
 

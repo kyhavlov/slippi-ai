@@ -4,6 +4,9 @@ set -euo pipefail
 : "${MSL_ROOT:=$HOME/git/melee-sim-light-decomp}"
 : "${DTYPE:=fp16}"
 : "${TAG:=decomp_${DTYPE}_full_teams}"
+if [[ -z "${SCENARIOS:-}" ]]; then
+  SCENARIOS='[{"type":"2v2"}]'
+fi
 export PYTHONPATH=".:$MSL_ROOT"
 export MSL_DATA_DIR="$MSL_ROOT/data"
 export MSL_CORE_LIBRARY="$MSL_ROOT/build/melee_core/python-release/libmelee_core.so"
@@ -22,8 +25,7 @@ exec python scripts/with_discord_priority.py \
   --config.runtime.save_interval=30 \
   --config.actor.use_sim_envs=True \
   --config.dolphin.infinite_time=False \
-  --config.actor.num_players=4 \
-  --config.actor.sim_env_mix="${SIM_ENV_MIX:-}" \
+  --config.actor.scenarios="$SCENARIOS" \
   --config.actor.sim_character_pool="${CHARACTER_POOL:-fox,peach}" \
   --config.actor.num_envs="${NUM_ENVS:-2048}" \
   --config.actor.rollout_length=80 \

@@ -486,6 +486,7 @@ def make_player_embedding(
     with_controller: bool = False,
     with_nana: bool = False,
     legacy_jumps_left: bool = True,
+    with_ledge_limit: bool = False,
 ) -> StructEmbedding[Player]:
   base_embedding = _base_player_embedding(
       xy_scale=xy_scale,
@@ -505,6 +506,9 @@ def make_player_embedding(
     embed_nana = _make_nana_embedding(base_embedding, shield_scale)
     embedding.append(('nana', embed_nana))
 
+  if with_ledge_limit:
+    embedding.extend([('ledge_remaining', FloatEmbedding('ledge_remaining', lower=0., upper=1.)),
+                      ('ledge_exceeded', embed_bool)])
   return ordered_struct_embedding("player", embedding, Player)
 
 @dataclasses.dataclass
@@ -518,6 +522,7 @@ class PlayerConfig:
   with_controller: bool = False
   with_nana: bool = False
   legacy_jumps_left: bool = True
+  with_ledge_limit: bool = False
 
 # future proof in case we want to play on wacky stages
 # embed_stage = EnumEmbedding(enums.Stage, size=64, dtype=np.uint8)
@@ -580,6 +585,7 @@ def make_game_embedding(
     num_players: int = 4,
     with_randall_phase: bool = True,
     with_randall_xy: bool = False,
+    with_match_time: bool = False,
     items_config: ItemsConfig = ItemsConfig(),
 ):
   if num_players not in (2, 4):
@@ -625,6 +631,8 @@ def make_game_embedding(
     )
     embedding_fields.append(('items', embed_items))
 
+  if with_match_time:
+    embedding_fields.append(('match_time', FloatEmbedding('match_time', lower=-1., upper=1.)))
   return ordered_struct_embedding("game", embedding_fields, Game)
 
 # don't use opponent's controller
@@ -702,6 +710,7 @@ class EmbedConfig:
   controller: ControllerConfig = utils.field(ControllerConfig)
   with_randall_phase: bool = True
   with_randall_xy: bool = False
+  with_match_time: bool = False
   items: ItemsConfig = utils.field(ItemsConfig)
 
 NAME_DTYPE = np.int32

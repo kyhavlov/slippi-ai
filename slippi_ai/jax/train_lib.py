@@ -20,6 +20,7 @@ class ValueFunctionConfig:
   opponent_pooling: opponent_pooling_lib.OpponentPoolingConfig = _field(
       opponent_pooling_lib.OpponentPoolingConfig)
   win_probability: bool = False
+  combo_context: bool = False
 
 
 @dataclasses.dataclass
@@ -44,6 +45,7 @@ def value_function_from_config(
       embed_config=config.embed,
       opponent_pooling_config=vf_config.opponent_pooling,
       win_probability=vf_config.win_probability,
+      combo_context=vf_config.combo_context,
   )
 
 

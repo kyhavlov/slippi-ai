@@ -15,6 +15,14 @@ from slippi_ai.jax.networks import RecurrentState
 Array = jax.Array
 
 
+def combo_context_mask(scenario_ids, combo_scenarios, outcome):
+  """Extra practice rewards end at a cut; bootstrap the ordinary game there."""
+  if not combo_scenarios or isinstance(scenario_ids, tuple) or not outcome:
+    raise ValueError('Combo critic context requires scenario IDs and outcomes')
+  return (jnp.asarray(combo_scenarios, bool)[scenario_ids]
+          & ~outcome.truncated & ~outcome.terminal)
+
+
 class ValueOutputs(tp.NamedTuple):
   returns: Array  # [T, B]
   advantages: Array  # [T, B]
@@ -53,6 +61,7 @@ class ValueFunction(nnx.Module):
       embed_config: embed.EmbedConfig,
       opponent_pooling_config: opponent_pooling.OpponentPoolingConfig | None = None,
       win_probability: bool = False,
+      combo_context: bool = False,
   ):
     self.network = networks.build_embed_network(
         rngs=rngs,
@@ -62,6 +71,12 @@ class ValueFunction(nnx.Module):
         opponent_pooling=opponent_pooling_config,
     )
     self.value_head = nnx.Linear(self.network.output_size, 1, rngs=rngs)
+    self.combo_context = combo_context
+    if combo_context:
+      # A context-conditioned correction preserves the existing game value at
+      # initialization and can be disabled at a cut without a second unroll.
+      self.combo_value_head = nnx.Linear(self.network.output_size, 1, rngs=rngs,
+          kernel_init=nnx.initializers.zeros_init())
     if win_probability:
       self.win_head = nnx.Sequential(
           nnx.Linear(self.network.output_size, 128, rngs=rngs),
@@ -70,6 +85,15 @@ class ValueFunction(nnx.Module):
 
   def initial_state(self, batch_size: int, rngs: nnx.Rngs) -> RecurrentState:
     return self.network.initial_state(batch_size, rngs)
+
+  def predict(self, features, combo_context=()):
+    values = jnp.asarray(self.value_head(features).squeeze(-1), jnp.float32)
+    if self.combo_context:
+      if isinstance(combo_context, tuple) or combo_context.shape != values.shape:
+        raise ValueError('Combo critic context must match the prediction shape')
+      correction = jnp.asarray(self.combo_value_head(features).squeeze(-1), jnp.float32)
+      values += jnp.where(combo_context, correction, 0)
+    return values
 
   def loss(
       self,
@@ -80,6 +104,8 @@ class ValueFunction(nnx.Module):
       outcome=(),
       win_config: win_lib.Config | None = None,
       return_predictions: bool = False,
+      combo_context=(),
+      combo_rewards=(),
   ) -> tp.Tuple[ValueOutputs, RecurrentState]:
     """Computes prediction loss on a batch of frames.
 
@@ -98,11 +124,10 @@ class ValueFunction(nnx.Module):
     outputs, final_state = self.network.unroll(
         inputs, frames.is_resetting[:-1], initial_state)
 
-    values = jnp.asarray(jnp.squeeze(self.value_head(outputs), -1), jnp.float32)
+    values = jnp.asarray(self.value_head(outputs).squeeze(-1), jnp.float32)
     last_output, _ = self.network.step_with_reset(
         last_input, frames.is_resetting[-1], final_state)
-    last_value = jnp.asarray(
-        jnp.squeeze(self.value_head(last_output), -1), jnp.float32)
+    last_value = jnp.asarray(self.value_head(last_output).squeeze(-1), jnp.float32)
     discounts = jnp.full_like(rewards, discount)
 
     if discount_on_death is not None:
@@ -115,17 +140,36 @@ class ValueFunction(nnx.Module):
       discounts = jnp.where(respawn_happened, discounts_on_death, discounts)
 
     discounts = jnp.where(frames.is_resetting[1:], 0, discounts)
-    value_targets = combat_returns(
-        rewards=rewards,
+    if self.combo_context:
+      if isinstance(combo_rewards, tuple) or combo_rewards.shape != rewards.shape:
+        raise ValueError('Combo critic requires separate practice reward components')
+      if isinstance(combo_context, tuple) or combo_context.shape != frames.is_resetting.shape:
+        raise ValueError('Combo critic context must match observation frames')
+    base_rewards = rewards - combo_rewards if self.combo_context else rewards
+    base_targets = combat_returns(
+        rewards=base_rewards,
         discounts=discounts,
         values=jnp.concatenate([values, last_value[None]], axis=0),
         outcome=outcome)
-    value_targets = jax.lax.stop_gradient(value_targets)
+    base_targets = jax.lax.stop_gradient(base_targets)
+    base_loss = jnp.square(base_targets - values)
+    value_targets, value_loss = base_targets, base_loss
+    if self.combo_context:
+      features = jnp.concatenate([outputs, last_output[None]], axis=0)
+      bonus_values = jnp.where(combo_context,
+          jnp.asarray(self.combo_value_head(features).squeeze(-1), jnp.float32), 0)
+      bonus_targets = jax.lax.stop_gradient(combat_returns(
+          combo_rewards, discounts, bonus_values, outcome))
+      bonus_loss = jnp.square(bonus_targets - bonus_values[:-1])
+      # Fit the two components separately so practice credit cannot directly
+      # train the ordinary value head toward the larger practice payoff.
+      value_loss += bonus_loss
+      value_targets += bonus_targets
+      values += bonus_values[:-1]
     advantages = value_targets - values
-    value_loss = jnp.square(advantages)
 
     _, value_variance = jax_utils.mean_and_variance(value_targets)
-    uev = value_loss / (value_variance + 1e-8)
+    uev = jnp.square(advantages) / (value_variance + 1e-8)
 
     metrics = {
         # Scalar metrics aren't allowed in shard_map
@@ -139,6 +183,14 @@ class ValueFunction(nnx.Module):
     }
     if return_predictions:
       metrics['_return_predictions'] = values
+    if self.combo_context:
+      active = combo_context[:-1]
+      metrics['combo_context'] = dict(
+          active_fraction=active.astype(jnp.float32),
+          active_loss=jnp.where(active, value_loss, 0),
+          ordinary_loss=jnp.where(active, 0, value_loss),
+          base_loss=base_loss, bonus_loss=bonus_loss,
+          total_prediction_loss=jnp.square(advantages))
 
     if win_config is not None and win_config.enabled:
       if not outcome:

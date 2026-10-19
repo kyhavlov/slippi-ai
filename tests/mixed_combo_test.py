@@ -10,10 +10,12 @@ import jax.numpy as jnp
 import melee
 import numpy as np
 
+from slippi_ai.sim_env.scenarios import Scenario, Combo
+
 from slippi_ai import controller_nerfs, dolphin, sim_env, utils
 from slippi_ai.jax import jax_utils, value_function
 from slippi_ai.jax.rl import learner, run_lib
-from slippi_ai.sim_env.combo_practice import CHARACTERS, verify_trace
+from slippi_ai.sim_env.practice import CHARACTERS, verify_trace
 from slippi_ai.sim_env.jax_rollout import JaxSimRolloutWorker
 from slippi_ai.sim_env.layout import Layout
 from slippi_ai.sim_env.matchmaking import Matchmaking
@@ -28,14 +30,14 @@ ALLOWLIST = ('FOX:Master Player,Cody,Ralph,Dragunov,SHEIK:Darkatma,Tempo,'
 
 class MixedComboTest(unittest.TestCase):
   def test_exact_five_group_partition(self):
-    c = run_lib.ActorConfig(num_envs=2560, async_envs=True, inner_batch_size=64,
+    c = run_lib.config_from_dict({'actor': dict(use_sim_envs=True,
+        num_envs=2560, async_envs=True, inner_batch_size=64,
         sim_env_mix='1v1:4,2v1:11,2v2:5', sim_combo_practice=True,
-        sim_combo_practice_fraction=10/11, sim_combo_frozen_defender_fraction=.5)
-    self.assertEqual(c.sim_combo_envs(), 1280)
-    self.assertEqual(c.sim_training_players(True), 7168)
-    players = [{p: None for p in range(1, count + 1)} for count, n in c.sim_counts() for _ in range(n)]
-    layout = Layout(players, combo_practice=True, combo_practice_envs=c.sim_combo_envs(),
-                    combo_frozen_defender_envs=c.sim_frozen_defender_envs())
+        sim_combo_practice_fraction=10/11, sim_combo_frozen_defender_fraction=.5,
+        sim_endgame_capacity=0)}).actor
+    layout = c.build_layout(train_opponent=True)
+    self.assertEqual(sum(g.num_envs for g in layout.groups if g.scenario.type == 'combo'), 1280)
+    self.assertEqual(len(layout.agent_indices['main']), 7168)
     self.assertEqual([(g.name, g.num_envs) for g in layout.groups],
                      [('1v1', 512), ('combo_frozen', 640), ('combo', 640), ('2v1', 128), ('2v2', 640)])
 
@@ -44,10 +46,15 @@ class MixedComboTest(unittest.TestCase):
                for count in (2, 2, 3, 3, 3, 3, 3, 3, 4, 4)]
     nerfs = [{p: controller_nerfs.Config(enabled=True) for p in ports} for ports in players]
     matchmaking = Matchmaking.build(CHARACTERS, (ALLOWLIST,) * 2, ((), ()))
+    setup = Combo(defenders=CHARACTERS, attackers=CHARACTERS, attacker_max_percent=150,
+                  high_percent_probability=.2)
+    scenarios = [Scenario(type='1v1'),
+                 Scenario(type='combo', name='combo_frozen', policies=('teacher','main','main'), combo=setup),
+                 Scenario(type='combo', policies=('main',)*3, combo=setup),
+                 Scenario(type='2v1'), Scenario(type='2v2')]
+    layout = Layout(scenarios, [2]*5)
     options = dict(frame_buffer_length=16, runahead=2, max_frame_id=50,
-        action_delay=21, matchmaking=matchmaking, combo_attacker_characters=CHARACTERS,
-        combo_defender_characters=CHARACTERS, combo_attacker_max_percent=150,
-        combo_defender_high_percent_probability=.2)
+                   action_delay=21, matchmaking=matchmaking)
     refs = []
     mixed = None
     try:
@@ -55,12 +62,11 @@ class MixedComboTest(unittest.TestCase):
         start = group * 2
         refs.append(sim_env.AsyncSimBatchedEnvironment(num_envs=2,
             players=players[start:start+2], stage=melee.Stage.BATTLEFIELD,
-            stocks=1 if group in (1, 2, 3) else 4, seed_offset=31+start,
-            controller_nerfs=nerfs[start:start+2], combo_practice=group in (1, 2), **options))
+            scenario=scenarios[group], seed_offset=31+start,
+            controller_nerfs=nerfs[start:start+2], **options))
       mixed = sim_env.MultiprocessSimEnvironment(num_envs=10, inner_batch_size=2,
-          players=players, stage=[melee.Stage.BATTLEFIELD]*10, stocks=[4,4,1,1,1,1,1,1,4,4],
-          seed_offset=31, controller_nerfs=nerfs, combo_practice=True,
-          combo_frozen_defender_envs=2, combo_practice_envs=4, **options)
+          players=players, stage=[melee.Stage.BATTLEFIELD]*10, layout=layout,
+          seed_offset=31, controller_nerfs=nerfs, **options)
       controllers = sim_env.neutral_controllers(30)
       for frame in range(260):
         expected = utils.map_nt(lambda *xs: np.concatenate(xs), *[env.pop() for env in refs])
@@ -79,16 +85,18 @@ class MixedComboTest(unittest.TestCase):
         env.stop()
 
   def test_counts_and_exact_worker_partition(self):
-    config = run_lib.ActorConfig(num_envs=2048, async_envs=True, inner_batch_size=64,
+    old = dict(use_sim_envs=True, num_envs=2048, async_envs=True, inner_batch_size=64,
         sim_env_mix='1v1:1,2v1:2,2v2:1', sim_combo_practice=True,
-        sim_combo_frozen_defender_fraction=.5)
-    self.assertEqual(config.sim_frozen_defender_envs(), 512)
-    self.assertEqual(config.sim_training_players(True), 5632)
+        sim_combo_frozen_defender_fraction=.5, sim_endgame_capacity=0)
+    config = run_lib.config_from_dict({'actor': old}).actor
+    layout = config.build_layout(train_opponent=True)
+    self.assertEqual(len(layout.agent_indices['teacher']), 512)
+    self.assertEqual(len(layout.agent_indices['main']), 5632)
     config.num_envs = 2304
-    self.assertEqual(config.sim_training_players(True), 6336)
-    config.sim_combo_frozen_defender_fraction = .3
-    with self.assertRaisesRegex(ValueError, 'whole number of workers'):
-      config.sim_frozen_defender_envs()
+    self.assertEqual(len(config.build_layout(train_opponent=True).agent_indices['main']), 6336)
+    old.update(num_envs=2304, sim_combo_frozen_defender_fraction=.3)
+    with self.assertRaisesRegex(ValueError, 'whole workers'):
+      run_lib.config_from_dict({'actor': old})
 
   def test_learner_never_consumes_or_updates_frozen_actor(self):
     manager = object.__new__(run_lib.LearnerManager)
@@ -124,7 +132,11 @@ class MixedComboTest(unittest.TestCase):
                  state=dict(policy=jax_utils.get_module_state(policy)))
     state = controller_nerfs.configure_training(state, controller_nerfs.Override(enabled=True))
     players = [{p: dolphin.AI() for p in range(1, count + 1)} for count in (2, 2, 3, 3, 3, 3, 4, 4)]
-    layout = Layout(players, combo_practice=True, combo_frozen_defender_envs=2)
+    setup = Combo(defenders=CHARACTERS, attackers=CHARACTERS, attacker_max_percent=150,
+                  high_percent_probability=.2, defender_nerfs=True)
+    layout = Layout([Scenario(type='1v1'),
+        Scenario(type='combo', name='combo_frozen', policies=('teacher','main','main'), combo=setup),
+        Scenario(type='combo', policies=('main',)*3, combo=setup), Scenario(type='2v2')], [2]*4)
     self.assertEqual([g.name for g in layout.groups], ['1v1', 'combo_frozen', 'combo', '2v2'])
     frozen = np.arange(4, 6)
     learning = np.setdiff1d(np.arange(24), frozen)
@@ -140,11 +152,8 @@ class MixedComboTest(unittest.TestCase):
           dolphin_kwargs=[dict(players=p, stage=melee.Stage.RANDOM_STAGE, infinite_time=False)
                           for p in players],
           num_envs=8, rollout_length=80, async_envs=True, inner_batch_size=2,
-          stocks=[4, 4, 1, 1, 1, 1, 4, 4], combo_practice=True,
-          combo_frozen_defender_envs=2, combo_attacker_characters=CHARACTERS,
-          combo_defender_characters=CHARACTERS, combo_attacker_max_percent=150,
-          combo_defender_high_percent_probability=.2, combo_defender_nerfs=True,
-          matchmaking=matchmaking, combo_practice_log_dir=directory, max_game_frames=180)
+          layout=layout,
+          matchmaking=matchmaking, scenario_log_dir=directory, max_game_frames=180)
       self.assertIn(melee.Stage.FOUNTAIN_OF_DREAMS, worker._env_kwargs['stage'][:2])
       self.assertNotIn(melee.Stage.FOUNTAIN_OF_DREAMS, worker._env_kwargs['stage'][2:])
       for ports in worker._env_kwargs['controller_nerfs']:
@@ -152,6 +161,8 @@ class MixedComboTest(unittest.TestCase):
       with worker.run():
         for _ in range(5):
           trajectories, stats = worker.rollout(80)
+          self.assertTrue(trajectories[1].reward_data.flags.c_contiguous)
+          self.assertTrue(trajectories[1].is_resetting.flags.c_contiguous)
           trajectory = learner.update_rewards(trajectories[1], checker._config.reward)
           self.assertEqual(trajectory.is_resetting.shape, (81, 22))
           self.assertEqual(trajectories[2].is_resetting.shape, (81, 2))
@@ -161,10 +172,11 @@ class MixedComboTest(unittest.TestCase):
             if group.num_players > 2:
               self.assertFalse(np.any(trajectory.states.stage[:, columns] ==
                                       melee.Stage.FOUNTAIN_OF_DREAMS.value))
-            policy_weight = trajectory.loss_weights.policy[:, columns].sum()
-            value_weight = trajectory.loss_weights.value[:, columns].sum()
-            self.assertAlmostEqual(float(policy_weight) / (59 * 22), .25, places=6)
-            self.assertAlmostEqual(float(value_weight) / (80 * 22), .25, places=6)
+            for weights in trajectory.loss_weights:
+              positive = weights[weights > 0]
+              selected = weights[:, columns]
+              np.testing.assert_array_equal(selected[selected > 0],
+                                            np.full(np.count_nonzero(selected), positive[0]))
             if group.num_players != 3:
               self.assertFalse(trajectory.policy_seed_mask[:, columns].any())
           combo_columns = np.flatnonzero((learning >= 4) & (learning < 16))
@@ -184,10 +196,11 @@ class MixedComboTest(unittest.TestCase):
           self.assertTrue(np.isfinite(losses['total_loss']).all())
       self.assertEqual(seen_modes, {'combo_practice', '1v1', '2v2'})
       self.assertEqual(defender_policies, {'imitation', 'learning'})
-      attempts = [json.loads(line) for line in (Path(directory) / 'attempts.jsonl').read_text().splitlines()]
+      attempts = [json.loads(line) for path in Path(directory).glob('*/attempts.jsonl')
+                  for line in path.read_text().splitlines()]
       self.assertTrue(all(row['mode'] == 'combo_practice' for row in attempts))
-      traces = sorted((Path(directory) / 'traces').rglob('attempt_*'))
-      self.assertEqual({trace.parent.name for trace in traces}, {'combo_frozen', 'combo'})
+      traces = sorted(Path(directory).glob('*/traces/attempt_*'))
+      self.assertEqual({trace.parent.parent.name for trace in traces}, {'combo_frozen', 'combo'})
       for trace in traces:
         verify_trace(trace)
 

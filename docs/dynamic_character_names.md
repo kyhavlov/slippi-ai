@@ -83,9 +83,10 @@ Natural 2v1 starts preserve survivor characters and names through player
 reordering and recurrent warmup. If a survivor changes policy ownership and the
 new policy disallows its original name, it receives an allowed name for its
 character. The endgame bank still samples its retained states uniformly, so
-restored 2v1 character/name frequencies depend on those states. Set
-`config.actor.sim_endgame_capacity=0` when the experiment requires all starts to
-use the fresh-game balancing sampler.
+restored 2v1 character/name frequencies depend on those states. Omit `source`
+from the [2v1 scenario](sim_scenarios.md) when all starts should use the fresh-game
+balancing sampler. Scenario policy roles select the allowed names per physical
+player, including frozen teacher roles.
 
 `actor.matchmaking` logs observed character/name frame counts and fractions per
 mode, plus changed player slots. These are observation counts, including

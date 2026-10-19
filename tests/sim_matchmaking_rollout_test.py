@@ -26,12 +26,13 @@ class MatchmakingRolloutTest(unittest.TestCase):
                  state=dict(policy=jax_utils.get_module_state(policy)))
     checker = learner.Learner(learner.LearnerConfig(learning_rate=0),
         nnx.clone(policy), nnx.clone(policy), value_function.FakeValueFunction())
+    # Keep several reset boundaries inside the 400-step test.
     worker = JaxSimRolloutWorker(
         agent_kwargs={1: dict(state=state, name='Master Player', batch_steps=8)},
         agent_indices={1: np.arange(8)},
         dolphin_kwargs=dict(players={p: dolphin.AI() for p in range(1, 5)},
                             stage=melee.Stage.BATTLEFIELD, infinite_time=False),
-        num_envs=2, rollout_length=80, matchmaking=rules(), max_game_frames=126)
+        num_envs=2, rollout_length=80, matchmaking=rules(), max_game_frames=3)
     previous = None
     changes = wrong_kl = 0
     with worker.run():

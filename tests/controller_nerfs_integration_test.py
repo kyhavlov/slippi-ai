@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import melee
 import numpy as np
 
+from slippi_ai.sim_env.scenarios import Scenario, Capture
+
 from slippi_ai import controller_nerfs as execution
 from slippi_ai import dolphin, sim_env, utils
 from slippi_ai.sim_env.endgames import EndgameBank, ReplayInputs, copy_controller
@@ -103,7 +105,7 @@ class NativeExecutionTest(unittest.TestCase):
     bank = EndgameBank(mp.get_context('spawn'), 1, 32, controller_nerfs=True)
     source = sim_env.SimBatchedEnvironment(num_envs=1,
         players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 5)},
-        stocks=1, endgame_bank=bank, frame_buffer_length=16,
+        scenario=Scenario(type='2v2', name='source', stocks=1, capture=Capture(bank.capacity, bank.prefix)), endgame_bank=bank, frame_buffer_length=16,
         controller_nerfs={p: cfg for p in range(1, 5)})
     receiver = None
     try:
@@ -122,7 +124,7 @@ class NativeExecutionTest(unittest.TestCase):
       self.assertTrue(entry.execution.states['pending'].any())
       receiver = sim_env.SimBatchedEnvironment(num_envs=1,
           players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 4)},
-          stocks=1, endgame_bank=bank, action_delay=3, frame_buffer_length=16,
+          scenario=Scenario(type='2v1', source='source'), endgame_bank=bank, action_delay=3, frame_buffer_length=16,
           controller_nerfs={p: cfg for p in range(1, 4)})
       state = receiver._execution.snapshot(0)
       replay = build_trajectory_buffer(ReplayInputs, 3, 1).slots[0]
@@ -159,7 +161,7 @@ class NativeExecutionTest(unittest.TestCase):
     bank = EndgameBank(mp.get_context('spawn'), 1, 16, controller_nerfs=True)
     source = sim_env.SimBatchedEnvironment(num_envs=1,
         players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 5)},
-        stocks=1, endgame_bank=bank, frame_buffer_length=16,
+        scenario=Scenario(type='2v2', name='source', stocks=1, capture=Capture(bank.capacity, bank.prefix)), endgame_bank=bank, frame_buffer_length=16,
         controller_nerfs={2: execution.Config(enabled=True)})
     receiver = None
     try:
@@ -172,9 +174,9 @@ class NativeExecutionTest(unittest.TestCase):
       self.assertEqual(bank.stats()['admitted'], 1)
       receiver = sim_env.SimBatchedEnvironment(num_envs=1,
           players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 4)},
-          stocks=1, endgame_bank=bank, action_delay=3, frame_buffer_length=16)
+          scenario=Scenario(type='2v1', source='source'), endgame_bank=bank, action_delay=3, frame_buffer_length=16)
       self.assertIsNone(receiver._execution)
-      self.assertIs(receiver._receiver.requests, receiver._receiver.controllers)
+      self.assertIs(receiver._scenario.receiver.requests, receiver._scenario.receiver.controllers)
       np.testing.assert_array_equal(source._env.current_frame, receiver._env.current_frame)
     finally:
       if receiver is not None:

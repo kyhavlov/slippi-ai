@@ -7,12 +7,15 @@ import jax.numpy as jnp
 import melee
 import melee_sim
 import numpy as np
-from melee_sim import reward as native_reward
+
+from slippi_ai.sim_env.scenarios import Scenario, Combo
+from slippi_ai.sim_env.layout import Layout
+from melee_sim import reward as native_reward, scenarios as native_scenarios
 
 from slippi_ai import controller_nerfs, dolphin, sim_env, utils
 from slippi_ai.evaluators import GameOutcome
 from slippi_ai.jax.value_function import combat_returns
-from slippi_ai.sim_env.combo_practice import CHARACTERS, Metrics, Practice, verify_trace
+from slippi_ai.sim_env.practice import CHARACTERS, Metrics, verify_trace
 from slippi_ai.sim_env.matchmaking import Matchmaking, Matchmaker
 from slippi_ai.sim_env.observations import OUTCOME_DTYPE
 
@@ -22,14 +25,38 @@ NERFS = {p: controller_nerfs.Config(enabled=True) for p in PLAYERS}
 
 
 class ComboPracticeTest(unittest.TestCase):
+  def sampler(self, num_envs, seed, defender_characters=CHARACTERS, attacker_characters=None,
+              attacker_max_percent=0, defender_high_percent_probability=0):
+    config = Combo(defenders=tuple(defender_characters), attackers=tuple(attacker_characters or ()),
+                   attacker_max_percent=attacker_max_percent,
+                   high_percent_probability=defender_high_percent_probability)
+    if attacker_characters is not None and not attacker_characters:
+      raise ValueError('Explicit attacker pool must not be empty')
+    env = melee_sim.EnvBatch(num_envs, num_players=3)
+    self.addCleanup(env.close)
+    env.configure_match(players=tuple(melee_sim.PlayerConfig(character=c, team_id=t)
+        for c, t in zip((1, 1, 7), (0, 1, 1))), is_teams=True, stocks=1)
+    native_scenarios.configure(env, kind=native_scenarios.COMBO, seed=seed,
+        defenders=config.defenders, attackers=config.attackers,
+        attacker_max_percent=attacker_max_percent,
+        high_percent_probability=defender_high_percent_probability)
+    class Sampler:
+      def prepare(self, ids):
+        native_scenarios.prepare(env, ids)
+        self.characters = env.match_config_view['players']['character'][:, :3].copy()
+        self.percents = env.match_config_view['players']['start_percent'][:, :3].copy()
+    sampler = Sampler()
+    sampler.prepare(np.arange(num_envs))
+    return sampler
+
   def test_high_percent_sampling_and_worker_partitions(self):
     options = dict(defender_characters=(7,), attacker_max_percent=150,
                    defender_high_percent_probability=.2)
-    whole = Practice(16, 37, **options)
-    parts = [Practice(8, seed, **options) for seed in (37, 45)]
+    whole = self.sampler(16, 37, **options)
+    parts = [self.sampler(8, seed, **options) for seed in (37, 45)]
     samples = []
     for _ in range(1024):
-      for name in ('characters', 'percents', 'seeds'):
+      for name in ('characters', 'percents'):
         np.testing.assert_array_equal(getattr(whole, name),
             np.concatenate([getattr(part, name) for part in parts]))
       samples.append(whole.percents.copy())
@@ -50,14 +77,14 @@ class ComboPracticeTest(unittest.TestCase):
                     dict(attacker_max_percent=1.5), dict(defender_high_percent_probability=-.1),
                     dict(defender_high_percent_probability=1.1)):
       with self.subTest(options=options), self.assertRaises(ValueError):
-        Practice(1, 0, **options)
+        self.sampler(1, 0, **options)
 
   def test_randomized_rosters_cover_all_triples_and_worker_partitions(self):
-    whole = Practice(16, 37, attacker_characters=CHARACTERS)
-    parts = [Practice(8, seed, attacker_characters=CHARACTERS) for seed in (37, 45)]
+    whole = self.sampler(16, 37, attacker_characters=CHARACTERS)
+    parts = [self.sampler(8, seed, attacker_characters=CHARACTERS) for seed in (37, 45)]
     rosters = []
     for _ in range(1024):
-      for name in ('characters', 'percents', 'seeds'):
+      for name in ('characters', 'percents'):
         np.testing.assert_array_equal(getattr(whole, name),
             np.concatenate([getattr(part, name) for part in parts]))
       rosters.extend(map(tuple, whole.characters.copy()))
@@ -75,13 +102,16 @@ class ComboPracticeTest(unittest.TestCase):
     with tempfile.TemporaryDirectory() as directory:
       metrics = Metrics(directory)
       row = dict(defender=7, attackers=[1, 22], start_percent=0, added_damage=30,
-                 ko=True, ko_direction='top', frames=120, end_reason='ko')
+                 ko=True, ko_direction='top', frames=120, end_reason='ko', defender_policy='opponent')
       recorded = metrics.record([row, dict(row, attackers=[22, 1])])
       expected = {'all', 'defender_policy/imitation', 'defender_policy/learning',
+                  'defender_policy/opponent',
                   *(melee.Character(c).name.lower() for c in CHARACTERS),
                   *(f'{melee.Character(c).name.lower()}/{band}' for c in CHARACTERS
                     for band in ('0', '1-25', '26-50', '51-75', '76-100', '101-125', '126-150'))}
       self.assertEqual(set(recorded), expected)
+      self.assertEqual(recorded['defender_policy/opponent']['attempts'], 2)
+      self.assertEqual(recorded['defender_policy/learning']['attempts'], 0)
       self.assertEqual(set(metrics.summary()), expected)
       self.assertEqual(set(metrics.flush()), expected)
       matchups = json.loads((Path(directory) / 'matchups.json').read_text())
@@ -94,11 +124,11 @@ class ComboPracticeTest(unittest.TestCase):
       self.assertEqual(metrics.summary()['sheik/101-125']['attempts'], 1)
 
   def test_sampling_is_uniform_and_invariant_to_worker_partition(self):
-    whole = Practice(16, 37)
-    parts = [Practice(8, seed) for seed in (37, 45)]
+    whole = self.sampler(16, 37)
+    parts = [self.sampler(8, seed) for seed in (37, 45)]
     characters, percents = [], []
     for _ in range(256):
-      for name in ('characters', 'percents', 'seeds'):
+      for name in ('characters', 'percents'):
         np.testing.assert_array_equal(getattr(whole, name),
             np.concatenate([getattr(part, name) for part in parts]))
       characters.extend(whole.characters[:, 0])
@@ -128,13 +158,13 @@ class ComboPracticeTest(unittest.TestCase):
     np.testing.assert_array_equal(sampler.live_characters.sum(axis=1), 16)
 
   def test_single_defender_preserves_attackers_and_percent_sampling(self):
-    whole = Practice(16, 37, defender_characters=(7,))
-    parts = [Practice(8, seed, defender_characters=(7,)) for seed in (37, 45)]
+    whole = self.sampler(16, 37, defender_characters=(7,))
+    parts = [self.sampler(8, seed, defender_characters=(7,)) for seed in (37, 45)]
     percents = []
     for _ in range(128):
       np.testing.assert_array_equal(whole.characters, np.tile([7, 1, 7], (16, 1)))
       np.testing.assert_array_equal(whole.percents[:, 1:], 0)
-      for name in ('characters', 'percents', 'seeds'):
+      for name in ('characters', 'percents'):
         np.testing.assert_array_equal(getattr(whole, name),
             np.concatenate([getattr(part, name) for part in parts]))
       percents.extend(whole.percents[:, 0])
@@ -149,12 +179,12 @@ class ComboPracticeTest(unittest.TestCase):
   def test_invalid_defender_pool(self):
     for characters in ((), (19,), (1, 19)):
       with self.subTest(characters=characters), self.assertRaises(ValueError):
-        Practice(1, 0, defender_characters=characters)
+        self.sampler(1, 0, defender_characters=characters)
       with self.subTest(attackers=characters), self.assertRaises(ValueError):
-        Practice(1, 0, attacker_characters=characters)
+        self.sampler(1, 0, attacker_characters=characters)
 
   def test_old_commands_are_neutral_for_exactly_the_new_episode_delay(self):
-    env = sim_env.SimBatchedEnvironment(1, PLAYERS, stocks=1, combo_practice=True, action_delay=21)
+    env = sim_env.SimBatchedEnvironment(1, PLAYERS, stocks=1, scenario=Scenario(type='combo'), action_delay=21)
     controls = {p: sim_env.neutral_controllers(1) for p in PLAYERS}
     for control in controls.values():
       control.main_stick.y[:] = 1
@@ -189,14 +219,14 @@ class ComboPracticeTest(unittest.TestCase):
         np.testing.assert_array_equal(ko[:, 0], [2, 2, 0, 8])
 
   def test_practice_end_flags_distinguish_escapes_from_kos_and_elimination(self):
-    env = sim_env.SimBatchedEnvironment(6, PLAYERS, stocks=1, combo_practice=True)
+    env = sim_env.SimBatchedEnvironment(6, PLAYERS, stocks=1, scenario=Scenario(type='combo'))
     output = np.zeros(24, OUTCOME_DTYPE)
     output['result'] = -1
     try:
       # Ground, air, ledge, timeout, defender KO, attacker-team elimination.
-      env._practice.windows[:, 0]['end_reason'] = [2, 3, 5, 4, 1, 0]
       env.last_step_info.terminal['done'] = True
       env.last_step_info.terminal['match_ended'] = [0, 0, 0, 0, 1, 1]
+      env.last_step_info.terminal['truncated'] = [1, 1, 1, 1, 1, 0]
       env._env.current_frame['slots'][4, 0]['stocks'] = 0
       env._env.current_frame['slots'][5, 1:3]['stocks'] = 0
       env.write_outcomes(output, np.zeros(6, bool), slice(1, 7))
@@ -217,8 +247,8 @@ class ComboPracticeTest(unittest.TestCase):
 
   def test_live_resets_terminal_observation_and_trace(self):
     with tempfile.TemporaryDirectory() as directory:
-      env = sim_env.SimBatchedEnvironment(2, PLAYERS, stocks=1, combo_practice=True,
-          controller_nerfs=NERFS, combo_practice_trace_dir=directory)
+      env = sim_env.SimBatchedEnvironment(2, PLAYERS, stocks=1, scenario=Scenario(type='combo'),
+          controller_nerfs=NERFS, scenario_trace_dir=directory)
       controls = {p: sim_env.neutral_controllers(2) for p in PLAYERS}
       output = np.zeros(6, OUTCOME_DTYPE)
       reward_frames = np.zeros((2, 6), native_reward.FRAME_DTYPE)
@@ -246,6 +276,11 @@ class ComboPracticeTest(unittest.TestCase):
         env.stop()
       self.assertGreater(len(completed), 2)
       self.assertTrue(all(row['end_reason'] == 'ground_escape' for row in completed))
+      self.assertTrue(all(row['defender_policy'] == 'opponent' for row in completed))
+      self.assertTrue(all('reached_ledge_region' not in row for row in completed))
+      self.assertEqual(len(list(Path(directory).glob('attempt_*'))), min(8, len(completed)))
+      if len(completed) >= 8:
+        self.assertFalse(env._scenario.practice.traces)
       trace = next(Path(directory).glob('attempt_*'))
       verify_trace(trace)
       with np.load(trace / 'frames.npz', allow_pickle=False) as data, melee_sim.EnvBatch(1, length=512, num_players=3) as replay:
@@ -260,14 +295,13 @@ class ComboPracticeTest(unittest.TestCase):
           np.testing.assert_array_equal(replay.current_frame[0], data['observations'][t + 1])
 
   def test_multiprocess_practice_matches_single_process(self):
+    scenario = Scenario(type='combo', combo=Combo(defenders=CHARACTERS, attackers=CHARACTERS))
     kwargs = dict(num_envs=4, players=[PLAYERS] * 4, stage=[melee.Stage.FINAL_DESTINATION] * 4,
-                  seed_offset=11, stocks=1, combo_practice=True,
-                  combo_defender_characters=CHARACTERS, combo_attacker_characters=CHARACTERS,
-                  controller_nerfs=NERFS)
-    reference = sim_env.AsyncSimBatchedEnvironment(**kwargs)
+                  seed_offset=11, controller_nerfs=NERFS)
+    reference = sim_env.AsyncSimBatchedEnvironment(scenario=scenario, **kwargs)
     parallel = None
     try:
-      parallel = sim_env.MultiprocessSimEnvironment(inner_batch_size=2, **kwargs)
+      parallel = sim_env.MultiprocessSimEnvironment(inner_batch_size=2, layout=Layout([scenario], [4]), **kwargs)
       controls = {p: sim_env.neutral_controllers(4) for p in PLAYERS}
       for _ in range(250):
         utils.map_nt(np.testing.assert_array_equal, reference.pop(), parallel.pop())

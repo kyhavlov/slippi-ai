@@ -8,10 +8,13 @@ import jax.numpy as jnp
 import melee
 import numpy as np
 
+from slippi_ai.sim_env.scenarios import Scenario, Combo
+from slippi_ai.sim_env.layout import Layout
+
 from slippi_ai import controller_nerfs, dolphin, sim_env
 from slippi_ai.jax import jax_utils, value_function
 from slippi_ai.jax.rl import learner
-from slippi_ai.sim_env.combo_practice import CHARACTERS, verify_trace
+from slippi_ai.sim_env.practice import CHARACTERS, verify_trace
 from slippi_ai.sim_env.jax_rollout import JaxSimRolloutWorker
 from slippi_ai.sim_env.matchmaking import Matchmaking
 from tests.imitation_jax_test import tiny_config, make_policy
@@ -47,15 +50,15 @@ class PracticeRolloutTest(unittest.TestCase):
                               stage=melee.Stage.RANDOM_STAGE if shared else melee.Stage.FINAL_DESTINATION,
                               infinite_time=False),
           num_envs=num_envs, rollout_length=80, async_envs=True, inner_batch_size=1,
-          stocks=1, combo_practice=True,
-          combo_attacker_max_percent=150 if shared else 0,
-          combo_defender_high_percent_probability=.2 if shared else 0,
-          combo_defender_nerfs=True if shared else None,
-          combo_defender_characters=CHARACTERS if randomized else (7,),
-          combo_attacker_characters=CHARACTERS if randomized else None,
+          layout=Layout([Scenario(type='combo', combo=Combo(
+              attacker_max_percent=150 if shared else 0,
+              high_percent_probability=.2 if shared else 0,
+              defender_nerfs=True if shared else None,
+              defenders=CHARACTERS if randomized else (7,),
+              attackers=CHARACTERS if randomized else ()))], [num_envs]),
           matchmaking=(Matchmaking.build(CHARACTERS, ('ALL:Master Player,Cody',) * 2, ((), ()))
                        if randomized else None),
-          combo_practice_log_dir=directory, max_game_frames=180)
+          scenario_log_dir=directory, max_game_frames=180)
       if shared:
         self.assertEqual(len(worker._agents), 1)
         self.assertEqual(set(worker._env_kwargs['stage']), set(sim_env.DOUBLES_STAGES))
@@ -78,7 +81,7 @@ class PracticeRolloutTest(unittest.TestCase):
           self.assertLess(float(np.max(np.abs(stats['actor_kl']))), 1e-6)
           self.assertTrue(np.isfinite(stats['total_loss']).all())
       self.assertGreater(resets, 4)
-      traces = sorted((Path(directory) / 'traces').rglob('attempt_*'))
+      traces = sorted(Path(directory).glob('*/traces/attempt_*'))
       self.assertGreaterEqual(len(traces), 2)
       for trace in traces:
         info = verify_trace(trace)

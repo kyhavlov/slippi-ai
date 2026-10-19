@@ -187,18 +187,28 @@ pool. Launch artifacts live in `reports/triage/v21_rewards_20260907/` on trainin
 
 ### Native JAX terminal wins and live controls
 
-`learner.win_reward` adds +weight/-weight once at a resolved team result, with
+`learner.reward.win_reward` adds +weight/-weight once at a resolved team result, with
 full credit to each player including eliminated teammates. A nonzero setting
 also enables timeout adjudication: surviving 2v1 favors the two-player side;
 otherwise compare summed team stocks, lower living-player percent totals,
-and lowest surviving physical port. Practice drops and death-entry KOs are
+and lowest surviving physical port. Unresolved practice drops and death-entry KOs are
 critic-bootstrapped cuts: retain the incoming stock reward, then estimate the
 remaining return from the final observation. They do not also receive a
-terminal win reward. Actual resolved match endings retain terminal rewards
-and zero continuation.
+terminal win reward. Actual resolved match endings take precedence over coincident practice cuts:
+retain terminal rewards (zero for a simultaneous draw) and zero continuation.
 
-`stock_reward_scale` scales only the existing death component. `shaping_scale`
-scales every other dense reward. Neither changes the separate terminal reward.
+`learner.reward.stock_scale` scales only the existing death component. Each dense
+reward uses its own coefficient, and terminal wins use `win_reward`. There is no
+aggregate shaping multiplier. These objective weights are independent of FP16
+loss scaling or advantage normalization.
+
+Native rollouts carry full-precision `reward_data` and leave `Trajectory.rewards`
+empty until the learner invokes MSL's C reward kernel. PPO computes these rewards
+once per trajectory and reuses them across its passes. KO reporting remains a
+separate statistic. Stock scaling and the terminal bonus also run in
+C. [Explicit scenarios](sim_scenarios.md) can override the shared reward
+configuration, selected by scenario ID in that same batched C call. Existing
+live controls update shared defaults; explicit scenario overrides take precedence.
 
 Native JAX RL reads `<experiment>/runtime_controls.json` before each learner
 iteration. A minimal file holding the v51 coefficients is:
@@ -207,8 +217,7 @@ iteration. A minimal file holding the v51 coefficients is:
 {
   "kl_teacher_weight": 0.01,
   "reward_halflife": 16,
-  "damage_ratio": 0.0025,
-  "shaping_scale": 1
+  "damage_ratio": 0.0025
 }
 ```
 
@@ -230,12 +239,43 @@ accepted values or ramps; replace a ramp with a number to hold a value.
 Deleting the file does not clear overrides. Invalid edits are logged and
 rejected as a whole. Accepted settings are logged and saved in checkpoints;
 changing them preserves weights, optimizer state, environments and RNN state.
-Effective KL, discount, shaping scale and supported reward weights appear in
+Effective KL, discount and supported reward weights appear in
 learner metrics. Return-calibration cohorts crossing reward/horizon changes
 contain mixed objectives and should not be treated as fixed-objective accuracy.
 
-The new v50 discount/shaping schedule fields have been removed. Restoring a
-checkpoint that used them requires explicit half-life/shaping live settings.
+Actor `learning_rate` and critic `value_learning_rate` accept the same fixed
+values and absolute policy-update ramps. They are independent: changing only
+`learning_rate` leaves the critic at its configured or previously overridden
+rate, even when the launch config originally defaulted the critic to the actor's
+rate. Zero is allowed; moments and accepted-update counters still advance.
+Actor optimizer burn-in still uses zero LR. Live changes preserve optimizer
+moments and counters and do not require recompilation. Applied rates are logged
+as `learner.ppo_step.<epoch>.grads.learning_rate` and
+`learner.value.grads.learning_rate`. For example, a future actor-only anneal
+could use:
+
+```json
+{
+  "learning_rate": {
+    "start_update": 30001,
+    "end_update": 40001,
+    "from": 0.00001,
+    "to": 0.000005
+  },
+  "value_learning_rate": 0.00001
+}
+```
+
+This example is not installed automatically. LR ramps use the same upcoming
+accepted policy-update clock as KL; a rejected policy update does not advance
+the schedule. Checkpoints retain accepted named controls, so a restored ramp
+continues at its absolute update count. Older optimizer states remain loadable.
+
+The v50 discount/shaping schedule fields and aggregate `shaping_scale` have been
+removed. Restoring a checkpoint with the old discount schedule requires an
+explicit half-life live setting. Saved shaping controls are discarded; remove
+`shaping_scale` from existing `runtime_controls.json` files before using this
+version, since unknown fields are rejected.
 Older KL and damage launch-config schedules remain supported for historical
 runs; live settings take precedence. V51 disables both at launch.
 
@@ -248,6 +288,11 @@ MSE, absolute error, bias and target moments to `return_calibration.jsonl`.
 Artificial cuts and resets discard unfinished forecasts. These completed-game
 statistics are conditional on finishing; they do not measure censored combo
 attempts or playing strength. Forecast queues restart when the process resumes.
+
+Practice terminal calibration also scores the observation immediately before a
+real outcome, aggregated only by attacker/defender. Existing JSONL entries keep
+counts and target moments; W&B receives only mean prediction and MAE per role.
+Artificial cut endpoints are excluded from these terminal summaries.
 
 During critic-only warmup, `runtime.save_every_value_updates` additionally
 retains numbered `value_001000.pkl` checkpoints at the configured interval.

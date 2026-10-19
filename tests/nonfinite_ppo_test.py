@@ -130,7 +130,6 @@ class NonfinitePpoTest(unittest.TestCase):
         live_values=np.full(len(runtime_controls.NAMES), -1.),
     )
     agent.get_reward_config = lambda: learner.Learner.get_reward_config(agent)
-    agent.current_shaping_scale = lambda: 1.
     agent.current_discount = lambda: .99
     return agent
 
@@ -153,7 +152,7 @@ class NonfinitePpoTest(unittest.TestCase):
         self.assertFalse(payload['pre_update_state_available'])
         self.assertEqual(payload['capture_stage'], 'post_update')
         with tempfile.TemporaryDirectory() as folder:
-          run_lib._dump_nonfinite_ppo(folder, payload)
+          run_lib._dump_nonfinite_update(folder, payload)
           files = list(Path(folder).iterdir())
           self.assertEqual([p.name for p in files], ['ppo_failure_step_000000010.pkl'])
           with files[0].open('rb') as stream:
@@ -185,7 +184,7 @@ class NonfinitePpoTest(unittest.TestCase):
     with mock.patch.object(run_lib.pickle, 'dump', side_effect=OSError('disk full')):
       with mock.patch.object(run_lib.logging, 'exception') as logged:
         with tempfile.TemporaryDirectory() as folder:
-          run_lib._dump_nonfinite_ppo(folder, {'step': 10})
+          run_lib._dump_nonfinite_update(folder, {'step': 10})
           self.assertFalse((Path(folder) / 'ppo_failure_step_000000010.pkl').exists())
         logged.assert_called_once()
 

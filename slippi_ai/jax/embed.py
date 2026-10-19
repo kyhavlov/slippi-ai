@@ -467,6 +467,7 @@ class PlayerConfig:
   with_controller: bool = False
   with_nana: bool = False
   legacy_jumps_left: bool = True
+  with_ledge_limit: bool = False
 
   def make_embedding(self) -> StructEmbedding[Player]:
     base_embedding = _base_player_embedding(
@@ -486,6 +487,9 @@ class PlayerConfig:
       embed_controller_default = get_controller_embedding()  # continuous sticks
       embedding.append(('controller', embed_controller_default))
 
+    if self.with_ledge_limit:
+      embedding.extend([('ledge_remaining', FloatEmbedding('ledge_remaining', lower=0., upper=1.)),
+                        ('ledge_exceeded', embed_bool)])
     return ordered_struct_embedding("player", embedding, Player)
 
 default_player_config = PlayerConfig()
@@ -762,6 +766,7 @@ class EmbedConfig(tp.Generic[Action]):
   with_randall_phase: bool = True
   with_randall_xy: bool = False
   with_fod: bool = False
+  with_match_time: bool = False
   items: ItemsConfig = utils.field(ItemsConfig)
 
   def make_item_embedding(self):
@@ -828,6 +833,8 @@ class EmbedConfig(tp.Generic[Action]):
               "fod", FoDPlatforms(left=embed_height, right=embed_height)),
       ))
 
+    if self.with_match_time:
+      embedding_fields.append(('match_time', FloatEmbedding('match_time', lower=-1., upper=1.)))
     return ordered_struct_embedding("game", embedding_fields, Game)
 
   def make_controller_embedding(self) -> Embedding[Controller, Action]:

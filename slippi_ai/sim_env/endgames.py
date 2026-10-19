@@ -3,7 +3,7 @@
 import ctypes
 import typing as tp
 
-from melee_sim import dtypes
+from melee_sim import dtypes, scenarios as native_scenarios
 import numpy as np
 
 from slippi_ai import controller_nerfs as execution_lib
@@ -161,7 +161,7 @@ class Recorder:
     self.frames = np.empty((bank.prefix + 1, env.batch_size), dtypes.gamestate_dtype())
     self.controllers = np.zeros((bank.prefix + 1, env.batch_size), dtypes.controller_input_dtype())
     self.age = np.zeros(env.batch_size, np.int64)
-    self.previous_alive = np.full(env.batch_size, 4, np.uint8)
+    self.status = np.empty(env.batch_size, native_scenarios.STATUS_DTYPE)
     self.cursor = 0
     np.copyto(self.frames[0].view(np.uint8), env.current_frame.view(np.uint8))
     for field in ('main_stick_x', 'main_stick_y', 'c_stick_x', 'c_stick_y'):
@@ -183,23 +183,11 @@ class Recorder:
         self.requests[self.cursor, reset] = self.controllers[self.cursor, reset]
     self.age += 1
     self.age[reset] = 0
-    alive = terminal['alive_count']
-    candidates = np.flatnonzero((self.previous_alive == 4) & (alive == 3)
-                               & (self.age >= self.bank.prefix) & ~reset & ~terminal['done'].astype(bool))
-    self.previous_alive[:] = alive
+    native_scenarios.status(env, self.status)
+    candidates = np.flatnonzero(self.status['capture_ready'] & (self.age >= self.bank.prefix)
+                               & ~reset & ~terminal['done'].astype(bool))
     for lane in candidates:
-      slots = env.current_frame[lane]['slots']
-      living = slots[slots['stocks'] > 0]
-      teams, counts = np.unique(living['team_id'], return_counts=True)
-      if sorted(counts) != [1, 2]:
-        continue
-      solo = living[living['team_id'] == teams[np.argmin(counts)]][0]
-      # A fourth actor is required if the eliminated teammate can borrow a stock.
-      if solo['stocks'] != 1:
-        continue
-      opponents = living[living['team_id'] != solo['team_id']]
-      dead = slots[(slots['stocks'] == 0) & (slots['source_player'] != 255)]
-      sources = [int(solo['source_player']), *sorted(map(int, opponents['source_player'])), int(dead[0]['source_player'])]
+      sources = self.status[lane]['sources']
       order = (np.arange(len(self.frames)) + self.cursor + 1) % len(self.frames)
       self.bank.offer(env.save(int(lane)), self.frames[order, lane],
                       self.controllers[order, lane], sources, self.assignments[lane],
@@ -265,7 +253,7 @@ class Receiver:
         else:
           self.execution.restore(lane, execution.states[sources[:self.num_players]], config_ids)
         self.requests[:, lane] = execution.requested['players'][:, sources]
-      env.restore(int(lane), state)
+      env.restore(int(lane), state, as_start=True)
       self.sources[lane] = sources
       self.assignments[lane] = assignments[sources]
       self.frames[:, lane] = frames

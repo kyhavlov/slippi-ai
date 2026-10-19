@@ -114,6 +114,35 @@ class JaxRlLearnerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Captured-punish curriculum'):
           run_lib.run(config)
 
+  def test_value_learning_rate_is_independent_and_preserves_default(self):
+    def make_agent(value_lr):
+      policy = nnx.Linear(3, 5, rngs=nnx.Rngs(1))
+      policy.controller_head = type('Head', (), {'controller_embedding': None})()
+      config = learner.LearnerConfig(learning_rate=.001,
+          value_learning_rate=value_lr, optimizer_burnin_epochs=1)
+      return learner.Learner(config, policy, nnx.clone(policy),
+          nnx.Linear(3, 1, rngs=nnx.Rngs(2)))
+
+    @nnx.jit
+    def update(agent):
+      for model, optimizer in ((agent.policy, agent.policy_optimizer),
+                               (agent.value_function, agent.value_optimizer)):
+        optimizer.update(model, jax.tree.map(jnp.ones_like, nnx.state(model, nnx.Param)))
+
+    shared, explicit, separate = [make_agent(lr) for lr in (None, .001, .002)]
+    policy_start = np.asarray(shared.policy.kernel).copy()
+    value_start = np.asarray(shared.value_function.kernel).copy()
+    for step in range(3):
+      for agent in (shared, explicit, separate):
+        update(agent)
+      jax.tree.map(np.testing.assert_array_equal, shared.get_state(), explicit.get_state())
+      np.testing.assert_array_equal(shared.policy.kernel, separate.policy.kernel)
+      np.testing.assert_allclose(value_start - separate.value_function.kernel,
+          2 * (value_start - shared.value_function.kernel), atol=2e-7, rtol=0)
+      if step == 0:
+        np.testing.assert_array_equal(shared.policy.kernel, policy_start)
+    self.assertTrue(np.any(np.asarray(shared.policy.kernel) != policy_start))
+
   def test_teacher_kl_schedule_excludes_burnin_and_resumes(self):
     def make_agent(scheduled=True):
       policy = nnx.Linear(3, 5, rngs=nnx.Rngs(1))

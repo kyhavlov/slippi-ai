@@ -55,6 +55,10 @@ def checkpoint_names(rng, state, characters, default_names, *, allowlist=None):
   training_pool = actor.get('sim_character_pool') if actor.get('use_sim_envs') else None
   if training_pool:
     supported = {melee.Character[c.strip().upper()].value for c in training_pool.split(',')}
+    if actor.get('scenarios'):
+      from slippi_ai.sim_env.scenarios import parse
+      supported = set().union(*(set(spec.characters) if spec.characters else supported
+                                for spec in parse(actor['scenarios']) if spec.weight > 0))
     if not set(pool) <= supported:
       raise ValueError('Evaluation character pool includes characters outside this checkpoint training pool')
   names = agent.get('name', default_names) or [nametags.DEFAULT_NAME]
@@ -80,7 +84,7 @@ def checkpoint_names(rng, state, characters, default_names, *, allowlist=None):
 class Matchmaking:
   characters: tuple[int, ...]
   names: tuple[str, ...]
-  # Indexed by team, character index, then allowed global name IDs.
+  # Two entries describe teams; three/four entries describe physical ports.
   allowed: tuple[tuple[tuple[int, ...], ...], ...]
 
   @classmethod
@@ -88,13 +92,18 @@ class Matchmaking:
     characters = tuple(int(c.value if isinstance(c, melee.Character) else c) for c in characters)
     if not characters or len(set(characters)) != len(characters):
       raise ValueError('Matchmaking needs distinct characters')
-    if len(specs) != 2 or len(default_names) != 2:
-      raise ValueError('Matchmaking requires name rules for both teams')
+    if len(specs) not in (2, 3, 4) or len(default_names) != len(specs):
+      raise ValueError('Matchmaking requires rules for both teams or every player')
     groups = tuple(allowed_names(spec, characters, names)
                    for spec, names in zip(specs, default_names))
     names = tuple(dict.fromkeys(n for group in groups for ns in group for n in ns))
     return cls(characters, names, tuple(tuple(tuple(names.index(n) for n in ns)
                                               for ns in group) for group in groups))
+
+  def for_port(self, port, num_players):
+    if len(self.allowed) not in (2, num_players):
+      raise ValueError('Matchmaking player rules must match the scenario format')
+    return self.allowed[TEAM_IDS[num_players][port] if len(self.allowed) == 2 else port]
 
 
 class Matchmaker:
@@ -109,6 +118,7 @@ class Matchmaker:
     self.config = config
     self.rng = np.random.default_rng(seed)
     self.teams = TEAM_IDS[num_players]
+    self.allowed = tuple(config.for_port(p, num_players) for p in range(num_players))
     self.pairs = tuple(itertools.combinations(range(num_players), 2))
     self.character_index = {c: i for i, c in enumerate(config.characters)}
     self.assignments = np.empty((num_envs, num_players), ASSIGNMENT_DTYPE)
@@ -162,7 +172,7 @@ class Matchmaker:
         chars = characters[row]
       assignment = self.assignments[lane]
       for port, character in enumerate(chars):
-        allowed = self.config.allowed[self.teams[port]][character]
+        allowed = self.allowed[port][character]
         costs = (self.name_frames[port, character, list(allowed)] +
                  estimate * self.live_names[port, character, list(allowed)])
         name = allowed[int(self.rng.choice(np.flatnonzero(costs == costs.min())))]
@@ -177,7 +187,7 @@ class Matchmaker:
       assignment = assignment.copy()
       for port, (character, name) in enumerate(assignment):
         index = self.character_index[int(character)]
-        allowed = self.config.allowed[self.teams[port]][index]
+        allowed = self.allowed[port][index]
         if int(name) not in allowed:
           # Restoring into the lone-survivor role can change which policy owns
           # this player. Preserve the original tag whenever that policy allows it.

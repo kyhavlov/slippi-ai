@@ -1,0 +1,13 @@
+[
+  {"type": "1v1", "name": "singles", "weight": 1},
+  {"type": "2v2", "name": "doubles", "weight": 1,
+   "capture": {"capacity": 32, "warmup": 128}},
+  {"type": "2v1", "name": "fresh_endgames", "weight": 1},
+  {"type": "2v1", "name": "captured_endgames", "weight": 1, "source": "doubles"},
+  {"type": "combo", "name": "combo_frozen", "weight": 1,
+   "policies": ["teacher", "main", "main"], "reward": {"handoff_damage_ratio": 0},
+   "combo": {"attackers": ["fox", "sheik"]}},
+  {"type": "combo", "name": "combo_learning", "weight": 1,
+   "policies": ["main", "main", "main"], "reward": {"handoff_damage_ratio": 0},
+   "combo": {"attackers": ["fox", "sheik"]}}
+]

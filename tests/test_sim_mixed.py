@@ -5,8 +5,10 @@ import unittest
 import melee
 import numpy as np
 
+from slippi_ai.sim_env.scenarios import Scenario, Capture
+
 from slippi_ai import dolphin, embed, reward, sim_env, utils
-from slippi_ai.sim_env.layout import Layout, mix_counts, loss_weights
+from slippi_ai.sim_env.layout import Layout, loss_weights
 from slippi_ai.sim_env.endgames import EndgameBank, REPLAY_DTYPE, ReplayInputs, copy_controller, encode_selected, replay_inputs
 from slippi_ai.sim_env.observations import build_trajectory_buffer
 from slippi_ai.sim_env.matchmaking import Matchmaking
@@ -39,8 +41,8 @@ class MixedLayoutTest(unittest.TestCase):
     self.assertEqual(raw['future']['buttons']['A'][1, 1], 1)
     utils.map_nt(lambda x: self.assertTrue(np.shares_memory(raw, x)), views)
 
-  def test_mode_weights_exclude_warmup_and_keep_stock_sharing_actions(self):
-    layout = Layout([{p: dolphin.AI() for p in range(1, n + 1)}
+  def test_sample_weights_exclude_warmup_and_keep_stock_sharing_actions(self):
+    layout = Layout.from_players([{p: dolphin.AI() for p in range(1, n + 1)}
                      for n in (2, 2, 3, 3, 4, 4)])
     game = build_trajectory_buffer(Game, layout.num_players, 6).time_major
     utils.map_nt(lambda x: x.fill(0), game)
@@ -50,31 +52,64 @@ class MixedLayoutTest(unittest.TestCase):
     game.p1.stocks_left[:, 10] = 2  # Eligible to borrow; the next lane cannot.
     warmup = np.zeros((6, 18), bool)
     warmup[:3, 4:10] = True
-    trajectory = SimpleNamespace(states=game, is_resetting=np.zeros((6, 18), bool))
-    weights = loss_weights(trajectory, layout, slice(None), 2, warmup)
+    trajectory = SimpleNamespace(reward_data=(), states=game, is_resetting=np.zeros((6, 18), bool))
+    weights = loss_weights(trajectory, 2, warmup)
     self.assertTrue(np.all(weights.policy[:, 11] == 0))
     self.assertTrue(np.all(weights.policy[2:-1, 10] > 0))
     self.assertTrue(np.all(weights.value[warmup] == 0))
     self.assertTrue(np.all(weights.policy[warmup] == 0))
-    for group in layout.groups:
-      self.assertAlmostEqual(float(weights.policy[:, group.player_slice].sum()) / (3 * 18), 1/3)
-      self.assertAlmostEqual(float(weights.value[:, group.player_slice].sum()) / (5 * 18), 1/3)
+    for weight, length in ((weights.policy, 3), (weights.value, 5)):
+      self.assertEqual(len(np.unique(weight[weight > 0])), 1)
+      self.assertAlmostEqual(float(weight.sum()) / (length * 18), 1, places=6)
 
     order = np.random.default_rng(3).permutation(18)
-    shuffled = SimpleNamespace(states=utils.map_nt(lambda x: x[:, order], game),
+    shuffled = SimpleNamespace(reward_data=(), states=utils.map_nt(lambda x: x[:, order], game),
                                is_resetting=trajectory.is_resetting[:, order])
-    shuffled_weights = loss_weights(shuffled, layout, order, 2, warmup[:, order])
+    shuffled_weights = loss_weights(shuffled, 2, warmup[:, order])
     np.testing.assert_array_equal(shuffled_weights.policy, weights.policy[:, order])
     np.testing.assert_array_equal(shuffled_weights.value, weights.value[:, order])
 
+  def test_equal_environment_counts_give_doubles_twice_the_learning_weight(self):
+    game = build_trajectory_buffer(Game, 6, 6).time_major
+    utils.map_nt(lambda x: x.fill(0), game)
+    game.p0.stocks_left[:] = 1
+    trajectory = SimpleNamespace(reward_data=(), states=game, is_resetting=np.zeros((6, 6), bool))
+    weights = loss_weights(trajectory, 2)
+    for weight in weights:
+      self.assertEqual(weight[:, 2:].sum(), 2 * weight[:, :2].sum())
+
+    # Uneven validity across microbatches must not rebalance scenarios.
+    warmup = np.zeros((6, 6), bool)
+    warmup[2:4, :2] = True
+    weights = loss_weights(trajectory, 2, warmup)
+    losses = np.arange(18, dtype=np.float32).reshape(3, 6)
+    valid = weights.policy[2:-1] > 0
+    weighted = losses * weights.policy[2:-1]
+    expected = losses[valid].mean()
+    for microbatch in (2, 3, 6):
+      means = [weighted[:, i:i+microbatch].mean() for i in range(0, 6, microbatch)]
+      self.assertAlmostEqual(float(np.mean(means)), float(expected), places=5)
+
+  def test_no_eligible_samples_have_zero_weight(self):
+    game = build_trajectory_buffer(Game, 6, 6).time_major
+    utils.map_nt(lambda x: x.fill(0), game)
+    trajectory = SimpleNamespace(reward_data=(), states=game, is_resetting=np.zeros((6, 6), bool))
+    weights = loss_weights(trajectory, 2, np.ones((6, 6), bool))
+    for weight in weights:
+      self.assertTrue(np.isfinite(weight).all())
+      self.assertFalse(weight.any())
+
   def test_worker_allocation_and_player_layout(self):
-    self.assertEqual(mix_counts('1v1:2,2v1:1,2v2:2', 1280, 64, 2),
+    layout = Layout.allocate([Scenario(type=t, weight=w) for t,w in
+                              [('1v1',2), ('2v1',1), ('2v2',2)]], 1280, 64)
+    self.assertEqual([(g.num_players, g.num_envs) for g in layout.groups],
                      [(2, 512), (3, 256), (4, 512)])
-    for mix in ('1v1:nan', '1v1:-1', '1v1:0', '1v1:1,1v1:2', '3v1:1'):
-      with self.assertRaises(ValueError):
-        mix_counts(mix, 1280, 64, 2)
+    for entries in ([dict(weight=float('nan'))], [dict(weight=-1)], [dict(weight=0)],
+                    [dict(type='1v1'), dict(type='1v1')], [dict(type='3v1')]):
+      with self.subTest(entries=entries), self.assertRaises(ValueError):
+        Layout.allocate([Scenario(**entry) for entry in entries], 1280, 64)
     players = [{p: dolphin.AI() for p in range(1, n + 1)} for n in (2, 2, 3, 3, 4, 4)]
-    layout = Layout(players)
+    layout = Layout.from_players(players)
     self.assertEqual(layout.num_players, 18)
     np.testing.assert_array_equal(layout.env_indices,
         [0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 4, 5, 4, 5, 4, 5, 4, 5])
@@ -108,7 +143,7 @@ class MixedEnvironmentTest(unittest.TestCase):
     bank = EndgameBank(mp.get_context('spawn'), 1, 32)
     source = sim_env.SimBatchedEnvironment(num_envs=1,
         players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 5)},
-        stocks=1, matchmaking=config, endgame_bank=bank, frame_buffer_length=16)
+        scenario=Scenario(type='2v2', name='source', stocks=1, capture=Capture(bank.capacity, bank.prefix)), matchmaking=config, endgame_bank=bank, frame_buffer_length=16)
     receiver = None
     try:
       controls = {p: sim_env.neutral_controllers(1) for p in range(1, 5)}
@@ -121,7 +156,7 @@ class MixedEnvironmentTest(unittest.TestCase):
       entry = bank.sample(np.random.default_rng(0))
       receiver = sim_env.SimBatchedEnvironment(num_envs=1,
           players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 4)},
-          stocks=1, matchmaking=config, endgame_bank=bank, action_delay=21,
+          scenario=Scenario(type='2v1', source='source'), matchmaking=config, endgame_bank=bank, action_delay=21,
           frame_buffer_length=16)
       expected = entry.assignments[entry.sources[:3]]
       live = {p: sim_env.neutral_controllers(1) for p in range(1, 4)}
@@ -138,24 +173,33 @@ class MixedEnvironmentTest(unittest.TestCase):
     env = sim_env.SimBatchedEnvironment(num_envs=2,
         players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 4)},
         stocks=1, seed_offset=71, max_frame_id=0, frame_buffer_length=16)
-    rngs = [np.random.default_rng(71 + i) for i in range(2)]
+    references = [sim_env.SimBatchedEnvironment(num_envs=1,
+        players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 4)},
+        stocks=1, seed_offset=71+i, max_frame_id=0) for i in range(2)]
+    for reference in references:
+      self.addCleanup(reference.stop)
+    def expected_percents():
+      return np.stack([ref._env.current_frame[0]['slots'][:3]['percent'] for ref in references])
     def percents():
       return np.stack([env.current_state().gamestates[p].p0.percent
                        for p in range(1, 4)], axis=1)
     try:
-      expected = np.stack([rng.integers(0, 101, 3) for rng in rngs])
+      expected = expected_percents()
       np.testing.assert_array_equal(percents(), expected)
       np.testing.assert_array_equal(env._env.current_frame['slots']['stocks'][:, :3], 1)
       for lane in (1, 1, 0):
         env.reset([lane])
-        expected[lane] = rngs[lane].integers(0, 101, 3)
+        references[lane].reset()
+        expected = expected_percents()
         np.testing.assert_array_equal(percents(), expected)
       controls = {p: sim_env.neutral_controllers(2) for p in range(1, 4)}
       for _ in range(123):
         self.assertFalse(env.advance(controls).any())
       np.testing.assert_array_equal(percents(), expected)
       self.assertTrue(env.advance(controls).all())
-      expected = np.stack([rng.integers(0, 101, 3) for rng in rngs])
+      for reference in references:
+        reference.reset()
+      expected = expected_percents()
       np.testing.assert_array_equal(percents(), expected)
     finally:
       env.stop()
@@ -166,7 +210,7 @@ class MixedEnvironmentTest(unittest.TestCase):
         bank = EndgameBank(mp.get_context('spawn'), 1, 32)
         source = sim_env.SimBatchedEnvironment(
             num_envs=1, players={p: dolphin.AI(melee.Character.FOX) for p in range(1, 5)},
-            stocks=1, endgame_bank=bank, frame_buffer_length=16)
+            scenario=Scenario(type='2v2', name='source', stocks=1, capture=Capture(bank.capacity, bank.prefix)), endgame_bank=bank, frame_buffer_length=16)
         receiver = None
         try:
           controls = {p: sim_env.neutral_controllers(1) for p in range(1, 5)}
@@ -179,7 +223,7 @@ class MixedEnvironmentTest(unittest.TestCase):
           _, frames, recorded, sources, assignments, _ = bank.sample(np.random.default_rng(0))
           receiver = sim_env.SimBatchedEnvironment(
               num_envs=1, players={p: dolphin.AI(melee.Character.MARTH) for p in range(1, 4)},
-              stocks=1, endgame_bank=bank, action_delay=3, frame_buffer_length=16)
+              scenario=Scenario(type='2v1', source='source'), endgame_bank=bank, action_delay=3, frame_buffer_length=16)
           snapshot = source._env.current_frame.copy()
           np.testing.assert_array_equal(snapshot, receiver._env.current_frame)
           replay = build_trajectory_buffer(ReplayInputs, 3, 1).slots[0]
@@ -196,7 +240,7 @@ class MixedEnvironmentTest(unittest.TestCase):
               utils.map_nt(np.testing.assert_array_equal, expected, replay.future)
             receiver.advance(live)
             np.testing.assert_array_equal(snapshot, receiver._env.current_frame)
-          self.assertFalse(receiver._receiver.warmup.any())
+          self.assertFalse(receiver._scenario.receiver.warmup.any())
           for _ in range(20):
             original_controls = {p: sim_env.neutral_controllers(1) for p in range(1, 5)}
             for logical, native in enumerate(sources[:3], 1):

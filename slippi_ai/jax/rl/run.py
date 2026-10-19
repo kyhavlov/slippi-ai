@@ -32,7 +32,7 @@ if __name__ == '__main__':
   )
 
   def main(_):
-    config = flag_utils.dataclass_from_dict(run_lib.Config, CONFIG.value)
+    config = run_lib.config_from_dict(CONFIG.value)
 
     wandb_kwargs = dict(WANDB.value)
     wandb.init(

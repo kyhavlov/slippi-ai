@@ -1,10 +1,12 @@
+import dataclasses
 import unittest
 from unittest import mock
 
-import jax
 import jax.numpy as jnp
 import melee
 import numpy as np
+
+from slippi_ai.sim_env.scenarios import Scenario
 
 from slippi_ai import dolphin, reward, sim_env
 from slippi_ai.evaluators import GameOutcome, Trajectory
@@ -12,11 +14,10 @@ from slippi_ai.jax.rl import learner
 from slippi_ai.jax.rl.return_calibration import Calibration
 from slippi_ai.sim_env.observations import timeout_winners, OUTCOME_DTYPE
 from slippi_ai.sim_env.observations import _slots_by_source
-from tests import damage_anneal_test
 
 
 class WinRewardTest(unittest.TestCase):
-  def test_stock_shaping_and_terminal_win_are_independent(self):
+  def test_stock_damage_and_terminal_win_are_independent(self):
     frames = np.zeros((4, 2), dtype=reward.native_reward.FRAME_DTYPE)
     for p in (0, 2):
       frames['players'][:, :, p]['present'] = 1
@@ -36,20 +37,20 @@ class WinRewardTest(unittest.TestCase):
         outcome=GameOutcome(result, terminal, np.zeros_like(terminal)))
     config = reward.RewardConfig(damage_ratio=.0025)
     base = learner.update_rewards(t, config).rewards
-    actual = learner.update_rewards(t, config, shaping_scale=0, win_reward=5).rewards
+    actual = learner.update_rewards(t, dataclasses.replace(config, damage_ratio=0, win_reward=5)).rewards
     np.testing.assert_allclose(base[0], [.1, .1])
     np.testing.assert_allclose(actual[0], 0)
     np.testing.assert_allclose(actual[1], [6, -4])
     np.testing.assert_allclose(actual[2], 0)
-    np.testing.assert_allclose(learner.update_rewards(t, config, stock_scale=0,
-        shaping_scale=.5, win_reward=0).rewards[0], [.05, .05])
+    np.testing.assert_allclose(learner.update_rewards(t, dataclasses.replace(config, stock_scale=0,
+        damage_ratio=.00125, win_reward=0)).rewards[0], [.05, .05])
 
   def test_timeout_rules_use_live_team_size_percent_and_physical_port(self):
     for count in (2, 3, 4):
       with self.subTest(count=count):
         env = sim_env.SimBatchedEnvironment(4,
             {p: dolphin.AI(melee.Character.FOX) for p in range(1, count + 1)},
-            stocks=1, adjudicate_timeouts=True)
+            scenario=Scenario(type={2:'1v1',3:'2v1',4:'2v2'}[count], stocks=1, adjudicate_timeouts=True))
         try:
           slots = env._env.current_frame['slots']
           slots[:, :count]['percent'] = 10
@@ -78,17 +79,6 @@ class WinRewardTest(unittest.TestCase):
         finally:
           env.stop()
 
-  def test_live_values_are_dynamic_under_jit_and_preserve_stock_weight(self):
-    agent = damage_anneal_test.DamageAnnealTest().agent(scheduled=False)
-    from slippi_ai.jax import jax_utils
-    evaluate = jax_utils.nnx_jit(lambda agent: (agent.current_discount(), agent.current_shaping_scale()))
-    for half, scale in ((16, 1), (32, .5), (None, 0), (16, 1)):
-      agent.set_live_values({'reward_halflife': half, 'shaping_scale': scale})
-      discount, shaping = evaluate(agent)
-      self.assertAlmostEqual(float(discount), 1 if half is None else .5 ** (1 / (60 * half)), places=7)
-      self.assertAlmostEqual(float(shaping), scale)
-      self.assertEqual(agent._config.stock_reward_scale, 1)
-
   def test_calibration_uses_real_returns_and_discards_censored_games(self):
     result = np.zeros((5, 2), np.float32)
     terminal, truncated = np.zeros((5, 2), bool), np.zeros((5, 2), bool)
@@ -115,20 +105,41 @@ class WinRewardTest(unittest.TestCase):
     self.assertEqual(measured['mse'], .5)
     self.assertEqual(measured['zero_mse'], 40)
 
+  def test_calibration_groups_completed_returns_by_forecast_character_and_clock(self):
+    monitor = Calibration(['1v1', '1v1', 'combo'], ages=(0,))
+    terminal = np.zeros((3, 3), bool)
+    terminal[-1, :2] = True
+    truncated = np.zeros_like(terminal)
+    truncated[-1, 2] = True
+    resets = np.zeros_like(terminal)
+    resets[0] = True
+    games = mock.Mock()
+    games.p0.character = np.tile([melee.Character.FOX.value,
+        melee.Character.PEACH.value, melee.Character.MARTH.value], (3, 1))
+    games.match_time = np.tile([.1, .8, .5], (3, 1))
+    monitor.update(np.zeros((2, 3)), np.array([[0, 0, 0], [5, 0, 99]]),
+        GameOutcome(np.zeros((3, 3)), terminal, truncated), resets,
+        np.ones((2, 3), bool), 1, 0, games)
+    stats = monitor.flush()
+    self.assertEqual(stats['1v1/character_fox/clock_quarter_0']['target_mean'], 5)
+    self.assertEqual(stats['1v1/character_peach/clock_quarter_3']['target_mean'], 0)
+    self.assertEqual(stats['1v1/age_0/batch_000000']['count'], 2)
+    self.assertFalse(any(key.startswith('combo/') for key in stats))
+
   def test_combo_ko_cuts_at_death_entry_and_resets_on_the_following_frame(self):
     env = sim_env.SimBatchedEnvironment(3,
         {p: dolphin.AI(melee.Character.FOX) for p in (1, 2, 3)},
-        stocks=1, combo_practice=True)
+        stocks=1, scenario=Scenario(type='combo'))
     try:
       controls = {p: sim_env.neutral_controllers(3) for p in (1, 2, 3)}
       env.advance(controls)
-      practice = env._practice
+      practice = env._scenario.practice
       terminal = env.last_step_info.terminal.copy()
-      terminal['done'] = False
+      terminal['done'] = True
       terminal['match_ended'] = False
-      practice.windows[:, 0]['end_reason'] = 1
+      practice.status['end_reason'] = 1
       env._env.current_frame['slots'][:, 0]['action_id'] = [0, 1, 3]
-      with mock.patch('slippi_ai.sim_env.combo_practice.punish.windows'):
+      with mock.patch('slippi_ai.sim_env.practice.native_scenarios.status'):
         done, rows = practice.finish_step(env._env, np.ones(3, bool), terminal, env.episode_ids)
       np.testing.assert_array_equal(done, [0, 1, 2])
       self.assertTrue(all(row['ko'] for row in rows))
@@ -167,7 +178,7 @@ class WinRewardTest(unittest.TestCase):
     for action in (0, 1, 3, 4):
       with self.subTest(death_action=action):
         frames['players'][1, :, 2]['action'] = action
-        changed = learner.update_rewards(trajectory, reward.RewardConfig(), win_reward=5)
+        changed = learner.update_rewards(trajectory, reward.RewardConfig(win_reward=5))
         np.testing.assert_array_equal(changed.rewards[:, 0], [1, 0, 0])
         values = jnp.array([[0.], [4.], [999.], [0.]])
         discounts = jnp.array([[.5], [0.], [.5]])

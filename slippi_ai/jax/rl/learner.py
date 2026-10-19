@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+import melee
 from flax import nnx
 
 from slippi_ai import data, reward as reward_lib, utils
@@ -39,9 +40,12 @@ _DEFAULT_FP16_LOSS_SCALE = 1024
 @dataclasses.dataclass
 class LearnerConfig:
   learning_rate: float = 1e-4
+  value_learning_rate: tp.Optional[float] = None
   optimizer: str = 'adam'
   policy_gradient_weight: float = 1
   kl_teacher_weight: float = 1e-1
+  character_kl_multipliers: dict = field(lambda: dict.fromkeys(
+      ('fox', 'falco', 'sheik', 'cptfalcon', 'marth', 'yoshi', 'jigglypuff', 'peach'), 1.))
   kl_teacher_final_weight: tp.Optional[float] = None
   kl_teacher_anneal_updates: int = 0  # inclusive endpoints; excludes optimizer burn-in
   kl_teacher_anneal_start_update: int = 1
@@ -50,9 +54,6 @@ class LearnerConfig:
   entropy_weight: float = 0
   value_cost: float = 0.5
   reward_halflife: float = 4  # measured in seconds
-  win_reward: float = 0
-  stock_reward_scale: float = 1
-  shaping_scale: float = 1
   return_calibration: bool = False
   reward: reward_lib.RewardConfig = field(reward_lib.RewardConfig)
   damage_final_ratio: tp.Optional[float] = None
@@ -78,9 +79,11 @@ class LearnerConfig:
   value_loss_scale: tp.Optional[float] = None
 
   def __post_init__(self):
-    if not all(np.isfinite(x) and x >= 0 for x in (
-        self.win_reward, self.stock_reward_scale, self.shaping_scale)):
-      raise ValueError('Reward weights must be finite and nonnegative')
+    for character, multiplier in self.character_kl_multipliers.items():
+      if (character.upper() not in melee.Character.__members__
+          or melee.Character[character.upper()].value >= embed.embed_char.size
+          or not np.isfinite(multiplier) or multiplier < 0):
+        raise ValueError('Character KL multipliers require known characters and finite nonnegative values')
     if self.optimizer not in ('adam', 'muon'):
       raise ValueError('optimizer must be adam or muon')
     if self.damage_final_ratio is None:
@@ -130,6 +133,12 @@ class NonfiniteActorKL(FloatingPointError):
     self.diagnostics = diagnostics
 
 
+class NonfiniteValue(FloatingPointError):
+  def __init__(self, diagnostics: dict):
+    super().__init__('Nonfinite critic forward output; value update rejected')
+    self.diagnostics = diagnostics
+
+
 class LearnerOutputs(tp.NamedTuple):
   teacher: UnrollOutputs
   value: vf_lib.ValueOutputs
@@ -172,27 +181,35 @@ def get_delayed_frames(trajectory: Trajectory) -> data.Frames:
 def update_rewards(
     trajectory: Trajectory,
     reward_config: reward_lib.RewardConfig,
-    *, stock_scale: float = 1, shaping_scale: float = 1, win_reward: float = 0,
+    scenario_rewards: tp.Sequence[dict] = (),
+    combo_scenarios: tp.Sequence[bool] = (),
 ) -> Trajectory:
-  components = stock_scale != 1 or shaping_scale != 1
-  if isinstance(trajectory.reward_data, np.ndarray):
-    rewards = reward_lib.native_reward.compute(
-        trajectory.reward_data, components=components, **dataclasses.asdict(reward_config))
+  frames = (trajectory.reward_data if isinstance(trajectory.reward_data, np.ndarray) else
+            reward_lib.reward_frames(trajectory.states, trajectory.is_resetting))
+  scenario_ids = trajectory.scenario_id if isinstance(trajectory.scenario_id, np.ndarray) else None
+  if scenario_rewards and scenario_ids is None:
+    raise ValueError('Scenario rewards require trajectory scenario IDs')
+  baseline_configs = None
+  if combo_scenarios:
+    if len(combo_scenarios) != len(scenario_rewards) or scenario_ids is None:
+      raise ValueError('Combo reward components require matching scenario metadata')
+    baseline_configs = [{} if combo else overrides
+                        for combo, overrides in zip(combo_scenarios, scenario_rewards)]
+  outcome = trajectory.outcome
+  result = reward_lib.native_reward.compute(
+      frames, **dataclasses.asdict(reward_config),
+      configs=scenario_rewards or None, scenario_ids=scenario_ids if scenario_rewards else None,
+      is_resetting=trajectory.is_resetting,
+      results=outcome.result if outcome else None,
+      terminal=outcome.terminal if outcome else None,
+      baseline_configs=baseline_configs)
+  if baseline_configs is None:
+    rewards, combo_rewards = result, ()
   else:
-    rewards = reward_lib.compute_rewards(
-        trajectory.states, is_resetting=trajectory.is_resetting,
-        components=components, **dataclasses.asdict(reward_config))
-  if components:
-    rewards, terms = rewards
-    rewards = stock_scale * terms['death'] + shaping_scale * (rewards - terms['death'])
-  if win_reward:
-    if not trajectory.outcome:
-      raise ValueError('Win rewards require outcome metadata')
-    outcome = trajectory.outcome
-    terminal = np.asarray(outcome.terminal[1:]) & ~trajectory.is_resetting[1:]
-    rewards = rewards + win_reward * np.where(terminal, 2 * outcome.result[1:] - 1, 0)
+    rewards, ordinary = result
+    combo_rewards = rewards - ordinary
   # The packed C input is host-only; retain just the scalar rewards for JAX.
-  return trajectory._replace(rewards=rewards, reward_data=())
+  return trajectory._replace(rewards=rewards, reward_data=(), combo_rewards=combo_rewards)
 
 
 def valid_policy_step_mask(is_resetting: Array, delay: int) -> Array:
@@ -238,8 +255,12 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       policy: Policy[ControllerType],
       teacher: Policy[ControllerType],
       value_function: vf_lib.ValueFunction,
+      scenario_rewards: tp.Sequence[dict] = (),
+      combo_scenarios: tp.Sequence[bool] = (),
   ) -> None:
     self._config = config
+    self._scenario_rewards = tuple(scenario_rewards)
+    self._combo_scenarios = tuple(combo_scenarios)
     self.policy = policy
     self.teacher = teacher
     self.value_function = value_function
@@ -263,11 +284,23 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     self.policy_schedule = warmup_schedule(
         config.optimizer_burnin_epochs, config.learning_rate)
     self.policy_optimizer = nnx.Optimizer(
-        policy, optimizer(self.policy_schedule), wrt=nnx.Param)
+        policy, optimizers.with_learning_rate(
+            optimizer(warmup_schedule(config.optimizer_burnin_epochs, 1.)),
+            config.learning_rate), wrt=nnx.Param)
     self.value_optimizer = nnx.Optimizer(
-        value_function, optimizer(config.learning_rate), wrt=nnx.Param)
+        value_function, optimizers.with_learning_rate(optimizer(1.),
+            config.learning_rate if config.value_learning_rate is None
+            else config.value_learning_rate), wrt=nnx.Param)
+    self.value_loss_scale = nnx.Variable(jnp.array(config.value_loss_scale or 1., jnp.float32))
+    self.value_scale_finite_steps = nnx.Variable(jnp.array(0, jnp.int32))
+    self.value_rejections = nnx.Variable(jnp.array(0, jnp.int32))
 
     self.discount = rl_lib.discount_from_halflife(config.reward_halflife)
+    character_kl = np.ones(embed.embed_char.size, np.float32)
+    for character, multiplier in config.character_kl_multipliers.items():
+      character_kl[melee.Character[character.upper()].value] = multiplier
+    self._character_kl = tuple(float(x) for x in character_kl)
+    self._use_character_kl = bool(np.any(character_kl != 1))
     # Negative entries use the launch configuration; values are dynamic under JIT.
     self.live_values = nnx.Variable(jnp.full(len(runtime_controls.NAMES), -1., jnp.float32))
 
@@ -304,15 +337,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         unroll_vf,
         **value_mbkwargs,
     )
-    self._train_vf_mb = jax_utils.train_fn(
-        unroll_vf, loss_scale=self._config.value_loss_scale, **value_mbkwargs)
-    self.train_vf = jax_utils.cached_train_fn(
-        self.value_function,
-        self.value_optimizer,
-        unroll_vf,
-        loss_scale=self._config.value_loss_scale,
-        **value_mbkwargs,
-    )
+    self.train_vf = jax_utils.cached_partial(
+        jax_utils.nnx_jit(Learner._train_value, donate_argnums=(2,)), self)
 
     predict_win = jax_utils.microbatch_fn(
         jax_utils.no_loss(jax_utils.with_compute_dtype(self._predict_win, config.policy_dtype.dtype)),
@@ -397,11 +423,15 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       discount: Array,
   ) -> tuple[jax_utils.Loss, Metrics, RecurrentState, Advantage]:
     value_frames = get_frames(trajectory)
+    context = (vf_lib.combo_context_mask(
+        trajectory.scenario_id, self._combo_scenarios, trajectory.outcome)
+        if getattr(value_function, 'combo_context', False) else ())
     outputs, final_state = value_function.loss(
         value_frames, initial_state, discount,
         outcome=trajectory.outcome,
         win_config=None if self._policy_win else self._config.win_probability,
-        return_predictions=self._config.return_calibration)
+        return_predictions=self._config.return_calibration,
+        combo_context=context, combo_rewards=trajectory.combo_rewards)
     # b16 metrics are annoying to log and print
     metrics = utils.map_single_structure(
         lambda x: jnp.astype(x, jnp.float32), outputs.metrics)
@@ -532,6 +562,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     ppo_objective = jnp.minimum(rhos * advantages, clipped_rhos * advantages)
 
     kl_teacher_weight = self.current_kl_weight()
+    if self._use_character_kl:
+      kl_teacher_weight = kl_teacher_weight * jnp.asarray(self._character_kl)[policy_frames.state_action.state.p0.character[:-1]]
     loss = (
         - self._config.policy_gradient_weight * ppo_objective
         + self._config.ppo.beta * actor_kl
@@ -574,10 +606,57 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         metrics['_win_targets'] = win_targets
     return loss, metrics
 
+  def _apply_value_gradients(self, grads, forward_finite):
+    all_finite = lambda tree: jax.tree.reduce(
+        jnp.logical_and, jax.tree.map(lambda x: jnp.all(jnp.isfinite(x)), tree),
+        initializer=jnp.array(True))
+    gradients_finite = all_finite(grads)
+    old_value = jax.tree.map(lambda x: x, nnx.state(self.value_function))
+    old_optimizer = jax.tree.map(lambda x: x, nnx.state(self.value_optimizer))
+    learning_rate = self.current_learning_rate(value=True)
+    self.value_optimizer.update(self.value_function, grads, learning_rate=learning_rate)
+    update_finite = all_finite((nnx.state(self.value_function), nnx.state(self.value_optimizer)))
+    accepted = forward_finite & gradients_finite & update_finite
+    select = lambda new, old: jnp.where(accepted, new, old)
+    nnx.update(self.value_function,
+               jax.tree.map(select, nnx.state(self.value_function), old_value))
+    nnx.update(self.value_optimizer,
+               jax.tree.map(select, nnx.state(self.value_optimizer), old_optimizer))
+    scale = self.value_loss_scale[...]
+    if self._config.value_dtype is DType.FP16:
+      grow = self.value_scale_finite_steps[...] == 2000
+      self.value_loss_scale[...] = jnp.where(accepted,
+          jnp.where(grow, jnp.minimum(scale * 2, jnp.finfo(jnp.float32).max), scale),
+          jnp.maximum(scale * .5, jnp.finfo(jnp.float32).tiny))
+      self.value_scale_finite_steps[...] = jnp.where(
+          grow | ~accepted, 0, self.value_scale_finite_steps[...] + 1)
+    self.value_rejections[...] += (~accepted).astype(jnp.int32)
+    return dict(learning_rate=learning_rate, skipped=(~accepted).astype(jnp.float32),
+        forward_finite=forward_finite.astype(jnp.float32),
+        gradients_finite=gradients_finite.astype(jnp.float32),
+        update_finite=update_finite.astype(jnp.float32), loss_scale=scale,
+        next_loss_scale=self.value_loss_scale[...], rejected_updates=self.value_rejections[...])
+
+  def _train_value(self, trajectory, initial_state, discount):
+    grad_fn = jax_utils.microbatched_grads(
+        jax_utils.with_compute_dtype(self._unroll_vf, self._config.value_dtype.dtype),
+        loss_scale=self.value_loss_scale[...],
+        microbatch_size=self._config.value_mbs or self._config.microbatch_size,
+        input_batch_dims=(_TRAJECTORY_AXES, _STATE_AXIS, 0),
+        output_batch_dims=(_METRICS_AXIS, _STATE_AXIS, _ADVANTAGES_AXIS))
+    grads, metrics, final_state, advantage = grad_fn(
+        self.value_function, trajectory, initial_state, discount)
+    forward_finite = jax.tree.reduce(jnp.logical_and,
+        jax.tree.map(lambda x: jnp.all(jnp.isfinite(x)), (metrics, final_state, advantage)),
+        initializer=jnp.array(True))
+    metrics['grads'] = self._apply_value_gradients(grads, forward_finite)
+    return metrics, final_state, advantage
+
   def _apply_policy_gradients(self, grads, max_grad_norm):
+    learning_rate = self.current_learning_rate()
     if self._config.policy_dtype is not DType.FP16:
-      self.policy_optimizer.update(self.policy, grads)
-      return {}
+      self.policy_optimizer.update(self.policy, grads, learning_rate=learning_rate)
+      return dict(learning_rate=learning_rate)
 
     # Reuse the existing FP32 norms: any NaN/Inf gradient makes their max nonfinite.
     finite = jnp.isfinite(max_grad_norm)
@@ -585,7 +664,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     # Detach NNX's mutable wrappers, retaining the original device-array values.
     old_policy = jax.tree.map(lambda x: x, nnx.state(self.policy))
     old_optimizer = jax.tree.map(lambda x: x, nnx.state(self.policy_optimizer))
-    self.policy_optimizer.update(self.policy, grads)
+    self.policy_optimizer.update(self.policy, grads, learning_rate=learning_rate)
     select = lambda new, old: jnp.where(finite, new, old)
     nnx.update(self.policy, jax.tree.map(select, nnx.state(self.policy), old_policy))
     nnx.update(self.policy_optimizer,
@@ -601,7 +680,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     self.policy_scale_finite_steps[...] = jnp.where(
         grow | ~finite, 0, self.policy_scale_finite_steps[...] + 1)
     self.policy_rejections[...] += (~finite).astype(jnp.int32)
-    return dict(skipped=(~finite).astype(jnp.float32), loss_scale=scale,
+    return dict(learning_rate=learning_rate, skipped=(~finite).astype(jnp.float32), loss_scale=scale,
                 next_loss_scale=self.policy_loss_scale[...],
                 rejected_updates=self.policy_rejections[...])
 
@@ -702,8 +781,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       ppo_epoch = self.jit_ppo_epoch
     else:
       unroll_teacher = jax_utils.partial(self._unroll_teacher_mb, self.teacher)
-      train_vf = jax_utils.partial(
-        self._train_vf_mb, self.value_function, self.value_optimizer)
+      train_vf = self._train_value
       ppo_epoch = self.ppo_epoch
 
     timings: dict[str, float] = {}
@@ -741,6 +819,10 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     # Keep metrics on device while the policy update is being submitted.
     value_metrics = utils.map_nt(
         lambda *xs: jnp.stack(xs).mean(), *value_metrics_list)
+    value_metrics['grads'] = dict(value_metrics_list[-1]['grads'])
+    value_metrics['grads']['skipped'] = sum(m['grads']['skipped'] for m in value_metrics_list)
+    for key in ('forward_finite', 'gradients_finite', 'update_finite'):
+      value_metrics['grads'][key] = jnp.stack([m['grads'][key] for m in value_metrics_list]).min()
     if self._config.win_probability.enabled and not self._policy_win:
       stats = value_metrics['win_probability']
       valid_fraction = jnp.maximum(stats['valid_fraction'], 1e-8)
@@ -857,9 +939,9 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     # Compute rewards on the host, then share one device trajectory across
     # teacher, value, policy-gradient, and post-update evaluation passes.
     reward_config = self.get_reward_config()
-    shaping_scale = float(self.current_shaping_scale())
     discount = self.current_discount()
-    trajectories = [jax.device_put(self.prepare_rewards(t)) for t in trajectories]
+    trajectories = [self.prepare_rewards(t) for t in trajectories]
+    trajectories = [jax.device_put(t) for t in trajectories]
 
     if step < self._config.value_burnin_epochs:
       num_epochs = 0
@@ -879,12 +961,26 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     metrics['reward_weights'] = {name: getattr(reward_config, name) or 0.
                                 for name in runtime_controls.REWARD_NAMES}
     metrics['discount'] = discount
-    metrics['shaping_scale'] = shaping_scale
-    metrics['critic_only'] = float(step < self._config.value_burnin_epochs)
+    metrics['critic_only'] = float(num_epochs == 0)
     if self._config.return_calibration:
       metrics['_return_rewards'] = [t.rewards for t in trajectories]
     final_metrics = metrics['post_update']
     ppo_inputs = metrics.pop('_ppo_inputs', None)
+
+    value_grads = metrics.get('value', {}).get('grads', {})
+    if float(value_grads.get('forward_finite', 1)) != 1:
+      raise NonfiniteValue(dict(step=step, capture_stage='critic_forward',
+          trajectories=jax.device_get(trajectories), metrics=jax.device_get(metrics),
+          learner_state=self.get_state(), final_recurrent_state=jax.device_get(final_state),
+          pre_update_state_available=False))
+    if float(value_grads.get('skipped', 0)):
+      logging.warning('Rejected critic update at step %d; loss scale %s -> %s',
+          step, float(value_grads['loss_scale']), float(value_grads['next_loss_scale']))
+      if int(value_grads['rejected_updates']) == 1:
+        metrics['_rejected_value_update'] = dict(step=step,
+            capture_stage='rejected_value_update', pre_update_state_available=False,
+            trajectories=jax.device_get(trajectories), metrics=jax.device_get(metrics),
+            learner_state=self.get_state(), final_recurrent_state=jax.device_get(final_state))
 
     # Abort before publishing a policy that moved too far from the actor.
     if not np.isfinite(float(final_metrics['actor_kl']['mean'])):
@@ -925,9 +1021,20 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     return final_state, metrics
 
   def set_live_values(self, values):
-    self.live_values[...] = jnp.asarray([
+    self.live_values.set_value(jnp.asarray([
         (0. if values[name] is None else values[name]) if name in values else -1.
-        for name in runtime_controls.NAMES], jnp.float32)
+        for name in runtime_controls.NAMES], jnp.float32))
+
+  def current_learning_rate(self, *, value=False):
+    config = self._config
+    name = 'value_learning_rate' if value else 'learning_rate'
+    initial = (config.value_learning_rate if value and config.value_learning_rate is not None
+               else config.learning_rate)
+    override = self.live_values[runtime_controls.NAMES.index(name)]
+    rate = jnp.where(override >= 0, override, initial)
+    if not value:
+      rate = jnp.where(self.policy_optimizer.step[...] < config.optimizer_burnin_epochs, 0., rate)
+    return rate
 
   def current_kl_weight(self):
     initial = (self.kl_teacher_weight[...] if self._config.kl_teacher_final_weight is not None
@@ -940,14 +1047,9 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     discount = jnp.where(half == 0, 1., .5 ** (1 / (60 * jnp.maximum(half, 1e-6))))
     return jnp.where(half >= 0, discount, self.discount)
 
-  def current_shaping_scale(self):
-    value = self.live_values[runtime_controls.NAMES.index('shaping_scale')]
-    return jnp.where(value >= 0, value, self._config.shaping_scale)
-
   def prepare_rewards(self, trajectory):
-    return update_rewards(trajectory, self.get_reward_config(),
-        stock_scale=self._config.stock_reward_scale,
-        shaping_scale=float(self.current_shaping_scale()), win_reward=self._config.win_reward)
+    return update_rewards(trajectory, self.get_reward_config(), self._scenario_rewards,
+        self._combo_scenarios if getattr(self.value_function, 'combo_context', False) else ())
 
   def get_reward_config(self) -> reward_lib.RewardConfig:
     config = self._config
@@ -989,4 +1091,10 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       raise ValueError('Frame-based LR decay is retired; use archived sources to resume training')
     if not restore_optimizers:
       state_dict = {key: state_dict[key] for key in ('policy', 'value_function')}
+    if 'live_values' in state_dict:
+      values = state_dict['live_values']
+      if values.shape[0] < len(runtime_controls.NAMES):
+        # LR controls were appended; older checkpoints retain configured LRs.
+        state_dict = dict(state_dict, live_values=jnp.pad(values,
+            (0, len(runtime_controls.NAMES) - values.shape[0]), constant_values=-1.))
     jax_utils.set_module_state(self, state_dict)

@@ -151,6 +151,9 @@ class Dolphin:
       **console_kwargs,
   ) -> None:
     self._players = players
+    from slippi_ai.match_rules import MatchRulesTracker, MATCH_FRAMES
+    self._match_rules = MatchRulesTracker(
+        None if console_kwargs.get('infinite_time', False) else MATCH_FRAMES)
     self._stage = stage
     self._instant_match_config: Optional[instant_match_lib.InstantMatchConfig] = None
 
@@ -269,6 +272,10 @@ class Dolphin:
     gamestate = self.console.step()
     if gamestate is None:
       raise TimeoutError('Console timed out.')
+    if is_menu_state(gamestate):
+      self._match_rules.reset()
+    else:
+      self._match_rules.update(gamestate)
     return gamestate
 
   def step(self) -> melee.GameState:

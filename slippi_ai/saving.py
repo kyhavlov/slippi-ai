@@ -139,6 +139,7 @@ def policy_from_config(config: dict) -> policies.Policy:
           num_players=config['embed'].get('num_players', 4),
           with_randall_phase=config['embed'].get('with_randall_phase', True),
           with_randall_xy=config['embed'].get('with_randall_xy', False),
+          with_match_time=config['embed'].get('with_match_time', False),
           items_config=dataclass_from_dict(
               embed.ItemsConfig, config['embed'].get('items', {}))),
       **config['policy'],

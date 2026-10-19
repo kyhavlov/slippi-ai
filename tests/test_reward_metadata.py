@@ -153,7 +153,11 @@ class RewardMetadataTest(unittest.TestCase):
     env._num_envs, env._num_players = 2, 3
     env._observation_frame = frame
     env._env = SimpleNamespace(t=1, buffers=SimpleNamespace(reward_events=events))
-    env._receiver = SimpleNamespace(sources=sources, age=np.array([128, 129]),
+    from slippi_ai.sim_env.scenario_runtime import Endgame
+    env._scenario = object.__new__(Endgame)
+    env._scenario.owner = env
+    env._scenario.bank = SimpleNamespace(prefix=128)
+    env._scenario.receiver = SimpleNamespace(sources=sources, age=np.array([128, 129]),
                                      bank=SimpleNamespace(prefix=128))
     output = np.empty(6, native_reward.FRAME_DTYPE)
     env.write_reward_data(output, np.zeros(2, bool))
