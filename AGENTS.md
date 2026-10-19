@@ -6,6 +6,7 @@
 > correctly.
 
 ## Rules
+- Never add or enable mid-run evaluations, calibration/holdout passes, periodic model-wide hashes or scans, or other extra assessment work in PPO/training runs without explicit user approval. Disclose the expected training overhead before asking. Do not silently insert diagnostic work into the training loop; ordinary training metrics, existing numerical guards, and checkpoint saves are distinct from added assessments.
 - Do not ever add 'skip' annotations to tests, for any reason (dependencies missing or otherwise). If you can't figure out a dependency error, ask me to help resolve it.
 - Do not ever add try/except around imports. Imports MUST succeed, period. If they don't we will fix that root problem. Adding conditionals around import success is UNACCEPTABLE.
 
@@ -59,10 +60,14 @@
   into a blank pane that requires the user to tail a separate file.
   Leave `remain-on-exit` off and remove completed sessions/panes created for
   the task before finishing. Retain the log files, not dead tmux panes.
-- Run training, evaluation, conversion, and performance workloads on `training-host`
-  in `/mnt/nvme-data/slippi-ai`, using its `.venv` environment. Do not run these
-  workloads on the local workstation, except the explicitly authorized local checkpoint
-  league on the 4090s; see `docs/checkpoint_league.md`.
+- While a training run is active on `training-host`, do not add workloads there.
+  Run short, modest evaluation/validation workloads locally; do not start a
+  long or intensive additional workload under that local allowance.
+- When training-host is available or the user explicitly authorizes it, run
+  training, evaluation, conversion, and performance workloads there in
+  `/mnt/nvme-data/slippi-ai`, using its `.venv` environment. The authorized local
+  checkpoint league also runs on the workstation's 4090s; see
+  `docs/checkpoint_league.md`.
 - Launch workloads through `python scripts/with_discord_priority.py -- COMMAND`.
   It polls `http://127.0.0.1:8765/activity` and pauses the workload process group
   whenever a Discord session is active or the endpoint is unavailable. Keep
@@ -110,8 +115,25 @@ learning before rejecting slower starts or favoring more aggressive updates.
   `scripts/eval_decomp_demo.sh`. See `docs/decomp_fp16_rl.md` for native source
   requirements, TensorFlow conversion, measured throughput, and validation.
 - Use a four-second reward half-life for new RL experiments unless explicitly overridden.
-- Fountain of Dreams is singles-only. Never use it for regular 2v1/2v2
-  training games or combo drills; team formats use the other five stages.
+- Exclude Fountain of Dreams from every training scenario, including singles
+  and practice. Use the other five stages; the training objective is doubles strength.
+- Size native RL batches around measured large microbatches with Discord memory
+  reserved, then choose the total learning batch as an integer multiple. Do not
+  assume four accumulated microbatches or copy a critic-only batch into joint RL
+  without checking prior capacity results and full-PPO end-to-end throughput.
+- When settings or runtime changes can affect throughput or memory, compare
+  against recent successful runs using the same FPS definition and full-loop
+  timings. Unchanged configurations reuse verified capacity/throughput results;
+  do not repeat benchmarks on every run or for changes that do not affect compute.
+  Before reducing microbatch size or changing simulator worker counts, inspect
+  prior capacity results and current memory headroom, then test only a small,
+  reasoned set of full-PPO candidates. Size the learning batch around a measured
+  large microbatch and preserve curriculum proportions. Report worker count
+  separately from environments per worker. Investigate material regressions in
+  both rollout and learner cost; do not dismiss them as curriculum/frame-count
+  effects. Report changed settings and measured throughput before long-run launch.
+  Preserve objectives, numerical guards, and Discord memory reserve; never gain
+  apparent FPS by removing required work or changing accounting.
 - For native JAX RL, retain numbered checkpoints every **1,000 policy updates**
   (`config.runtime.save_every_policy_updates=1000`) on new runs and the next
   restart of existing runs. Keep the rolling `latest.pkl` save separate; do not
@@ -130,6 +152,7 @@ learning before rejecting slower starts or favoring more aggressive updates.
 - `python scripts/value_trace.py --model_path=... --replay_path=...` plots value-function predictions vs. realized rewards for a replay (outputs PNG + CSV).
 
 ## Testing & Validation
+- Discordbot flow coverage must use a lean set of real integration tests with actual checkpoints and Dolphin sessions. Do not add unit/mock flow tests or replace the menu, controller, worker, or inference behavior being checked. Run `slippi_ai.discordbot.tests.test_flows` as documented in its README and verify observed game outcomes and resource cleanup.
 - Python tests under `tests/` (e.g., `tests/networks_test.py:1`, `tests/rl_lib_test.py:1`); run via `pytest` or targeted scripts.
 - Shell harnesses (`tests/train_two.sh:1`, `tests/training_test.sh:1`) sanity-check CLI entrypoints.
 - `test_output.sh` and `test_imports.py` help verify environment imports without full training.
@@ -211,7 +234,12 @@ learning before rejecting slower starts or favoring more aggressive updates.
   - add a 'Zelda penalty' for existing as zelda per-frame to incentivize it to switch back to sheik quickly. 
   - Normalize reward between singles/doubles games somehow, not sure exactly how this should work.
 - Native JAX RL now supports mixed 1v1/2v1/2v2 groups and natural endgame starts; see [mixed simulator training](docs/mixed_sim_training.md). The older Dolphin mixed-env plan remains in docs/rl_mixed_envs_plan.md.
+- Configure native match and practice groups with the explicit scenario list;
+  see [scenario ownership, configuration and migration](docs/sim_scenarios.md).
+  Keep final reward arithmetic in the MSL C kernel and preserve existing live
+  adjustment controls when extending it.
 - Native JAX RL supports dynamic character/name allowlists with reset-time exposure balancing; see [character/name sampling](docs/dynamic_character_names.md). Checkpoint league `--trained-names` evaluates each model with its own trained pairings.
+- Native team-save practice (refresh a hogged teammate, scripted Fox hog, escape reward, self-play): see [team-save practice](docs/team_save_practice.md).
 - Native JAX RL can graft a team-win predictor onto existing checkpoints; see
   [win-probability training](docs/win_probability.md) for actor auxiliary
   gradients, multi-rollout targets, opening calibration, and optional win advantages.
