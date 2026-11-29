@@ -62,6 +62,7 @@ class RuntimeConfig:
     shutdown_timeout_s: float = 15.0
     recent_session_limit: int = 32
     runtime_dir: Path = Path('discordbot/runtime-v2')
+    ray_temp_dir: Path = Path('/tmp/slippi-discordbot-ray')
     log_dir: Path = Path('discordbot/logs-v2')
     incident_dir: Path = Path('discordbot/incidents-v2')
 
@@ -203,7 +204,7 @@ def load_config(path: str | Path) -> ServiceConfig:
         'max_sessions', 'launch_timeout_s', 'menu_timeout_s',
         'stall_timeout_s', 'status_poll_s', 'maintenance_interval_s',
         'rpc_timeout_s', 'shutdown_timeout_s', 'recent_session_limit',
-        'runtime_dir', 'log_dir', 'incident_dir',
+        'runtime_dir', 'ray_temp_dir', 'log_dir', 'incident_dir',
     })
     runtime = RuntimeConfig(
         max_sessions=int(runtime_raw.get('max_sessions', 2)),
@@ -220,6 +221,8 @@ def load_config(path: str | Path) -> ServiceConfig:
         recent_session_limit=int(runtime_raw.get('recent_session_limit', 32)),
         runtime_dir=_resolve(
             root_dir, str(runtime_raw.get('runtime_dir', 'discordbot/runtime-v2'))),
+        ray_temp_dir=_resolve(
+            root_dir, str(runtime_raw.get('ray_temp_dir', '/tmp/slippi-discordbot-ray'))),
         log_dir=_resolve(
             root_dir, str(runtime_raw.get('log_dir', 'discordbot/logs-v2'))),
         incident_dir=_resolve(

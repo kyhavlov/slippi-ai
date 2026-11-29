@@ -51,6 +51,7 @@ rpc_timeout_s = 10
 shutdown_timeout_s = 15
 recent_session_limit = 32
 runtime_dir = "discordbot/runtime-v2"
+ray_temp_dir = "/mnt/nvme-data/ray-discordbot"
 log_dir = "discordbot/logs-v2"
 incident_dir = "discordbot/incidents-v2"
 

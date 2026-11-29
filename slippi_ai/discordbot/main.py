@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
-from logging.handlers import QueueHandler, QueueListener
+from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 import os
 from pathlib import Path
 import queue
@@ -19,6 +19,7 @@ from slippi_ai.discordbot.inference.router import InferenceRouter
 from slippi_ai.discordbot.model_catalog import ModelCatalog
 from slippi_ai.discordbot.operations import OperationsServer
 from slippi_ai.discordbot.preflight import run_preflight
+from slippi_ai.discordbot.ray_runtime import start_ray
 from slippi_ai.discordbot.telemetry import Telemetry
 
 
@@ -43,7 +44,8 @@ def _configure_logging(log_dir: Path) -> QueueListener:
         '%(asctime)s %(levelname)s %(processName)s %(name)s: %(message)s')
     stream = logging.StreamHandler(sys.stdout)
     stream.setFormatter(formatter)
-    service_file = logging.FileHandler(log_dir / 'service.log')
+    service_file = RotatingFileHandler(
+        log_dir / 'service.log', maxBytes=16 * 1024 * 1024, backupCount=2)
     service_file.setFormatter(formatter)
     log_queue: queue.Queue = queue.Queue()
     listener = QueueListener(
@@ -66,7 +68,7 @@ def run(argv=None) -> None:
     inference = None
     ray_started = False
     try:
-        ray.init(log_to_driver=True)
+        start_ray(config.runtime.ray_temp_dir)
         ray_started = True
         catalog = ModelCatalog(
             config.models,

@@ -57,6 +57,13 @@ weights from both legacy and native JAX checkpoints. Names, character support,
 delay, and training metadata are retained. Keep training originals elsewhere;
 the exported files are for inference only.
 
+Before publishing a new model, run its GPU warmup and a real Dolphin game using
+the server's actual code and environment. Catalog reload and preflight do not
+execute each model; service startup warms only the default model.
+Deploy required observation support alongside newer checkpoints, including their
+match-clock and ledge-limit inputs. Check older models still work after such an
+update.
+
 All checkpoints receive full live observations, including projectiles and
 Randall coordinates (`legacy_observation_compat=False`). Each checkpoint's
 embedding configuration determines which fields its policy consumes.
@@ -82,6 +89,23 @@ Service output is written to `discordbot/logs-v2/service.log`, structured
 events to `discordbot/logs-v2/events.jsonl`, cached status to
 `discordbot/runtime-v2/status.json`, and failure captures to
 `discordbot/incidents-v2/`.
+
+Ray uses eight logical CPUs and starts workers on demand. Periodic internal
+statistics and per-task timeline recording are disabled; warnings and errors
+remain enabled. Native/system Ray logs rotate at 8 MiB with two backups. The
+service log rotates at 16 MiB with two backups. Once a minute, service maintenance
+also rolls over oversized raw worker stdout/stderr, retaining an 8 MiB tail and
+two backups. These streams use copytruncate, so concurrent diagnostic lines can
+be lost at rollover. Worker output stays in these files instead of being copied
+to the driver console; Ray task exceptions still propagate to the service.
+Avoid per-frame prints in workers.
+
+The training-host configuration puts Ray sessions on NVMe at
+`/mnt/nvme-data/ray-discordbot`, not the root filesystem's `/tmp`. Set
+`runtime.ray_temp_dir` to a short, writable path on other hosts (Ray's Unix socket
+paths have a length limit). Startup retains the two newest stopped Discordbot
+Ray sessions, plus any still-running sessions. Cleanup only removes directories
+marked as belonging to Discordbot; other Ray jobs and their logs are untouched.
 
 ## Inspect A Running Service
 

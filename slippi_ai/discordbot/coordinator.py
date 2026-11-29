@@ -38,6 +38,7 @@ from slippi_ai.discordbot.model_catalog import (
     ModelCatalogError,
     resolve_bot_specs,
 )
+from slippi_ai.discordbot.ray_runtime import maintain_ray_logs
 from slippi_ai.discordbot.resources import (
     CapacityError,
     CapacityLease,
@@ -897,10 +898,15 @@ class ServiceCoordinator:
         self.telemetry.close()
 
     async def _maintenance_loop(self) -> None:
+        next_log_maintenance = 0.0
         while not self._closed:
             try:
                 await asyncio.sleep(self.config.runtime.maintenance_interval_s)
                 await self.gc()
+                if time.monotonic() >= next_log_maintenance:
+                    await asyncio.to_thread(
+                        maintain_ray_logs, self.config.runtime.ray_temp_dir)
+                    next_log_maintenance = time.monotonic() + 60
                 self._publish_snapshot()
             except asyncio.CancelledError:
                 return

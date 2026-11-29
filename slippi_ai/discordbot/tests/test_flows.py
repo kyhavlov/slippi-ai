@@ -20,6 +20,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 
@@ -36,6 +37,7 @@ from slippi_ai.discordbot.domain import BotSpec, ErrorCode, PlaystyleIntent, Use
 from slippi_ai.discordbot.inference.router import InferenceRouter
 from slippi_ai.discordbot.model_catalog import ModelCatalog
 from slippi_ai.discordbot.operations import OperationsServer
+from slippi_ai.discordbot.ray_runtime import start_ray
 from slippi_ai.discordbot.telemetry import Telemetry
 
 
@@ -55,7 +57,7 @@ def lobby(three_players=False):
 
 
 class Flows:
-    def __init__(self, args):
+    def __init__(self, args, ray_temp_dir):
         self.args = args
         self.artifacts = args.artifacts.resolve()
         self.artifacts.mkdir(parents=True, exist_ok=False)
@@ -78,6 +80,7 @@ class Flows:
             runtime=dataclasses.replace(base.runtime, status_poll_s=.1,
                                         stall_timeout_s=10,
                                         runtime_dir=self.artifacts / 'runtime',
+                                        ray_temp_dir=ray_temp_dir,
                                         log_dir=self.artifacts / 'logs',
                                         incident_dir=self.artifacts / 'incidents'),
         )
@@ -490,11 +493,14 @@ def main():
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     os.environ['DISCORDBOT_INTEGRATION_RUN'] = str(args.artifacts.resolve())
-    ray.init(num_cpus=8, num_gpus=1, log_to_driver=False)
-    try:
-        asyncio.run(Flows(args).run())
-    finally:
-        ray.shutdown()
+    # Keep test sessions apart from service logs and below Ray's socket path limit.
+    with tempfile.TemporaryDirectory(prefix='slippi-ray-', dir='/tmp') as directory:
+        ray_temp_dir = Path(directory)
+        start_ray(ray_temp_dir)
+        try:
+            asyncio.run(Flows(args, ray_temp_dir).run())
+        finally:
+            ray.shutdown()
 
 
 if __name__ == '__main__':

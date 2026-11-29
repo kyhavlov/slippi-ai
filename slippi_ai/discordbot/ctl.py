@@ -82,9 +82,10 @@ def _offline_preflight(config_path: str, json_output: bool) -> None:
     from slippi_ai.discordbot.config import load_config
     from slippi_ai.discordbot.model_catalog import ModelCatalog
     from slippi_ai.discordbot.preflight import run_preflight
+    from slippi_ai.discordbot.ray_runtime import start_ray
 
     config = load_config(config_path)
-    ray.init(log_to_driver=True)
+    start_ray(config.runtime.ray_temp_dir)
     catalog = ModelCatalog(
         config.models,
         config.runtime.runtime_dir / 'model-metadata-v1.pkl',
