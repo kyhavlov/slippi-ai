@@ -229,3 +229,67 @@ assignments share the character/name/stage layout; validate conditioning names
 against each checkpoint. Preserve existing databases, pinned runtimes and saved
 progress pages as historical artifacts. The separate checkpoint-progress
 launcher and web application have been removed; select matchups explicitly.
+
+## Batched evaluation across observation layouts
+
+Use `scripts/evaluate_checkpoint_batch.py` to run a pair plan in one inference
+process. Every pair specifies `step_a` and `step_b`. Multi-GPU plans require
+`device_groups`, which assigns the exact checkpoint paths used by the pairs to
+visible GPU indices. Pass both GPUs through `--gpu 0,1`. Each group batches its
+compatible checkpoint weights, and simulation workers serve all pairings
+concurrently. The V56/V31/V49 plan uses V31+V49 on
+GPU0 and V56 on GPU1, with original weights and inputs unchanged.
+
+`--check-frames` runs a bounded full-size validation without importing games.
+Health output records actual recurrent-state and output devices, player counts,
+checkpoint blocks, one-process ownership and per-pair completion counts. Preserve
+an established schedule with `schedule_gpus` and `seed`; `schedule_gpus` defines
+logical result shards, while `device_groups` defines physical model placement.
+Each pair may override `protocol`, `profile`, `schedule_gpus`, and `seed` to
+preserve progression and historical schedules within the same batch. Omitted
+fields inherit the plan defaults. Keep different rating pools separate when
+publishing results. Set `inference_seed` explicitly for the shared sampling
+stream. If batching encounters a blocker, report it before changing the plan.
+
+### Finished games and inactivity adjudication
+
+The shared evaluator runs one scheduled game per lane. Completed native lanes
+are held and completed simulation slots are stopped. The CLI keeps inference
+shapes fixed. In the evaluator's optional compaction mode, recurrent state and
+delayed actions retain stable player identities when finished rows are removed.
+Health output separates actual `env_frames`, padded `forward_player_frames`,
+and `slot_capacity_frames`. Earlier batched FPS reports used slot capacity,
+so compare those older numbers with care.
+
+A batch protocol may set `inactivity_frames` (zero by default). At 1,800, a game
+ends after 30 consecutive active seconds without a damage increase or stock
+change. Existing stock/percent adjudication resolves it; records and summaries
+identify inactivity timeouts separately. This changes gameplay rules and the
+profile, independently of finished-game pruning. Report cutoff frequency and
+its potential effect when comparing with earlier results.
+
+For a remote rental, check CPU instruction support against the pinned native
+binary before transferring checkpoints: the current V55 binary uses AVX-512.
+Retain the native/data hashes and policy contents. Inference-only deployment
+copies may omit unused training state, but must carry a manifest linking their
+actual file hashes and policy-content hashes to the original checkpoint hashes.
+Keep remote raw results unchanged when restoring original identities in the
+local bank. Use explicit native/data paths, sufficient shared memory and file
+descriptors, and verify the intended CUDA devices before scored execution.
+
+
+### Mixed input layouts in a shared batch
+
+An explicit `evaluate_checkpoint_batch.py` plan can place multiple compatible
+model groups on the same device with a `device_groups` list, for example
+`[{"device": 0, "paths": ["old.pkl"]}, {"device": 0, "paths": ["new_ref.pkl"]},
+{"device": 1, "paths": ["candidate.pkl"]}]`. Each checkpoint must appear exactly
+once; policy and observation configurations must match within each group.
+Balance total player rows and expected inference work across devices, summing
+all groups on each device. Retained device-to-paths mapping plans remain readable.
+
+The batch runner is work in progress. It uses fixed inference shapes by default
+and excludes completed comparisons before loading policies. Each attempt writes
+completed games to a separate `games-*.jsonl` file, with a matching plan, before
+the final league import. A failed attempt leaves that evidence available; partial
+files are not automatically resumed or included in ratings.

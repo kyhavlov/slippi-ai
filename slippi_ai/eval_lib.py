@@ -566,6 +566,7 @@ class JaxDelayedAgent:
       seed: int = 0,
       fake: bool = False,
       async_inference: bool = False,
+      policy=None,
       **agent_kwargs,
   ):
     sample_kwargs = {} if sample_kwargs is None else sample_kwargs
@@ -587,8 +588,9 @@ class JaxDelayedAgent:
 
     self.observation_filter = observations.ObservationFilter(
         observations.config_from_checkpoint(state['config']))
-    policy = tf_checkpoint.load_policy_from_tf_state(
-        state, param_dtype='float32')
+    if policy is None:
+      policy = tf_checkpoint.load_policy_from_tf_state(
+          state, param_dtype='float32')
 
     self._batch_steps = batch_steps
     self._map_fn = jax_utils.fast_map

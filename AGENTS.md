@@ -82,6 +82,17 @@
   immutable checkpoints and retain completed games for future historical
   matchups. See `docs/checkpoint_league.md`. Compare ratings within compatible
   evaluation profiles, and use fresh shared-protocol games across generations.
+- Batch requested matchups together in one inference process. Group checkpoints
+  with compatible input layouts on each GPU; older and newer layouts can run on
+  separate GPUs while sharing simulation workers. Do not silently serialize
+  evaluations or launch independent inference processes. Report a batching
+  blocker to the user before changing the requested execution plan.
+- Before launching a multi-GPU evaluation, check player-row allocation and
+  expected inference work per GPU, alongside memory and input compatibility.
+  Balance the workload; do not accept a strongly uneven slot distribution just
+  because checkpoints have different input layouts. If the evaluator cannot
+  express a balanced assignment while preserving compatible joined batches,
+  report that limitation before launching rather than silently underusing a GPU.
 
 ### 1. Build / Update Dataset
 1. Drop .slp archives into `data/Raw`.
