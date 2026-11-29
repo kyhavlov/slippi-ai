@@ -56,4 +56,21 @@ log_dir = "discordbot/logs-v2"
 incident_dir = "discordbot/incidents-v2"
 
 [models.character_defaults.rl_doubles_d21_v6_72k]
+MARTH = "Dragunov"
+FOX = "Cody"
+SHEIK = "Darkatma"
+FALCO = "Ralph"
+CPTFALCON = "Amsa"
+PEACH = "Darkatma"
 JIGGLYPUFF = ["Dragunov", "Darkatma"]
+YOSHI = "Amsa"
+
+[models.character_defaults.rl_doubles_d21_v7_latest]
+MARTH = "Dragunov"
+FOX = "Cody"
+SHEIK = "Darkatma"
+FALCO = "Ralph"
+CPTFALCON = "Amsa"
+PEACH = "Darkatma"
+JIGGLYPUFF = ["Dragunov", "Darkatma"]
+YOSHI = "Amsa"
