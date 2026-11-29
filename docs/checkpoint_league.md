@@ -155,7 +155,7 @@ status, team assignment, and each victim's counters.
 ## Evaluation and metric definitions
 
 Defaults: four stocks, eight-minute cap, the run's eight-character pool (Fox,
-Falco, Sheik, Marth, Falcon, Peach, Puff, Yoshi), all six supported stages,
+Falco, Sheik, Marth, Falcon, Peach, Puff, Yoshi), the five team stages,
 stochastic FP16 JAX inference, and `Master Player` name conditioning for both
 models. Character counts are balanced per port; stage counts are approximately
 equal. Every initial layout is evaluated with both model/team assignments.
@@ -166,6 +166,17 @@ Timeouts use the existing evaluator's remaining-team-stocks, then living-team-
 percent comparison; an exact tie remains a draw. Reports retain timeout counts.
 Win-rate intervals are the existing nominal game-level Wilson 95% intervals;
 the paired layout structure can correlate outcomes.
+
+The September 28 V53 audit found that native stockout termination can lag team
+elimination by 60 frames. Both recorded draws in that comparison were real V53
+wins followed by the survivor dying during the extra simulation time. Original
+bank records are retained, with the outcome correction documented in the
+[dated audit](experiment_history/2026-09-28.md#v53-draw-accounting--false-draws-confirmed-by-exact-replay).
+MSL `54a2f4a4` now resolves stockout at the end of the complete gameplay frame
+and freezes finished matches. Slippi-AI also passes the absolute gameplay-frame
+limit without subtracting startup. The September 28 evaluation of V53 33,012
+uses these validated fixes under new profile `c85a939f1bfc0c51`, with a fresh
+V53 25,596–V49 baseline. Keep the older profiles separate.
 
 TrueSkill treats a checkpoint controlling two teammates as one competitor,
 uses `tau=0` because checkpoints do not change, and permits draws with probability
@@ -209,3 +220,12 @@ Native `make native-smoke` covers punish continuity, exact passes, release
 boundaries, KO closure, and friendly-fire interruption. Simulator environment
 tests cover terminal statistics before reset. The initial comparison and its
 provenance are retained in the bank, independently of training checkpoints.
+
+## Explicit team pools
+
+`docs/examples/checkpoint_teams.json` contains the retained 15-team protocol.
+Pass it with `--team-pool` when preparing league comparisons. Both team
+assignments share the character/name/stage layout; validate conditioning names
+against each checkpoint. Preserve existing databases, pinned runtimes and saved
+progress pages as historical artifacts. The separate checkpoint-progress
+launcher and web application have been removed; select matchups explicitly.

@@ -1,13 +1,59 @@
+import json
 import unittest
 
 import numpy as np
 import melee
 
-from scripts.run_evaluator import balanced_assignments, names_for_ports, side_indices
+from scripts.run_evaluator import balanced_assignments, names_for_ports, side_indices, team_pool_assignments
 from slippi_ai.sim_env.matchmaking import checkpoint_names
 
 
 class AssignmentTest(unittest.TestCase):
+  def test_team_pool_preserves_pairings_and_samples_independently(self):
+    from pathlib import Path
+    teams = json.loads((Path(__file__).resolve().parents[1] /
+                        'docs/examples/checkpoint_teams.json').read_text())
+    pool = tuple(melee.Character[c] for c in
+                 ('FOX', 'FALCO', 'SHEIK', 'MARTH', 'CPTFALCON', 'PEACH', 'JIGGLYPUFF', 'YOSHI'))
+    a, names = team_pool_assignments(np.random.default_rng(7), teams, pool, 3000)
+    again = team_pool_assignments(np.random.default_rng(7), teams, pool, 3000)
+    np.testing.assert_array_equal(a, again[0])
+    np.testing.assert_array_equal(names, again[1])
+    allowed = {tuple(sorted((c.upper(), n) for c, n in team)) for team in teams}
+    rosters = [[tuple(sorted((pool[a[lane, p]].name, names[lane, p]) for p in ports))
+                for ports in ((0, 3), (1, 2))] for lane in range(len(a))]
+    self.assertEqual({team for row in rosters for team in row}, allowed)
+    mirrors = sum(left == right for left, right in rosters) / len(rosters)
+    self.assertGreater(mirrors, .04)
+    self.assertLess(mirrors, .10)
+    # Name batching must preserve each team's physical-port assignments.
+    self.assertEqual(names_for_ports(names, (1, 4)), names[:, [0, 3]].T.reshape(-1).tolist())
+
+  def test_team_pool_validates_unsampled_entries(self):
+    pool = (melee.Character.FOX,)
+    teams = [[['fox', 'Cody'], ['fox', 'Ralph']]]
+    state = dict(name_map={'Cody': 0})
+    with self.assertRaisesRegex(ValueError, 'missing'):
+      team_pool_assignments(np.random.default_rng(0), teams, pool, 0, [state])
+    state['name_map']['Ralph'] = 1
+    state['rl_config'] = dict(agent=dict(name=['Cody'], name_allowlist='FOX:Cody'))
+    with self.assertRaisesRegex(ValueError, 'training rules'):
+      team_pool_assignments(np.random.default_rng(0), teams, pool, 0, [state])
+    with self.assertRaisesRegex(ValueError, 'two-player'):
+      team_pool_assignments(np.random.default_rng(0), [], pool, 1)
+
+  def test_character_domain_includes_explicit_scenario_pools(self):
+    actor = dict(use_sim_envs=True, sim_character_pool='fox', scenarios=json.dumps([
+        dict(type='1v1'), dict(type='2v2', characters=['sheik'])]))
+    state = dict(name_map={'Master Player':0},
+                 rl_config=dict(actor=actor, agent=dict(name=['Master Player'])))
+    roster = np.array([[melee.Character.FOX.value, melee.Character.SHEIK.value]])
+    assigned, _ = checkpoint_names(np.random.default_rng(0), state, roster, None)
+    np.testing.assert_array_equal(assigned, [['Master Player', 'Master Player']])
+    with self.assertRaisesRegex(ValueError, 'outside'):
+      checkpoint_names(np.random.default_rng(0), state,
+                       np.array([[melee.Character.MARTH.value]]), None)
+
   def test_each_checkpoint_uses_its_own_training_pairings(self):
     names = ['Master Player', 'Cody', 'Ralph', 'Darkatma', 'Dragunov']
     actor = dict(use_sim_envs=True, sim_character_pool='fox,falco,sheik,marth')

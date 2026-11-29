@@ -34,6 +34,7 @@ class CheckpointLeagueTest(unittest.TestCase):
       self.db.execute('INSERT INTO runs VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)',
                       (run_id, run_id, profile, *self.models, 7, 'running', json.dumps(self.config)))
 
+
   def result(self):
     games = [dict(round=i // 2, model_a_team=i // 2, env_id=i % 2, episode_id=0,
                   winner_model='model_a', stage='BATTLEFIELD', frames=500,
@@ -43,12 +44,35 @@ class CheckpointLeagueTest(unittest.TestCase):
                 character_pool='fox,falco', stage_pool='battlefield', name_pool='', max_game_frames=1000,
                 game_records=games, rounds=[dict(seconds=1)])
 
+  def test_team_pool_provenance_and_rosters_are_validated(self):
+    import melee
+    self.config['team_pool'] = [[['fox', 'Cody'], ['falco', 'Ralph']]]
+    with self.db:
+      self.db.execute('UPDATE runs SET config=? WHERE id=?', (json.dumps(self.config), 'first'))
+    result = self.result()
+    with self.assertRaisesRegex(ValueError, 'team pool'):
+      league.finish_run(self.db, 'first', [result])
+    result['team_pool'] = self.config['team_pool']
+    with self.assertRaisesRegex(ValueError, 'assigned characters'):
+      league.finish_run(self.db, 'first', [result])
+    for game in result['game_records']:
+      game['assigned_characters'] = [melee.Character.FOX.value, melee.Character.FALCO.value,
+                                     melee.Character.FOX.value, melee.Character.FALCO.value]
+      game['names'] = ['Cody', 'Ralph', 'Cody', 'Ralph']
+    result['game_records'][0]['names'][0] = 'Ralph'
+    with self.assertRaisesRegex(ValueError, 'roster'):
+      league.finish_run(self.db, 'first', [result])
+    result['game_records'][0]['names'][0] = 'Cody'
+    league.finish_run(self.db, 'first', [result])
+
+
   def test_pool_uses_content_identity_and_rejects_latest(self):
     same = self.root / 'same.pkl'
     same.write_bytes(b'a')
     self.assertEqual(league.register_model(self.db, same), self.models[0])
     with self.assertRaises(ValueError):
       league.register_model(self.db, self.root / 'latest.pkl')
+
 
   def test_victim_counters_map_to_attacking_team(self):
     game = dict(combat=[counters(value) for value in (10, 20, 30, 40)])
@@ -152,6 +176,26 @@ class CheckpointLeagueTest(unittest.TestCase):
     for game in result['game_records']:
       game['names'] = ['a', 'b', 'b', 'a']
     league.finish_run(self.db, 'first', [result])
+
+  def test_tail_rule_limits_forced_outcomes_and_reports_them_separately(self):
+    self.config['tail_fraction'] = .25
+    with self.db:
+      self.db.execute('UPDATE runs SET config = ? WHERE id = ?',
+                      (json.dumps(self.config), 'first'))
+    result = self.result()
+    with self.assertRaisesRegex(ValueError, 'tail rule'):
+      league.finish_run(self.db, 'first', [result])
+    result['tail_fraction'] = .25
+    for game in result['game_records'][:2]:
+      game['tail_timeout'] = True
+    with self.assertRaisesRegex(ValueError, 'Too many forced tail'):
+      league.finish_run(self.db, 'first', [result])
+    result['game_records'][1]['tail_timeout'] = False
+    summary = league.finish_run(self.db, 'first', [result])
+    self.assertEqual(summary['games'], 4)
+    self.assertEqual(summary['tail_timeouts'], 1)
+    self.assertEqual(summary['timeouts'], 1)
+    self.assertEqual(summary['inactivity_timeouts'], 0)
 
   def test_common_allowlist_is_part_of_the_evaluation_protocol(self):
     self.config['name_allowlist'] = 'ALL:Master Player,FOX:Cody,FALCO:Ralph'

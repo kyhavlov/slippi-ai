@@ -29,6 +29,43 @@ def balanced_assignments(rng, choices, num_envs, num_players):
       for _ in range(num_players)])
 
 
+def team_pool_assignments(rng, teams, pool, num_envs, states=()):
+  """Sample whole teams independently, with teammates shuffled over their ports."""
+  import numpy as np
+  import melee
+  from slippi_ai import nametags
+  from slippi_ai.sim_env.matchmaking import checkpoint_names
+
+  if not teams or any(len(team) != 2 for team in teams):
+    raise ValueError('Team pool must contain two-player teams')
+  resolved = [[(melee.Character[character.upper()], nametags.normalize_name(name))
+               for character, name in team] for team in teams]
+  for team in resolved:
+    for character, name in team:
+      if character not in pool or not name:
+        raise ValueError('Team pool contains an unsupported character or empty name')
+      for state in states:
+        if name not in state.get('name_map', {}):
+          raise ValueError(f'Team name missing from checkpoint: {name}')
+  # Validate every pool entry, including teams not drawn in this particular batch.
+  characters = np.array([[c.value for c, _ in team] for team in resolved])
+  for state in states:
+    if state.get('rl_config') or state.get('agent_config'):
+      _, rules = checkpoint_names(np.random.default_rng(0), state, characters, 'Master Player')
+      if any(name not in rules[c.name.lower()] for team in resolved for c, name in team):
+        raise ValueError('Team pool includes pairs outside checkpoint training rules')
+  assignments = np.empty((num_envs, 4), int)
+  names = np.empty((num_envs, 4), object)
+  for lane in range(num_envs):
+    for ports in ((0, 3), (1, 2)):
+      team = resolved[int(rng.integers(len(resolved)))]
+      for port, member in zip(ports, rng.permutation(2)):
+        character, name = team[member]
+        assignments[lane, port] = pool.index(character)
+        names[lane, port] = name
+  return assignments, names
+
+
 def names_for_ports(assignments, ports):
   """Agent batches concatenate all environments for each physical port."""
   return assignments[:, [port - 1 for port in ports]].T.reshape(-1).tolist()
@@ -70,11 +107,12 @@ if __name__ == '__main__':
   NAME_POOL = flags.DEFINE_string('name_pool', '', 'Balanced shuffled names per port; empty uses agent.name.')
   TRAINED_NAMES = flags.DEFINE_boolean('trained_names', False, 'Use each checkpoint\'s trained character/name rules.')
   NAME_ALLOWLIST = flags.DEFINE_string('name_allowlist', '', 'Restrict both checkpoints to these legal character/name pairs.')
+  TEAM_POOL = flags.DEFINE_string('team_pool', '', 'JSON file of explicit two-player character/name teams.')
   NUM_GAMES = flags.DEFINE_integer('num_games', 128, 'Total recorded sim games across assignments.')
   SWAP_SIDES = flags.DEFINE_boolean('swap_sides', True, 'Evaluate both model/team assignments.')
   PARALLEL_SIDES = flags.DEFINE_boolean('parallel_sides', False, 'Batch both model/team assignments in one pass.')
   SEED = flags.DEFINE_integer('seed', 0, 'Matchup and native simulator seed.')
-  MAX_GAME_FRAMES = flags.DEFINE_integer('max_game_frames', 28800, 'Last sim game frame; the countdown starts at -123.')
+  MAX_GAME_FRAMES = flags.DEFINE_integer('max_game_frames', 28800, 'Last sim game frame; 28800 gives eight minutes after negative startup frames.')
   OUTPUT_JSON = flags.DEFINE_string('output_json', None, 'Write sim evaluation results and game records.')
   COMBAT_STATS = flags.DEFINE_boolean('combat_stats', False, 'Record native punish and handoff statistics.')
   NUM_ENV_STEPS = flags.DEFINE_integer(
@@ -214,8 +252,14 @@ if __name__ == '__main__':
     name_assignments = None
     model_names = None
     name_rules = None
-    if sum(bool(x) for x in (TRAINED_NAMES.value, NAME_POOL.value, NAME_ALLOWLIST.value)) > 1:
-      raise ValueError('Choose one of --trained_names, --name_pool, or --name_allowlist')
+    team_pool = json.loads(Path(TEAM_POOL.value).read_text()) if TEAM_POOL.value else None
+    if sum(bool(x) for x in (TRAINED_NAMES.value, NAME_POOL.value, NAME_ALLOWLIST.value, TEAM_POOL.value)) > 1:
+      raise ValueError('Choose only one name mode or --team_pool')
+    if TEAM_POOL.value:
+      if num_players != 4:
+        raise ValueError('--team_pool requires doubles')
+      assignments, name_assignments = team_pool_assignments(
+          rng, team_pool, pool, layout_count, [kwargs['state'] for kwargs in configs])
     if TRAINED_NAMES.value or NAME_ALLOWLIST.value:
       from slippi_ai.sim_env.matchmaking import checkpoint_names
       rosters = np.asarray([c.value for c in pool])[assignments]
@@ -320,7 +364,7 @@ if __name__ == '__main__':
         name_pool=NAME_POOL.value,
         trained_names=TRAINED_NAMES.value,
         name_allowlist=NAME_ALLOWLIST.value,
-        name_rules=name_rules,
+        name_rules=name_rules, team_pool=team_pool,
         max_game_frames=MAX_GAME_FRAMES.value, swap_sides=SWAP_SIDES.value,
         parallel_sides=parallel_sides,
         games=len(records), wins=wins, losses=losses, ties=ties,

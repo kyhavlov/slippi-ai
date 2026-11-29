@@ -47,7 +47,7 @@ def model(db, value, label=None, step=None):
   return dict(row)
 
 
-def prepare(db, bank, args):
+def prepare(db, bank, args, *, team_pool=None):
   from melee_sim import _native
 
   a = model(db, args.model_a, args.label_a, args.step_a)
@@ -82,7 +82,25 @@ def prepare(db, bank, args):
       dtype='float16', batch_steps=8,
       packages={name: version(name) for name in ('jax', 'jaxlib', 'numpy', 'trueskill')},
       num_players=4, parallel_sides=True, trueskill_tau=0, trueskill_draw_probability=.01)
+  if args.team_pool:
+    team_pool = json.loads(Path(args.team_pool).read_text())
+  if args.team_pool or team_pool is not None:
+    if not isinstance(team_pool, list) or not team_pool:
+      raise ValueError('Team pool must contain a nonempty JSON list of teams')
+    protocol['team_pool'] = team_pool
+    # Retain the protocol fields used by existing explicit-team plans.
+    protocol['rating_pool'] = args.rating_pool
+  elif args.rating_pool:
+    protocol['rating_pool'] = args.rating_pool
+  if getattr(args, 'inactivity_frames', 0):
+    protocol['inactivity_frames'] = args.inactivity_frames
+  if getattr(args, 'tail_fraction', 0):
+    if not 0 < args.tail_fraction < 1:
+      raise ValueError('tail_fraction must be in (0, 1)')
+    protocol['tail_fraction'] = args.tail_fraction
   profile = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()[:16]
+  if args.expected_profile and profile != args.expected_profile:
+    raise ValueError('Evaluation profile changed; initialize a new track')
   seed = args.seed if args.seed is not None else secrets.randbelow(2**30)
   games = args.games // len(gpus)
   num_envs = min(args.num_envs, games)
@@ -118,6 +136,11 @@ def run_shard(config, shard, output):
              PYTHONPATH=os.pathsep.join((str(ROOT), config['sim_root'])),
              TF_NUM_INTRAOP_THREADS='1', TF_NUM_INTEROP_THREADS='1', OMP_NUM_THREADS='1')
   env.setdefault('JAX_COMPILATION_CACHE_DIR', str(Path.home() / '.cache/slippi-ai-jax'))
+  team_args = []
+  if config.get('team_pool') is not None:
+    team_file = output.with_suffix('.teams.json')
+    team_file.write_text(json.dumps(config['team_pool']))
+    team_args = [f'--team_pool={team_file}']
   command = [sys.executable, str(ROOT / 'scripts/run_evaluator.py'),
       '--sim_envs=True', '--num_players=4', '--async_envs=True', '--use_gpu=True',
       '--combat_stats=True', '--swap_sides=True', '--parallel_sides=True', '--rollout_length=80', '--num_agent_steps=8',
@@ -132,7 +155,7 @@ def run_shard(config, shard, output):
       '--agent.jax_param_dtype=float16', f"--agent.name={config['agent_name']}",
       '--opponent.type=ai', f"--opponent.ai.path={config['path_b']}",
       '--opponent.ai.platform=jax', '--opponent.ai.jax_param_dtype=float16',
-      f"--opponent.ai.name={config['agent_name']}", f'--output_json={output}']
+      f"--opponent.ai.name={config['agent_name']}", f'--output_json={output}'] + team_args
   print(f"GPU {shard['gpu']}: {shard['games']} games; log={output.with_suffix('.log')}", flush=True)
   with output.with_suffix('.log').open('w') as log:
     with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
@@ -206,8 +229,11 @@ def main():
   names.add_argument('--name-pool', default='', help='Comma-separated names, balanced and shuffled per port')
   names.add_argument('--trained-names', action='store_true', help='Use each checkpoint\'s own character/name rules')
   names.add_argument('--name-allowlist', default='', help='Restrict both checkpoints to these legal character/name pairs')
+  names.add_argument('--team-pool', help='JSON file containing explicit two-player teams')
   run.add_argument('--library')
   run.add_argument('--seed', type=int)
+  run.add_argument('--rating-pool', default='', help='Keep a run-specific league on its own rating scale')
+  run.add_argument('--expected-profile', help='Reject changes to a tracked evaluation protocol')
   resume = commands.add_parser('resume', help='Resume a job, reusing completed shards')
   resume.add_argument('run_id')
   for name in ('models', 'runs', 'rankings'):

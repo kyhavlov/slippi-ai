@@ -153,10 +153,28 @@ def finish_run(db, run_id, results):
       raise ValueError('Evaluation name selection does not match its scheduled job')
     if result.get('name_allowlist', '') != config.get('name_allowlist', ''):
       raise ValueError('Evaluation name allowlist does not match its scheduled job')
+    if result.get('team_pool') != config.get('team_pool'):
+      raise ValueError('Evaluation team pool does not match its scheduled job')
+    if result.get('inactivity_frames', 0) != config.get('inactivity_frames', 0):
+      raise ValueError('Evaluation inactivity rule differs from the scheduled job')
+    if result.get('tail_fraction', 0) != config.get('tail_fraction', 0):
+      raise ValueError('Evaluation tail rule differs from the scheduled job')
     games = result['game_records']
     if (config.get('trained_names') or config.get('name_allowlist')) and any(
         len(game.get('names') or []) != 4 for game in games):
       raise ValueError('Game records must include the trained conditioning names')
+    if config.get('team_pool') is not None:
+      import melee
+      from slippi_ai.nametags import normalize_name
+      teams = {tuple(sorted((melee.Character[c.upper()].value, normalize_name(n))
+                            for c, n in team)) for team in config['team_pool']}
+      for game in games:
+        characters, names = game.get('assigned_characters', []), game.get('names') or []
+        if len(characters) != 4 or len(names) != 4:
+          raise ValueError('Team-pool games require assigned characters and names')
+        if any(tuple(sorted((characters[p], names[p]) for p in ports)) not in teams
+               for ports in ((0, 3), (1, 2))):
+          raise ValueError('Game roster is outside the scheduled team pool')
     identities = {(g['round'], g['env_id'], g['episode_id']) for g in games}
     if len(games) != shard['games'] or len(identities) != len(games):
       raise ValueError('Wrong game count or duplicate games in evaluation shard')
@@ -168,6 +186,8 @@ def finish_run(db, run_id, results):
       if sum(g['model_a_team'] == team for g in games) != shard['games'] // 2:
         raise ValueError('Unbalanced model/team assignments')
     records.extend(games)
+  if sum(g.get('tail_timeout', False) for g in records) > int(len(records) * config.get('tail_fraction', 0)):
+    raise ValueError('Too many forced tail outcomes for the scheduled rule')
   a_stats = [team_stats(g, g['model_a_team']) for g in records]
   b_stats = [team_stats(g, 1 - g['model_a_team']) for g in records]
   wins = sum(g['winner_model'] == 'model_a' for g in records)
@@ -177,7 +197,9 @@ def finish_run(db, run_id, results):
       model_a=config['label_a'], model_b=config['label_b'],
       wins=wins, losses=losses, ties=len(records) - wins - losses,
       win_rate=wins / len(records), win_rate_95_ci=win_rate_interval(wins, len(records)),
-      timeouts=sum(g['max_frame_reached'] for g in records),
+      timeouts=sum(g['max_frame_reached'] or g.get('inactivity_timeout', False) or g.get('tail_timeout', False) for g in records),
+      tail_timeouts=sum(g.get('tail_timeout', False) for g in records),
+      inactivity_timeouts=sum(g.get('inactivity_timeout', False) for g in records),
       mean_game_seconds=sum(g['frames'] for g in records) / len(records) / 60,
       stats_a=summarize_stats(a_stats), stats_b=summarize_stats(b_stats),
       evaluation_seconds=sum(r['seconds'] for result in results for r in result['rounds']))
