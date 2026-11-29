@@ -1,22 +1,28 @@
 # Experiment journal
 
-Last recorded state: **October 18, 2026**. This is a navigation page, not a live
+Last recorded state: **October 25, 2026**. This is a navigation page, not a live
 monitor. Run status and settings below describe the last saved observation.
 
 ## Current experiment
 
-**V58 continuation from 16k** uses normal combo practice, 25% singles and 25%
+**V58 continuation from 16k is stopped**, per the user on October 25. The user
+stopped training manually; the subsequent Discordbot restoration did not restart
+it. Its last recorded configuration uses normal combo practice, 25% singles and 25%
 doubles. The original annealed V58 is stopped and preserved. The continuation
 retains separate ordinary/practice value targets and H3600; actor LR is 5e-6,
-critic LR 1e-5, and teacher KL is .000625 after the verified 80k reduction.
-The last control-only observation was 99,005 updates. See the
+critic LR 1e-5, and teacher KL was .00015625 after the requested immediate
+halving at update 202,684. Adjacent ordinary metric rows verify .0003125 at
+202,683 and .00015625 at 202,684. The prior 120k reduction was effective;
+its exact boundary was not inspected in this check. See the
 [V58 report](research/v58.md) for configuration, provenance and dated changes.
 
-The completed 98k assessment retained 2,048 games: 74.4% wins against V49 72k,
-42.8% against V55 74k, 59.2% against continuation 77k, and 52.1% against 90k.
-The paired interval against 90k includes 50%; further improvement over 90k is
-not established. These comparisons do not isolate the effects of KL or LR.
-[Results, uncertainty and protocol](experiment_history/2026-10-18.md).
+The completed 117k assessment retained 2,048 games: 68.8% wins against V49 72k,
+47.5% against V55 74k, 56.6% against continuation 90k, and 52.3% against 98k.
+There is an advantage over 90k, but no clear further gain over 98k; historical
+opponent results moved in opposite directions, with essentially unchanged
+average performance. These comparisons precede the scheduled 120k KL change.
+[Results, uncertainty and protocol](research/v58.md#october-19-1905-pdt--117k-progression-assessment-completed).
+No evaluation is queued.
 
 ## Decisions and evidence
 

@@ -51,3 +51,6 @@ the linked research reports; ignored artifact paths may be machine-local.
 | [2026-10-16](2026-10-16.md) | Strength comparisons, power limit and actor-only LR schedule |
 | [2026-10-17](2026-10-17.md) | October 17, 20:08 PDT — requested balanced 77k strength batch launched; October17,20:24PDT — balanced77k evaluation failed late; fixed-shape retry; October 17, 20:45 PDT — balanced |
 | [2026-10-18](2026-10-18.md) | October 18, 20:44 PDT — requested balanced98k strength batch launched; October 18 — exact80k KL boundary verified during evaluation preparation; October 18, 21:00 PDT — 98k strengt |
+| [2026-10-19](2026-10-19.md) | V58 continuation: 120k KL halving accepted; 117k progression assessment completed |
+| [2026-10-23](2026-10-23.md) | V58 continuation: immediate KL halving verified at 202,684 |
+| [2026-10-25](2026-10-25.md) | Discordbot restored after outage; user-stopped V58 training left stopped |
