@@ -76,7 +76,7 @@ satisfy the user's step-change objective.
 ## Artifacts and initial validation
 
 Local and server study suffix: `reports/triage/sgu_ffn_20260918/`.
-training-host root: `/mnt/nvme-data/slippi-ai/`; environment: its `.venv`.
+Training-host root: `/mnt/nvme-data/slippi-ai/`; environment: its `.venv`.
 The source snapshot includes the existing working-tree changes. Main application
 code is not modified by the candidate; its constructor is registered by the
 isolated `candidate.py` module. An isolated CPU PyTorch 2.6.0 reference install

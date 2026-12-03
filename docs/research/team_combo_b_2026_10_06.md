@@ -23,14 +23,14 @@ Instance **54477812**, machine **96453**, updated offer **53665708**:
 - Processes use GPU-local physical CPUs 128–191 on NUMA node 1.
 - $1.35185/hour with 50 GB disk, before small bandwidth charges.
 - Python 3.11, JAX 0.10.0, Flax 0.12.7, Optax 0.2.8, and NumPy 2.1.3.
-- training-host's libmelee/simplekv are copied into the pinned runtime.
+- Training-host's libmelee/simplekv are copied into the pinned runtime.
 
 All 19 focused remote tests pass. The full-size 24-update trial accepted all
 actor/critic updates with finite state/metrics and unchanged teacher. Startup
 compilation was substantially slower than training-host's, but steady training is
 close enough to retain the rental.
 
-| Matched early steady window | training-host A | Vast B trial |
+| Matched early steady window | Training-host A | Vast B trial |
 |---|---:|---:|
 | Wall-clock environment frames/s | 43,245 | 41,096 |
 | Mean rollout seconds | 1.064 | 1.734 |

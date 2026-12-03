@@ -6,7 +6,7 @@ The old implementation is not imported or modified.
 See the [runtime design](../../docs/discordbot_rewrite_design.md) for frame
 invariants, recovery, and [remaining work](../../docs/discordbot_rewrite_design.md#remaining-work).
 
-## Start On training-host
+## Start On Training-host
 
 Stop the old Discordbot first so the two services do not share the Discord
 token, bot accounts, matchmaking identities, or GPU allocation.
@@ -100,7 +100,7 @@ be lost at rollover. Worker output stays in these files instead of being copied
 to the driver console; Ray task exceptions still propagate to the service.
 Avoid per-frame prints in workers.
 
-The training-host configuration puts Ray sessions on NVMe at
+The Training-host configuration puts Ray sessions on NVMe at
 `/mnt/nvme-data/ray-discordbot`, not the root filesystem's `/tmp`. Set
 `runtime.ray_temp_dir` to a short, writable path on other hosts (Ray's Unix socket
 paths have a length limit). Startup retains the two newest stopped Discordbot

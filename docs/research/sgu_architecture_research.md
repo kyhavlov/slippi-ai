@@ -227,7 +227,7 @@ component supplies history, with causal masking and cache requirements.
 ## Baseline verified from saved weights
 
 The most recent imitation lineage is `doubles_delay_21_v22_cwd`, W&B `porneiuo`.
-training-host's `latest.pkl` is update343106; `best.pkl` is update270000.
+Training-host's `latest.pkl` is update343106; `best.pkl` is update270000.
 The active combo run instead uses the older, larger v21 architecture.
 
 | Component | Verified v22 baseline |

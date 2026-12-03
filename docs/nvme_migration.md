@@ -1,4 +1,4 @@
-# training-host NVMe copy — 2026-09-09
+# Training-host NVMe copy — 2026-09-09
 
 The full server install has been copied and validated at
 `/mnt/nvme-data/slippi-ai`. The original `~/git/slippi-ai` is retained.

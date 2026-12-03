@@ -3,7 +3,7 @@
 `scripts/checkpoint_league.py` schedules a fixed number of doubles games between
 two immutable checkpoints, using `scripts/run_evaluator.py` for simulation and
 inference. Both teammates use the same checkpoint. The default is 128 games,
-split across the local workstation's two 4090s. training-host can keep training.
+split across the local workstation's two 4090s. Training-host can keep training.
 Both model/team assignments are batched together in one pass. Set `--num-envs`
 to the games per GPU to put the entire comparison in flight at once.
 
