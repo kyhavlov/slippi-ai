@@ -21,3 +21,4 @@ aiohttp
 trueskill
 Flask>=2.0
 matplotlib
+zstandard

@@ -1,0 +1,12 @@
+[package]
+name = "slippi_slpz_native"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "slippi_slpz_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "=0.25.1", features = ["extension-module"] }
+slpz = { git = "https://github.com/AlexanderHarrison/slpz", rev = "9f4d952f444037edbbc49af11e5e963ecd4d399f" }

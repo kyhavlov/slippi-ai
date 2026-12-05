@@ -1,23 +1,15 @@
 import os
 import struct
-import subprocess
 import tempfile
 import unittest
-from unittest import mock
+
+import zstandard
 
 from slippi_db import slpz as slpz_lib
 from slippi_db import utils as db_utils
 
 
-def _zstd_compress(data: bytes) -> bytes:
-  proc = subprocess.run(
-      ["zstd", "-q", "-c"],
-      input=data,
-      stdout=subprocess.PIPE,
-      stderr=subprocess.PIPE,
-      check=True,
-  )
-  return proc.stdout
+RAW_HEADER = b'{U\x03raw[$U#l'
 
 
 def _make_event_sizes_event(sizes: dict[int, int]) -> bytes:
@@ -62,7 +54,7 @@ def _make_slpz(
         event_data.append(payload[byte_pos])
 
   decompressed_events = struct.pack(">I", len(event_order)) + event_order + bytes(event_data)
-  compressed_events = _zstd_compress(decompressed_events)
+  compressed_events = zstandard.ZstdCompressor().compress(decompressed_events)
 
   header_len = 24
   event_sizes_offset = header_len
@@ -100,14 +92,16 @@ class SlpzTest(unittest.TestCase):
     self.assertEqual(decoded[15:], expected)
 
   def test_empty_event_order_and_truncated_payload(self):
-    sizes = [0] * 256
-    sizes[0x10] = 2
-    with mock.patch.object(slpz_lib, '_zstd_decompress', return_value=struct.pack('>I', 0)):
-      self.assertEqual(slpz_lib._unorder_events(b'', sizes), b'')
-    truncated = struct.pack('>I', 1) + b'\x10' + b'a'
-    with mock.patch.object(slpz_lib, '_zstd_decompress', return_value=truncated):
-      with self.assertRaisesRegex(slpz_lib.SlpzDecodeError, 'payload truncated'):
-        slpz_lib._unorder_events(b'', sizes)
+    sizes = {0x10: 2}
+    kwargs = dict(event_sizes_event=_make_event_sizes_event(sizes),
+                  game_start_event=b'\x36START', metadata_event=b'\x37META', sizes=sizes)
+    encoded = _make_slpz(**kwargs, unordered_events=[])
+    empty = slpz_lib.decompress_slpz_bytes(encoded)
+    self.assertEqual(empty[15:], kwargs['event_sizes_event'] + b'\x36START\x37META')
+    for bad in (encoded[:12], encoded[:-1]):
+      with self.assertRaises(ValueError):
+        slpz_lib.decompress_slpz_bytes(bad)
+    self.assertEqual(slpz_lib.decompress_slpz_bytes(encoded), empty)
 
   def test_decompress_round_trip_matches_expected_layout(self):
     # Two commands with different payload sizes.
@@ -133,7 +127,7 @@ class SlpzTest(unittest.TestCase):
 
     slp_bytes = slpz_lib.decompress_slpz_bytes(slpz_bytes)
 
-    self.assertTrue(slp_bytes.startswith(slpz_lib.RAW_HEADER))
+    self.assertTrue(slp_bytes.startswith(RAW_HEADER))
     raw_len = struct.unpack(">I", slp_bytes[11:15])[0]
     # raw_len measures the bytes between the raw_len field and the metadata.
     metadata_offset = 15 + raw_len
@@ -169,7 +163,7 @@ class SlpzTest(unittest.TestCase):
       lf = db_utils.SlpzFile(tmpdir, "test.slpz")
       slp_bytes = lf.read()
 
-    self.assertTrue(slp_bytes.startswith(slpz_lib.RAW_HEADER))
+    self.assertTrue(slp_bytes.startswith(RAW_HEADER))
 
 
 if __name__ == "__main__":
