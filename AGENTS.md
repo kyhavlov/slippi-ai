@@ -95,16 +95,10 @@
   report that limitation before launching rather than silently underusing a GPU.
 
 ### 1. Build / Update Dataset
-1. Drop .slp archives into `data/Raw`.
-2. Run `python slippi_db/parse_local.py --root=data` for parquet generation.
-3. Optionally publish/export all eligible metadata with
-   `python -m slippi_db.scripts.make_local_dataset`. Preprocessing never applies
-   player whitelists/blacklists. Pass `metadata.sqlite` as `config.dataset.meta_path`;
-   IL reads its full eligible catalog and applies `config.dataset.doubles_whitelist`,
-   `config.dataset.singles_blacklist`, and character filters at load time. Old
-   selection tables and perspective masks do not constrain IL. Existing JSON
-   snapshots remain readable but cannot recover games absent from that snapshot. See [SQLite metadata](docs/sqlite_metadata.md) for migration, queries,
-   and mixed singles/doubles selection flags.
+Use [the corpus workflow](docs/corpus.md) to preprocess replay archives or import
+reviewed Arrow recordings and clips. Training eligibility filters are applied at
+sampling time. Older runs that read Parquet and their original metadata remain
+documented in [SQLite metadata](docs/sqlite_metadata.md).
 
 ### 2. Imitation Training
 1. Configure dataset + filters via CLI (`scripts/imitation_doubles.sh:1`) or `scripts/train.py`.

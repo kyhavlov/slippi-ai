@@ -1,0 +1,46 @@
+# Training corpus
+
+The training catalog is `data/RegeneratedDataset/corpus.sqlite`. `ParsedArrow/`
+contains human replay frames, `SyntheticSingles/` and `SyntheticDoubles/`
+contain generated games, `Demos/` contains generated clips, and
+`HandPickedScenarios/` contains reviewed human clip indexes. The preprocessing
+ledger is `metadata.arrow.sqlite`.
+
+## Add replays
+
+```sh
+python -m slippi_db.parse_local --root=data/RegeneratedDataset --arrow_codec=zstd --threads=16
+```
+
+The command resumes preprocessing in the ledger, then adds the Arrow recordings
+to the corpus. Both databases are created on first use. Re-running the command
+also picks up completed preprocessing if a previous import was interrupted.
+`--reprocess` refreshes Arrow locations for existing games when their frame
+and port layout matches the catalog.
+
+## Add Arrow data
+
+```sh
+python -m slippi_db.corpus sources.json data/RegeneratedDataset/corpus.sqlite
+```
+
+The JSON lists source manifests. Use `human` with `catalog` and `arrow` paths to
+import a preprocessed replay ledger. Other entries are lists of reviewed sources.
+
+| Entry | Source |
+| --- | --- |
+| `hand_picked_scenarios` | Detector SQLite `path` and selected `categories` |
+| `peach` | Peach double-jump land JSONL files |
+| `combos` | Team combo JSONL files |
+| `edgeguard_banks` | Bank summaries with approved batches and stage exclusions |
+| `synthetic_doubles` | Generated doubles directories |
+| `synthetic_singles` | Generated singles `directory` and matchup `summary` |
+
+Recordings and labels are deduplicated in the import transaction. Slippi game
+IDs are checked against the stage, seed, and physical port lineup. For older
+replays with the same start signature, matching game trajectories can establish
+identity. Each game and all its clips share a train/holdout split. Eligible
+clips retain their original Arrow recording and physical ports.
+
+Keep category definitions in `slippi_db.corpus.CATEGORIES`. Update the category
+version when its admission rule or bounds change.

@@ -23,7 +23,7 @@ from absl import app, flags
 import numpy as np
 import tqdm
 
-from slippi_db import arrow_frames, metadata_db
+from slippi_db import arrow_frames, corpus, metadata_db
 from slippi_db import file_layout
 from slippi_db import parse_peppi
 from slippi_db import preprocessing
@@ -488,6 +488,12 @@ def run_parsing(
         commit(parse_replay_file(**kwargs))
       db.write_results(archive.location, archive.name, [], complete=True)
       print(f'Finished {archive.name}; cumulative valid={valid}/{total}', flush=True)
+
+  if arrow:
+    counts = corpus.add_to_corpus(
+        Path(root) / 'corpus.sqlite', dict(human=dict(catalog=catalog_path, arrow=output_dir, refresh=True)))
+    print(f'Added {counts["full_game"]} replay recordings to the corpus, '
+          f'refreshed {counts["refreshed_recordings"]}', flush=True)
 
 if __name__ == '__main__':
   ROOT = flags.DEFINE_string('root', None, 'root directory', required=True)
