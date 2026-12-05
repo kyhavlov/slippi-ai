@@ -19,3 +19,8 @@ directly with a standard Arrow IPC reader.
 
 Games store finalized Slippi frames in physical port order. The writer
 requires the full observation schema regardless of model feature flags.
+
+Enable the JAX feature block with
+`config.embed.player.with_stored_fighter_state=True`. The frame schema stores
+the original bits and an availability flag. Both leaders and Nana include stored state and velocities.
+Legacy checkpoints leave the new feature off.

@@ -16,6 +16,7 @@ import jax
 import jax.numpy as jnp
 import optax
 import numpy as np
+from melee.enums import Character
 from flax import nnx
 
 from slippi_ai.policy_types import ItemsType
@@ -371,13 +372,14 @@ def ordered_struct_embedding(
     name: str,
     embedding: Sequence[Tuple[str, Embedding]],
     nt_type: Type[NT],
+    embedding_type=StructEmbedding,
 ) -> StructEmbedding[NT]:
   """Supports missing fields, which will appear as ()."""
   existing_fields = set(k for k, _ in embedding)
   missing_fields = set(nt_type._fields) - existing_fields
   missing_kwargs = {k: () for k in missing_fields}
 
-  return StructEmbedding(
+  return embedding_type(
       name=name,
       embedding=embedding,
       builder=SplatKwargs(nt_type, missing_kwargs),
@@ -435,15 +437,72 @@ def _base_player_embedding(
 
   if with_speeds:
     embed_speed = FloatEmbedding("speed", scale=speed_scale)
-    embedding.extend([
-        ('speed_air_x_self', embed_speed),
-        ('speed_ground_x_self', embed_speed),
-        ('speed_y_self', embed_speed),
-        ('speed_x_attack', embed_speed),
-        ('speed_y_attack', embed_speed),
-    ])
+    embedding.extend((name, embed_speed) for name in types.FIGHTER_SPEED_FIELDS)
 
   return embedding
+
+class StoredFighterEmbedding(StructEmbedding):
+  def __init__(self):
+    fields = types.reify_tuple_type(types.StoredFighterState)
+    super().__init__(
+        'stored', [(name, FloatEmbedding(name, dtype=dtype))
+                   for name, dtype in zip(fields._fields, fields)],
+        SplatKwargs(types.StoredFighterState), getattr)
+
+  @property
+  def size(self):
+    return 25
+
+  def __call__(self, stored, *, character):
+    available = stored.available
+    kirby = character == Character.KIRBY.value
+    copy = stored.character_byte
+    effective = jnp.where(kirby, copy, character)
+    watch = character == Character.GAMEANDWATCH.value
+    max_charge = jnp.select([
+        watch, effective == Character.DK.value, effective == Character.SHEIK.value,
+        (effective == Character.SAMUS.value) | (effective == Character.MEWTWO.value),
+    ], [3, 10, 6, 7], default=0)
+    charge = jnp.minimum(stored.charge / jnp.maximum(max_charge, 1), 1.) * (max_charge > 0)
+    value = jax.lax.bitcast_convert_type(stored.character_value_bits, jnp.float32)
+    value = jnp.where(jnp.isfinite(value), value, 0.)
+    damage = jax.lax.bitcast_convert_type(stored.character_value_bits, jnp.int32)
+    scalars = jnp.stack([
+        charge, jnp.minimum(stored.wall_jumps / 3., 1.),
+        jnp.where(effective == Character.BOWSER.value, jnp.clip(value / 360., 0., 1.), 0.),
+        jnp.where(character == Character.PEACH.value, jnp.clip(value / 150., 0., 1.), 0.),
+        jnp.where(watch, jnp.clip(damage / 100., 0., 3.), 0.),
+    ], axis=-1)
+
+    def bits(x, count):
+      return (x[..., None] >> jnp.arange(count, dtype=jnp.uint8)) & 1
+
+    payload = jnp.concatenate([
+        scalars, bits(stored.spent, 6),
+        bits(copy, 5) * kirby[..., None],
+        bits(copy, 4) * watch[..., None],
+        bits(copy >> 4, 4) * watch[..., None],
+    ], axis=-1)
+    return jnp.concatenate([
+        available[..., None], jnp.where(available[..., None], payload, 0.)
+    ], axis=-1)
+
+
+class FighterEmbedding(StructEmbedding):
+  def from_state(self, fighter):
+    if not isinstance(fighter.stored, types.StoredFighterState):
+      fields = types.reify_tuple_type(types.StoredFighterState)
+      fighter = fighter._replace(stored=types.StoredFighterState(*(
+          jnp.zeros_like(fighter.character, dtype=dtype) for dtype in fields)))
+    return super().from_state(fighter)
+
+  def __call__(self, fighter, **kwargs):
+    return jnp.concatenate([
+        op(fighter.stored, character=fighter.character) if field == 'stored'
+        else op(getattr(fighter, field), **kwargs)
+        for field, op in self.embedding if op.size
+    ], axis=-1)
+
 
 def _make_nana_embedding(
     base_embedding: list[tuple[str, Embedding]],
@@ -454,7 +513,8 @@ def _make_nana_embedding(
       if name not in ('is_dead', 'stocks_left')
   ]
   nana_embedding.append(('exists', embed_bool))
-  return ordered_struct_embedding("nana", nana_embedding, types.Nana)
+  embedding_type = FighterEmbedding if any(name == 'stored' for name, _ in nana_embedding) else StructEmbedding
+  return ordered_struct_embedding("nana", nana_embedding, types.Nana, embedding_type)
 
 @dataclasses.dataclass
 class PlayerConfig:
@@ -468,6 +528,7 @@ class PlayerConfig:
   with_nana: bool = False
   legacy_jumps_left: bool = True
   with_ledge_limit: bool = False
+  with_stored_fighter_state: bool = False
 
   def make_embedding(self) -> StructEmbedding[Player]:
     base_embedding = _base_player_embedding(
@@ -477,6 +538,8 @@ class PlayerConfig:
         with_speeds=self.with_speeds,
         legacy_jumps_left=self.legacy_jumps_left,
     )
+    if self.with_stored_fighter_state:
+      base_embedding.append(('stored', StoredFighterEmbedding()))
     embedding = list(base_embedding)
 
     if self.with_nana:
@@ -490,7 +553,8 @@ class PlayerConfig:
     if self.with_ledge_limit:
       embedding.extend([('ledge_remaining', FloatEmbedding('ledge_remaining', lower=0., upper=1.)),
                         ('ledge_exceeded', embed_bool)])
-    return ordered_struct_embedding("player", embedding, Player)
+    embedding_type = FighterEmbedding if self.with_stored_fighter_state else StructEmbedding
+    return ordered_struct_embedding("player", embedding, Player, embedding_type)
 
 default_player_config = PlayerConfig()
 
