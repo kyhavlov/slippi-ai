@@ -57,6 +57,24 @@ class ReplaysFromMetaTest(unittest.TestCase):
     self.assertEqual({(0, 1), (1, 0)}, by_main[2])
     self.assertEqual({(0, 1), (1, 0)}, by_main[3])
 
+  def test_arrow_singles_metadata_stays_in_physical_ports(self):
+    replay = dict(raw='a.zip', stage=32, slp_md5='a' * 32, winner=1,
+                  arrow_shard='games.arrow', arrow_batch=0, ports=[1, 3],
+                  players=[_player(1, 'AAA#111', 0), _player(22, 'BBB#222', 1)])
+    with tempfile.TemporaryDirectory() as directory:
+      meta_path = f'{directory}/meta.json'
+      with open(meta_path, 'w') as stream:
+        json.dump([replay], stream)
+      config = data.DatasetConfig(data_dir=directory, meta_path=meta_path, swap=True)
+      views = data.replays_from_meta(config)
+    self.assertEqual(len(views), 4)
+    for view in views:
+      self.assertEqual(view.teammate_index, 0)
+      self.assertEqual((view.meta.p0.character, view.meta.p1.character,
+                        view.meta.p2.character, view.meta.p3.character), (0, 1, 0, 22))
+      self.assertEqual(set(view.opponent_order), {2, 4 - view.main_player_index})
+      self.assertEqual(view.outcome, float(view.main_player_index == 3))
+
   def test_singles_swap_includes_both_opponent_slots(self):
     meta_rows = [{
         'raw': 'Players/Test/replay.slp',

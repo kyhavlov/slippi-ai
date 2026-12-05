@@ -1,10 +1,12 @@
 import numpy as np
+import pyarrow.compute as pc
 
 import melee
 from melee import Button
 import peppi_py
 
 from slippi_ai import types, utils
+from slippi_ai.match_rules import LEDGE_CATCH, LEDGE_LIMIT
 from slippi_db import parsing_utils
 
 BUTTON_MASKS = {
@@ -92,6 +94,42 @@ def _empty_nana(length: int) -> types.Nana:
   return utils.map_nt(lambda t: np.zeros(length, dtype=t), _NANA_TYPE)
 
 
+def has_stored_fighter_state() -> bool:
+  return hasattr(peppi_py.frame.Post, 'stored_charge')
+
+
+def _stored_from_post(post, present) -> types.StoredFighterState:
+  charge = getattr(post, 'stored_charge', None)
+  if charge is None:
+    return types.empty_stored(len(present))
+  columns = (charge, post.spent_flags, post.wall_jumps_used,
+             post.character_byte, post.character_value)
+  available = present & charge.is_valid().to_numpy(zero_copy_only=False)
+  values = [
+      np.where(available, pc.fill_null(array, 0).to_numpy(), 0).astype(dtype, copy=False)
+      for array, dtype in zip(columns, (np.uint8,) * 4 + (np.uint32,))
+  ]
+  return types.StoredFighterState(available, *values)
+
+
+def _fighter_speeds(post, length):
+  velocity = post.velocities
+  if velocity is None:
+    return {name: np.zeros(length, dtype=np.float32) for name in types.FIGHTER_SPEED_FIELDS}
+  return dict(zip(types.FIGHTER_SPEED_FIELDS, map(_to_float, (
+      velocity.self_x_air, velocity.self_x_ground, velocity.self_y,
+      velocity.knockback_x, velocity.knockback_y,
+  ))))
+
+
+def _ledge_features(actions):
+  catching = actions == LEDGE_CATCH
+  entries = catching & ~np.r_[False, catching[:-1]]
+  counts = np.cumsum(entries, dtype=np.int32)
+  remaining = np.maximum(LEDGE_LIMIT - counts, 0).astype(np.float32) / LEDGE_LIMIT
+  return remaining, counts > LEDGE_LIMIT
+
+
 def _player_from_port(port: peppi_py.frame.PortData) -> types.Player:
   leader = port.leader
   pre = leader.pre
@@ -151,9 +189,12 @@ def _player_from_port(port: peppi_py.frame.PortData) -> types.Player:
         jumps_left=_safe_nan_to_num(follower_post.jumps, dtype=np.uint8),
         shield_strength=_safe_nan_to_num(follower_post.shield, dtype=np.float32),
         on_ground=np.logical_not(_safe_nan_to_num(follower_post.airborne).astype(bool)),
+        stored=_stored_from_post(follower_post, exists),
+        **_fighter_speeds(follower_post, game_length),
     )
-    nana = utils.map_nt(lambda arr: np.where(exists, arr, 0), nana)
+    nana = utils.map_nt(lambda arr: np.where(exists, arr, np.zeros((), dtype=arr.dtype)), nana)
 
+  ledge_remaining, ledge_exceeded = _ledge_features(state)
   return types.Player(
       percent=percent.astype(np.uint16, copy=False),
       facing=direction.astype(np.float32, copy=False) > 0,
@@ -170,6 +211,10 @@ def _player_from_port(port: peppi_py.frame.PortData) -> types.Player:
       stocks_left=stocks.astype(np.uint8, copy=False),
       controller=_controller_from_pre(pre),
       nana=nana,
+      stored=_stored_from_post(post, ~np.isnan(position_x_raw)),
+      ledge_remaining=ledge_remaining,
+      ledge_exceeded=ledge_exceeded,
+      **_fighter_speeds(post, game_length),
   )
 
 # Create a copy of the given player but with all fields zeroed out
@@ -227,31 +272,41 @@ def _parse_items(game_length: int, peppi_items: peppi_py.frame.Item | None) -> t
   if peppi_items is None:
     return _empty_items(game_length)
 
+  offsets = peppi_items.id.offsets.to_numpy()
+  lengths = np.diff(offsets)
+  offset = int(offsets[0])
+  count = int(offsets[-1]) - offset
+  if not count:
+    return _empty_items(game_length)
+
   transposed = utils.map_nt(
       lambda t: np.zeros([game_length, types.MAX_ITEMS], dtype=t),
       _ITEM_TYPE,
   )
 
+  # Peppi derives all item lists from the same list-of-struct offsets.
+  ids = peppi_items.id.values.slice(offset, count).to_pylist()
+  slots = np.empty(count, dtype=np.intp)
   assigner = parsing_utils.ItemAssigner()
-  to_copy = [
-      (peppi_items.type, transposed.type),
-      (peppi_items.state, transposed.state),
-      (peppi_items.position.x, transposed.x),
-      (peppi_items.position.y, transposed.y),
-  ]
-
-  lengths = peppi_items.id.value_lengths().to_numpy(zero_copy_only=False)
   previous_frame = -1
   for frame in np.flatnonzero(lengths):
     if frame > previous_frame + 1:
       # Empty spans release slots once; preserve the allocator's reuse order.
       assigner.assign(())
-    slots = assigner.assign(peppi_items.id[frame].values)
-    transposed.exists[frame][slots] = True
-    for list_array, np_array in to_copy:
-      values = list_array[frame].values
-      np_array[frame][slots] = values.to_numpy()
+    start = int(offsets[frame]) - offset
+    end = start + int(lengths[frame])
+    slots[start:end] = assigner.assign(ids[start:end])
     previous_frame = frame
+
+  rows = np.repeat(np.arange(game_length), lengths)
+  transposed.exists[rows, slots] = True
+  for source, target in (
+      (peppi_items.type, transposed.type),
+      (peppi_items.state, transposed.state),
+      (peppi_items.position.x, transposed.x),
+      (peppi_items.position.y, transposed.y),
+  ):
+    target[rows, slots] = source.values.slice(offset, count).to_numpy()
 
   items = utils.map_nt(np.transpose, transposed)
   return types.Items(**{
@@ -260,16 +315,57 @@ def _parse_items(game_length: int, peppi_items: peppi_py.frame.Item | None) -> t
   })
 
 
-def from_peppi(game: peppi_py.Game) -> types.GAME_TYPE:
+def _parse_fod(stage, length, moves):
+  if stage is not melee.Stage.FOUNTAIN_OF_DREAMS:
+    zeros = np.zeros(length, dtype=np.float32)
+    return types.FoDPlatforms(left=zeros, right=zeros)
+
+  # Slippi reports changes to the side platforms. They start at their stage
+  # collision heights and retain the last reported value between events.
+  left, right = np.float32(20), np.float32(28)
+  if moves is None or len(moves.platform.values) == 0:
+    return types.FoDPlatforms(np.full(length, left), np.full(length, right))
+
+  offsets = moves.platform.offsets.to_numpy()
+  frame_rows = np.repeat(np.arange(length, dtype=np.int32), np.diff(offsets))
+  platform = moves.platform.values.slice(int(offsets[0]), len(frame_rows)).to_numpy()
+  height = moves.height.values.slice(int(moves.height.offsets[0].as_py()), len(frame_rows)).to_numpy()
+
+  def heights_for(side, initial):
+    mask = platform == side
+    values = np.concatenate(([initial], height[mask]))
+    latest = np.zeros(length, dtype=np.int32)
+    np.maximum.at(latest, frame_rows[mask], np.arange(1, len(values), dtype=np.int32))
+    np.maximum.accumulate(latest, out=latest)
+    return values[latest]
+
+  return types.FoDPlatforms(left=heights_for(1, left), right=heights_for(0, right))
+
+
+def _match_time(frame_ids, timer):
+  if timer == 0:
+    return np.full(len(frame_ids), -1., dtype=np.float32)
+  return np.clip(frame_ids.astype(np.float32) / (60 * timer), 0., 1.)
+
+
+def from_peppi(game: peppi_py.Game, *, physical_ports: bool = False) -> types.GAME_TYPE:
   frames = game.frames
 
   port_data = list(frames.ports)
   players_map: dict[str, types.Player] = {}
 
-  for idx, port in enumerate(port_data):
-    players_map[f'p{idx}'] = _player_from_port(port)
+  if physical_ports:
+    for player, port in zip(sorted(game.start.players, key=lambda p: p.port.value), port_data, strict=True):
+      players_map[f'p{player.port.value}'] = _player_from_port(port)
+    empty = zero_out_namedtuple(next(iter(players_map.values())))
+    empty.is_dead.fill(True)
+    for idx in range(4):
+      players_map.setdefault(f'p{idx}', empty)
+  else:
+    for idx, port in enumerate(port_data):
+      players_map[f'p{idx}'] = _player_from_port(port)
 
-  if len(port_data) == 2:
+  if not physical_ports and len(port_data) == 2:
     p0 = players_map['p0']
     p1 = players_map['p1']
     empty = zero_out_namedtuple(p0)
@@ -282,7 +378,7 @@ def from_peppi(game: peppi_py.Game) -> types.GAME_TYPE:
         'p3': zero_out_namedtuple(p0),
     }
     players_map['p3'].is_dead.fill(True)
-  elif len(port_data) != 4:
+  elif not physical_ports and len(port_data) != 4:
     raise ValueError(f'Unexpected port count: {len(port_data)}')
 
   frame_ids = frames.id.to_numpy(zero_copy_only=False)
@@ -290,8 +386,9 @@ def from_peppi(game: peppi_py.Game) -> types.GAME_TYPE:
 
   stage = melee.enums.to_internal_stage(game.start.stage)
   stage_array = np.full(game_length, stage.value, dtype=np.uint8)
-  is_teams = np.full(game_length, len(port_data) == 4, dtype=np.bool_)
-  randall_phase = (np.arange(game_length, dtype=np.float32) % 1200).astype(np.float32)
+  is_teams = np.full(game_length, game.start.is_teams, dtype=np.bool_)
+  clock = frame_ids if physical_ports else np.arange(game_length)
+  randall_phase = np.mod(clock, 1200).astype(np.float32)
   randall = _parse_randall(stage, frame_ids)
   peppi_items = getattr(frames, 'items', None)
   items = _parse_items(game_length, peppi_items)
@@ -302,6 +399,8 @@ def from_peppi(game: peppi_py.Game) -> types.GAME_TYPE:
       randall=randall,
       items=items,
       is_teams=is_teams,
+      fod_platforms=_parse_fod(stage, game_length, frames.fod_platforms),
+      match_time=_match_time(frame_ids, game.start.timer),
       **players_map,
   )
   return types.array_from_nt(game_nt)
@@ -311,6 +410,7 @@ def get_slp(path: str) -> types.GAME_TYPE:
   return from_peppi(game)
 
 
-def read_slippi(path: str) -> peppi_py.Game:
-  """Compatibility wrapper expected by older parsing code."""
+def read_slippi(path: str, *, finalized: bool = False) -> peppi_py.Game:
+  if finalized:
+    return peppi_py.read_slippi(path, rollback_mode=peppi_py.RollbackMode.LAST)
   return peppi_py.read_slippi(path)

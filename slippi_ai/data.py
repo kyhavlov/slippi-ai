@@ -25,7 +25,7 @@ import pyarrow.parquet as pq
 import melee
 
 from slippi_ai import reward, utils, nametags, paths, observations
-from slippi_db import file_layout, metadata_db
+from slippi_db import arrow_frames, file_layout, metadata_db
 from slippi_ai.types import Game, game_array_to_nt, Controller, NAME_DTYPE, Rank2
 
 class PlayerMeta(NamedTuple):
@@ -84,6 +84,7 @@ class ReplayInfo(NamedTuple):
   meta: Union[ReplayMeta, Tuple[()]] = ()
   opponent_order: Tuple[int, int] = (2, 3)
   outcome: float = -1.0  # Team win/loss from this perspective; -1 means unknown.
+  arrow_batch: int = -1
 
   @property
   def main_player(self) -> PlayerMeta:
@@ -103,6 +104,8 @@ class ChunkMeta(NamedTuple):
 class Chunk(NamedTuple):
   states: Game
   meta: ChunkMeta
+  action_valid: Any = ()
+  needs_reset: bool = False
 
 S = TypeVar('S', bound=tuple[int, ...])
 ActionT = TypeVar('ActionT')
@@ -126,6 +129,7 @@ class Frames(NamedTuple, Generic[S, ActionT]):
   # The reward will have length one less than the states and actions.
   reward: np.float32
   outcome: Any = ()  # Optional IL labels; never part of StateAction.
+  action_valid: Any = ()
 
 class Batch(NamedTuple, Generic[S]):
   frames: Frames
@@ -374,12 +378,8 @@ class DatasetConfig:
   singles_blacklist: Optional[str] = None
   doubles_whitelist: Optional[str] = None
 
-def is_supported_replay_layout(row: dict) -> bool:
-  players = row['players']
-  if not row.get('is_teams'):
-    return len(players) == 2
-  teams = collections.Counter(player.get('team') for player in players)
-  return len(players) == 4 and None not in teams and sorted(teams.values()) == [2, 2]
+is_supported_replay_layout = metadata_db.is_supported_replay_layout
+
 
 def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
   replays = []
@@ -397,7 +397,9 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
     if not is_supported_replay_layout(row):
       continue
     replay_meta = ReplayMeta.from_metadata(row)
-    replay_path = file_layout.resolve_parquet_path(config.data_dir, replay_meta.slp_md5)
+    arrow_batch = row.get('arrow_batch', -1)
+    replay_path = (os.path.join(config.data_dir, row['arrow_shard']) if arrow_batch >= 0
+                   else file_layout.resolve_parquet_path(config.data_dir, replay_meta.slp_md5))
     allowed_main_player_indices = set(nametags.selected_main_player_indices(
         row, singles_blacklist=singles_blacklist, doubles_whitelist=doubles_whitelist))
 
@@ -406,6 +408,13 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
     # as either p2 or p3 seeded by the replay_meta.slp_md5 value
     if replay_meta.is_singles:
       players = [replay_meta.p0, replay_meta.p1]
+      ports = row['ports'] if arrow_batch >= 0 else (0, 2)
+      empty_player = PlayerMeta(character=0, name='', team=0)
+      slots = [empty_player] * 4
+      for port, player in zip(ports, players, strict=True):
+        slots[port] = player
+      meta = replay_meta._replace(p0=slots[0], p1=slots[1], p2=slots[2], p3=slots[3])
+      teammate_index = next(i for i in range(4) if i not in ports)
 
       # Promote each player to the p0 slot while keeping teammate empty (p1) and
       # the opponent in the remaining visible slot after swapping.
@@ -421,14 +430,7 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
         if opponent.character not in allowed_opponents:
           continue
 
-        empty_player = PlayerMeta(character=0, name='', team=0)
-
-        if player_index == 0:
-          main_index = 0
-        else:
-          main_index = 2
-
-        teammate_index = 1
+        main_index = ports[player_index]
         other_ports = [i for i in range(4) if i not in (main_index, teammate_index)]
         assert len(other_ports) == 2
 
@@ -441,21 +443,6 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
             opponent_orders.append(swapped)
 
         for order in opponent_orders:
-          meta_slots = [empty_player, empty_player, empty_player, empty_player]
-          meta_slots[main_index] = player
-          meta_slots[order[0]] = opponent
-          meta_slots[order[1]] = empty_player
-
-          meta = ReplayMeta(
-              p0=meta_slots[0],
-              p1=meta_slots[1],
-              p2=meta_slots[2],
-              p3=meta_slots[3],
-              stage=replay_meta.stage,
-              slp_md5=replay_meta.slp_md5,
-              is_singles=True,
-          )
-
           replays.append(ReplayInfo(
               replay_path,
               main_player_index=main_index,
@@ -464,6 +451,7 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
               meta=meta,
               opponent_order=order,
               outcome=(-1.0 if row.get('winner') is None else float(row['winner'] == player_index)),
+              arrow_batch=arrow_batch,
           ))
 
       continue
@@ -497,6 +485,7 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
             replay_meta,
             other_ports,
             outcome=(-1.0 if row.get('winner') is None else float(row['winner'] == team_id)),
+            arrow_batch=arrow_batch,
         )
         replays.append(info)
         if config.swap:
@@ -524,7 +513,7 @@ def train_test_split(
     missing = [path for path in {info.path for info in replays} if not os.path.exists(path)]
     if missing:
       raise FileNotFoundError(
-          f"Missing {len(missing)} parquet files referenced in metadata; "
+          f"Missing {len(missing)} replay files referenced in metadata. "
           f"sample: {missing[:3]}")
   else:
     raise ValueError("Please provide a metadata file.")
@@ -575,8 +564,10 @@ class TrajectoryManager:
       compressed: bool = True,
       game_filter: Optional[Callable[[Game], bool]] = None,
       observation_config: Optional[observations.ObservationConfig] = None,
+      require_action_targets: bool = True,
   ):
     self.source = source
+    self.require_action_targets = require_action_targets
     self.compressed = compressed
     self.unroll_length = unroll_length
     self.overlap = overlap
@@ -587,9 +578,16 @@ class TrajectoryManager:
     self.game: Game = None
     self.frame: int = None
     self.info: ReplayInfo = None
+    self.action_valid = None
 
   def load_game(self, info: ReplayInfo) -> Game:
-    game = read_table(info.path, compressed=self.compressed)
+    if info.arrow_batch >= 0:
+      record = arrow_frames.read_batch(info.path, info.arrow_batch)
+      game = game_array_to_nt(record.column(0))
+      self.action_valid = (record.column(2).to_numpy() & (1 << info.main_player_index)) != 0
+    else:
+      game = read_table(info.path, compressed=self.compressed)
+      self.action_valid = np.ones(game_len(game), dtype=bool)
     # print('pre-swap: ', id(game.p0), id(game.p1), id(game.p2), id(game.p3), info.main_player_index, info.teammate_index)
     game = swap_players(game, info)
     # print('post-swap: ', id(game.p0), id(game.p1), id(game.p2), id(game.p3))
@@ -634,21 +632,26 @@ class TrajectoryManager:
     """Grabs a chunk from a trajectory."""
     # TODO: write a unit test for this
 
-    needs_reset = (
-        self.game is None or
-        self.frame + self.unroll_length > game_len(self.game))
+    needs_reset = False
+    while True:
+      if self.game is None or self.frame + self.unroll_length > game_len(self.game):
+        self.find_game()
+        needs_reset = True
 
-    if needs_reset:
-      self.find_game()
+      start = self.frame
+      end = start + self.unroll_length
+      valid = self.action_valid[start:end]
+      self.frame = end - self.overlap
+      if not self.require_action_targets or valid[self.overlap:].any():
+        break
 
-    start = self.frame
-    end = start + self.unroll_length
-    slice = lambda a: a[start:end]
-    # faster than tree.map_structure
-    states = utils.map_nt(slice, self.game)
-    self.frame = end - self.overlap
-
-    return Chunk(states, ChunkMeta(start, end, self.info))
+      # The overlap rows are context. If the next target segment is empty,
+      # resume with fresh recurrent state or move on when the port is done.
+      needs_reset = True
+      if not self.action_valid[end:].any():
+        self.game = None
+    states = utils.map_nt(lambda a: a[start:end], self.game)
+    return Chunk(states, ChunkMeta(start, end, self.info), valid, needs_reset)
 
 # swap players to the ports specified by the given ReplayInfo
 def swap_players(game: Game, info: ReplayInfo) -> Game:
@@ -697,6 +700,7 @@ class DataSource:
       num_workers: int = 1,
       replay_queue: Optional[queue.Queue] = None,
       observation_config: Optional[observations.ObservationConfig] = None,
+      require_action_targets: bool = True,
   ):
     self.replays = replays
     self.batch_size = batch_size
@@ -729,7 +733,8 @@ class DataSource:
             overlap=extra_frames,
             compressed=compressed,
             game_filter=self.is_allowed,
-            observation_config=observation_config)
+            observation_config=observation_config,
+            require_action_targets=require_action_targets)
         for _ in range(batch_size)]
 
     self.allowed_characters = _charset(allowed_characters)
@@ -770,7 +775,7 @@ class DataSource:
         game.p1.character[0] in self.allowed_opponents)
 
   def process_game(
-      self, game: Game, name_code: int, needs_reset: bool) -> Frames:
+      self, game: Game, name_code: int, needs_reset: bool, action_valid=()) -> Frames:
     game_length = game_len(game)
     assert game_length == self.chunk_size
     # Rewards could be deferred to the learner.
@@ -780,16 +785,17 @@ class DataSource:
     is_resetting = np.full([game_length], False)
     is_resetting[0] = needs_reset
     return Frames(
-        state_action=state_action, reward=rewards, is_resetting=is_resetting)
+        state_action=state_action, reward=rewards, is_resetting=is_resetting,
+        action_valid=action_valid)
 
   def process_batch(self, chunks: list[Chunk]) -> Batch:
     batches: List[Batch] = []
 
     for chunk in chunks:
       name_code = self.encode_name(chunk.meta.info.main_player.name)
-      needs_reset = chunk.meta.start == 0
+      needs_reset = chunk.needs_reset
       batches.append(Batch(
-          frames=self.process_game(chunk.states, name_code, needs_reset),
+          frames=self.process_game(chunk.states, name_code, needs_reset, chunk.action_valid),
           count=self.batch_counter,
           meta=chunk.meta))
 
@@ -1017,6 +1023,7 @@ def make_source(
 def build_sources(
     dataset_config, train_data_config, test_data_config, max_names,
     extra_frames, observation_config, name_map=None, name_whitelist='',
+    require_action_targets=True,
 ):
   train, test = train_test_split(dataset_config)
   if not test:
@@ -1025,7 +1032,7 @@ def build_sources(
     name_map = nametags.create_name_map(
         (info.main_player_name for info in train), max_names, name_whitelist)
   kwargs = dict(name_map=name_map, extra_frames=extra_frames,
-                observation_config=observation_config)
+                observation_config=observation_config, require_action_targets=require_action_targets)
   train_source = make_source(replays=train, **dataclasses.asdict(train_data_config), **kwargs)
   try:
     test_source = make_source(replays=test, **dataclasses.asdict(test_data_config), **kwargs)

@@ -8,6 +8,7 @@ import melee
 from slippi_ai import utils
 from slippi_ai.match_rules import MatchRulesTracker, MATCH_FRAMES, LEDGE_LIMIT
 from slippi_ai.types import (
+  FIGHTER_SPEED_FIELDS,
   GAME_TYPE,
   LIBMELEE_BUTTONS,
   Buttons,
@@ -20,6 +21,7 @@ from slippi_ai.types import (
   Player,
   Randall,
   Stick,
+  StoredFighterState,
   nt_to_nest,
 )
 
@@ -55,6 +57,9 @@ _EMPTY_CONTROLLER = Controller(
         D_UP=False,
     ),
 )
+
+# The live watcher protocol does not carry the standard Slippi 3.20 block.
+_UNAVAILABLE_STORED = utils.map_nt(lambda t: t(0), utils.reify_tuple_type(StoredFighterState))
 
 _EMPTY_NANA = utils.map_nt(
     lambda t: t(0),
@@ -129,6 +134,7 @@ def get_player(
       controller=_EMPTY_CONTROLLER,
       ledge_remaining=np.float32(0),
       ledge_exceeded=np.bool_(False),
+      **{name: np.float32(getattr(player, name)) for name in FIGHTER_SPEED_FIELDS},
   )
 
   if player.nana is not None:
@@ -152,12 +158,15 @@ def get_player(
         jumps_left=np.uint8(nana_state.jumps_left),
         shield_strength=np.float32(nana_state.shield_strength),
         on_ground=np.bool_(nana_state.on_ground),
+        stored=_UNAVAILABLE_STORED,
+        **{name: np.float32(getattr(nana_state, name)) for name in FIGHTER_SPEED_FIELDS},
     )
   else:
     nana = _EMPTY_NANA
 
   return Player(
       nana=nana,
+      stored=_UNAVAILABLE_STORED,
       **base,
   )
 

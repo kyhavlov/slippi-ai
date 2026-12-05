@@ -5,6 +5,7 @@ import numpy as np
 
 from slippi_ai import data
 from slippi_ai import types
+from slippi_db import arrow_frames
 
 
 def _dummy_game(length: int = 32) -> types.Game:
@@ -86,6 +87,30 @@ class DataSourceTest(unittest.TestCase):
       self.assertEqual(batch.frames.state_action.state.stage.shape[0], 2)
       self.assertEqual(batch.frames.state_action.state.stage.shape[1], 8 + 1)
       source.close()
+
+  def test_arrow_chunks_skip_empty_target_windows_and_reset_after_a_gap(self):
+    game = types.array_from_nt(types._zeros_for_type(types.Game, 24))
+    ports = np.full(24, 0b100, dtype=np.uint8)
+    ports[:3] |= 0b010  # This port has context inputs but no delayed targets.
+    ports[[3, 11]] |= 0b001
+    record = arrow_frames.frame_batch(game, np.arange(24), ports)
+    base = data.ReplayInfo('match.arrow', 0, 1, '', arrow_batch=0)
+    inputs = [base._replace(main_player_index=1), base, base._replace(main_player_index=2)]
+    with mock.patch.object(arrow_frames, 'read_batch', return_value=record):
+      manager = data.TrajectoryManager(iter(inputs), unroll_length=7, overlap=3)
+      chunks = [manager.grab_chunk() for _ in range(4)]
+      value_manager = data.TrajectoryManager(iter([base]), unroll_length=7, overlap=3,
+                                             require_action_targets=False)
+      value_manager.grab_chunk()
+      empty = value_manager.grab_chunk()
+
+    self.assertEqual([c.meta.info.main_player_index for c in chunks], [0, 0, 2, 2])
+    self.assertEqual([c.meta.start for c in chunks], [0, 8, 0, 4])
+    self.assertEqual([c.needs_reset for c in chunks], [True, True, True, False])
+    self.assertTrue(all(c.action_valid[3:].any() for c in chunks))
+    self.assertEqual(empty.meta.start, 4)
+    self.assertFalse(empty.action_valid[3:].any())
+    self.assertFalse(empty.needs_reset)
 
   def test_prefetch_iterator_matches_serial(self):
     with mock.patch('slippi_ai.data.read_table', return_value=_dummy_game(64)):

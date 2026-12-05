@@ -1,4 +1,4 @@
-"""Parse Raw/ archives to Parsed/ Parquet and a transactional metadata.sqlite.
+"""Parse Raw/ replays into Parquet or Arrow and an indexed SQLite catalog.
 
 Use python -m slippi_db.metadata_db --root=Root to import legacy metadata first.
 Completed archive members are committed in batches and resumed after interruption.
@@ -6,6 +6,7 @@ Completed archive members are committed in batches and resumed after interruptio
 
 import concurrent.futures
 import functools
+from itertools import islice
 import json
 import logging
 import os
@@ -19,9 +20,10 @@ from pathlib import Path
 from typing import Optional
 
 from absl import app, flags
+import numpy as np
 import tqdm
 
-from slippi_db import metadata_db
+from slippi_db import arrow_frames, metadata_db
 from slippi_db import file_layout
 from slippi_db import parse_peppi
 from slippi_db import preprocessing
@@ -65,6 +67,7 @@ def parse_slp(
     compression: CompressionType = CompressionType.NONE,
     compression_level: Optional[int] = None,
     catalog_path: Optional[str] = None,
+    shard: Optional[arrow_frames.ShardWriter] = None,
 ) -> dict:
   slp_bytes = file.read()
   slp_size = len(slp_bytes)
@@ -77,8 +80,11 @@ def parse_slp(
           'SELECT metadata FROM replays WHERE slp_md5=? AND valid=1', (md5,)).fetchone()
     if existing is not None:
       metadata = json.loads(existing[0])
-      parquet_exists = os.path.isfile(file_layout.resolve_parquet_path(output_dir, md5))
-      if not metadata['is_training'] or parquet_exists:
+      if not metadata['is_training']:
+        return dict(metadata, name=file.name)
+      stored_file = (os.path.join(output_dir, metadata['arrow_shard']) if shard is not None
+                     else file_layout.resolve_parquet_path(output_dir, md5))
+      if os.path.isfile(stored_file):
         return dict(metadata, name=file.name)
 
   result = dict(
@@ -93,7 +99,7 @@ def parse_slp(
       f.write(slp_bytes)
     del slp_bytes
 
-    game = parse_peppi.read_slippi(path)
+    game = parse_peppi.read_slippi(path, finalized=shard is not None)
     metadata = preprocessing.get_metadata(game)
     is_training, reason = preprocessing.is_training_replay(metadata)
 
@@ -104,7 +110,23 @@ def parse_slp(
         not_training_reason=reason,
     )
 
-    if is_training:
+    if is_training and shard is not None:
+      frame_ids = game.frames.id.to_numpy()
+      if frame_ids[0] != -123 or not np.all(np.diff(frame_ids) == 1):
+        raise ValueError('Replay frames are not contiguous from Game Start')
+      result['game_identity'] = preprocessing.replay_identity(game.start)
+      physical_ports = sorted(player.port.value for player in game.start.players)
+      action_ports = np.zeros(len(frame_ids), dtype=np.uint8)
+      for port, frames in zip(physical_ports, game.frames.ports, strict=True):
+        # Controller columns become neutral after a fighter leaves the frame stream.
+        action_ports |= frames.leader.pre.buttons_physical.is_valid().to_numpy(
+            zero_copy_only=False).astype(np.uint8) << port
+      record = arrow_frames.frame_batch(
+          parse_peppi.from_peppi(game, physical_ports=True), frame_ids, action_ports)
+      location = shard.add(record)
+      result.update(arrow_shard=location.shard, arrow_batch=location.batch,
+                    ports=physical_ports, frames=len(frame_ids), compression=shard.codec)
+    elif is_training:
       game = parse_peppi.from_peppi(game)
       game_bytes = parsing_utils.convert_game(
         game, compression=compression, compression_level=compression_level)
@@ -128,6 +150,8 @@ def parse_slp_safe(file: utils.LocalFile, *args, debug: bool = False, **kwargs):
   try:
     return parse_slp(file, *args, **kwargs)
   except KeyboardInterrupt:
+    raise
+  except arrow_frames.ShardWriteError:
     raise
   except BaseException as e:
     return dict(name=file.name, valid=False, reason=repr(e))
@@ -179,6 +203,17 @@ def _monitor_results(
     results.clear()
   return results
 
+def parse_shard(files, output_dir, tmpdir, arrow_codec, **options):
+  with arrow_frames.write_shard(output_dir, arrow_codec) as shard:
+    return [parse_slp_safe(file, output_dir, tmpdir, shard=shard, **options) for file in files]
+
+
+def _shard_groups(files, size=48):
+  remaining = iter(files)
+  while group := list(islice(remaining, size)):
+    yield group
+
+
 def parse_files(
     files: list[utils.LocalFile],
     output_dir: str,
@@ -193,6 +228,19 @@ def parse_files(
       tmpdir=tmpdir,
       **compression_options,
   )
+
+  if 'arrow_codec' in compression_options:
+    worker = functools.partial(parse_shard, **parse_slp_kwargs)
+    groups = list(_shard_groups(files))
+    if num_threads == 1:
+      parsed = (row for group in groups for row in worker(group))
+      return _monitor_results(parsed, len(files), log_interval, on_results)
+    with concurrent.futures.ProcessPoolExecutor(num_threads) as pool:
+      def arrow_results():
+        for start in range(0, len(groups), num_threads * 2):
+          for group_rows in pool.map(worker, groups[start:start + num_threads * 2]):
+            yield from group_rows
+      return _monitor_results(arrow_results(), len(files), log_interval, on_results)
 
   if num_threads == 1:
     def results_iter():
@@ -224,6 +272,12 @@ def parse_chunk(
       tmpdir=tmpdir,
       **compression_options,
   )
+
+  if 'arrow_codec' in compression_options:
+    worker = functools.partial(parse_shard, **parse_slp_kwargs)
+    groups = _shard_groups(chunk)
+    rows = map(worker, groups) if pool is None else pool.map(worker, groups)
+    return [row for group in rows for row in group]
 
   if pool is None:
     results = []
@@ -345,12 +399,10 @@ def parse_replay_file(
         os.path.dirname(local_path),
         os.path.basename(local_path),
     )
-    result = parse_slp_safe(
-        file,
-        output_dir=output_dir,
-        tmpdir=tmpdir,
-        **compression_options,
-    )
+    if 'arrow_codec' in compression_options:
+      result, = parse_shard([file], output_dir, tmpdir, **compression_options)
+    else:
+      result = parse_slp_safe(file, output_dir, tmpdir, **compression_options)
     # Preserve the original Raw/ relative path for metadata/debugging.
     result['name'] = archive.name
     result['raw'] = archive.name
@@ -368,9 +420,12 @@ def run_parsing(
     remote_raw_root: Optional[str] = None,
 ):
   raw_dir = os.path.join(root, 'Raw')
-  output_dir = os.path.join(root, 'Parsed')
-  catalog_path = os.path.join(root, metadata_db.FILENAME)
-  if not os.path.exists(catalog_path) and any(
+  arrow = 'arrow_codec' in compression_options
+  if arrow and not parse_peppi.has_stored_fighter_state():
+    raise RuntimeError('Arrow preprocessing requires the Peppi Slippi 3.20 bindings')
+  output_dir = os.path.join(root, 'ParsedArrow' if arrow else 'Parsed')
+  catalog_path = os.path.join(root, 'metadata.arrow.sqlite' if arrow else metadata_db.FILENAME)
+  if not arrow and not os.path.exists(catalog_path) and any(
       os.path.exists(os.path.join(root, name)) for name in ('raw.json', 'parsed.pkl')):
     raise ValueError('Import legacy metadata first: python -m slippi_db.metadata_db --root=' + root)
   sources = [('local', raw_dir)]
@@ -396,6 +451,12 @@ def run_parsing(
     os.makedirs(tmpdir, exist_ok=True)
   staging_dir = os.path.join(raw_dir, '_remote_cache') if remote_raw_root else None
   with metadata_db.MetadataDB(catalog_path) as db:
+    if arrow:
+      version, = db.connection.execute('PRAGMA user_version').fetchone()
+      if version == 0 and db.connection.execute('SELECT 1 FROM replays LIMIT 1').fetchone() is None:
+        db.connection.execute(f'PRAGMA user_version = {arrow_frames.SCHEMA_VERSION}')
+      elif version != arrow_frames.SCHEMA_VERSION:
+        raise ValueError('Existing Arrow catalog has an older frame schema. Use a fresh output root.')
     pending = []
     for archive in archives:
       processed = db.register_archive(archive.location, archive.name)
@@ -441,6 +502,8 @@ if __name__ == '__main__':
       enum_class=parsing_utils.CompressionType,
       help='Type of compression to use.')
   COMPRESSION_LEVEL = flags.DEFINE_integer('compression_level', None, 'Compression level.')
+  ARROW_CODEC = flags.DEFINE_enum(
+      'arrow_codec', None, list(arrow_frames.CODECS), 'Write Arrow IPC shards with this codec.')
   REPROCESS = flags.DEFINE_bool('reprocess', False, 'Reprocess raw archives.')
   DRY_RUN = flags.DEFINE_bool('dry_run', False, 'dry run')
   REMOTE_RAW_ROOT = flags.DEFINE_string(
@@ -449,15 +512,15 @@ if __name__ == '__main__':
       'Optional remote Raw/ directory to stage archives from.')
 
   def main(_):
+    options = dict(compression=COMPRESSION.value, compression_level=COMPRESSION_LEVEL.value)
+    if ARROW_CODEC.value is not None:
+      options['arrow_codec'] = ARROW_CODEC.value
     run_parsing(
         ROOT.value,
         num_threads=THREADS.value,
         chunk_size_gb=CHUNK_SIZE.value,
         in_memory=IN_MEMORY.value,
-        compression_options=dict(
-            compression=COMPRESSION.value,
-            compression_level=COMPRESSION_LEVEL.value,
-        ),
+        compression_options=options,
         reprocess=REPROCESS.value,
         dry_run=DRY_RUN.value,
         log_interval=LOG_INTERVAL.value,

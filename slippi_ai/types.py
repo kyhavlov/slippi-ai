@@ -21,6 +21,7 @@ FloatArray: tp.TypeAlias = np.ndarray[S, FloatDType]
 Int32Array: tp.TypeAlias = np.ndarray[S, Int32DType]
 UInt8Array: tp.TypeAlias = np.ndarray[S, np.dtype[np.uint8]]
 UInt16Array: tp.TypeAlias = np.ndarray[S, np.dtype[np.uint16]]
+UInt32Array: tp.TypeAlias = np.ndarray[S, np.dtype[np.uint32]]
 
 # we define NamedTuples for python typechecking and IDE integration
 
@@ -46,6 +47,21 @@ class Controller(NamedTuple, Generic[S]):
   shoulder: FloatArray[S]
   buttons: Buttons[S]
 
+FIGHTER_SPEED_FIELDS = (
+    'speed_air_x_self', 'speed_ground_x_self', 'speed_y_self',
+    'speed_x_attack', 'speed_y_attack',
+)
+
+
+class StoredFighterState(NamedTuple, Generic[S]):
+  available: BoolArray[S]
+  charge: UInt8Array[S]
+  spent: UInt8Array[S]
+  wall_jumps: UInt8Array[S]
+  character_byte: UInt8Array[S]
+  character_value_bits: UInt32Array[S]
+
+
 class Nana(NamedTuple, Generic[S]):
   exists: BoolArray[S]
   percent: UInt16Array[S]
@@ -58,6 +74,12 @@ class Nana(NamedTuple, Generic[S]):
   jumps_left: UInt8Array[S]
   shield_strength: FloatArray[S]
   on_ground: BoolArray[S]
+  stored: StoredFighterState[S] = ()
+  speed_air_x_self: FloatArray[S] = ()
+  speed_ground_x_self: FloatArray[S] = ()
+  speed_y_self: FloatArray[S] = ()
+  speed_x_attack: FloatArray[S] = ()
+  speed_y_attack: FloatArray[S] = ()
 
 
 class Player(NamedTuple, Generic[S]):
@@ -77,6 +99,12 @@ class Player(NamedTuple, Generic[S]):
   nana: Nana[S]
   ledge_remaining: FloatArray[S] = ()
   ledge_exceeded: BoolArray[S] = ()
+  stored: StoredFighterState[S] = ()
+  speed_air_x_self: FloatArray[S] = ()
+  speed_ground_x_self: FloatArray[S] = ()
+  speed_y_self: FloatArray[S] = ()
+  speed_x_attack: FloatArray[S] = ()
+  speed_y_attack: FloatArray[S] = ()
 
 
 class Randall(NamedTuple, Generic[S]):
@@ -171,6 +199,10 @@ def _zeros_for_type(t: type, length: int):
   else:
     return np.zeros(length, dtype=node_or_leaf)
 
+def empty_stored(length: int) -> StoredFighterState:
+  return _zeros_for_type(StoredFighterState, length)
+
+
 @functools.lru_cache
 def nt_to_pa(nt: type | GenericAlias) -> pa.StructType:
   """Convert and register a NamedTuple (or numpy) type."""
@@ -245,7 +277,7 @@ def array_to_nt(nt: type, val: pa.Array) -> Union[tuple, np.ndarray]:
     return tuple_type(**result)
 
   assert val.type.num_fields == 0
-  return val.to_numpy(zero_copy_only=False).astype(node_or_leaf)
+  return val.to_numpy(zero_copy_only=False).astype(node_or_leaf, copy=False)
 
 def game_array_to_nt(game: pa.StructArray) -> Game:
   result = array_to_nt(Game, game)

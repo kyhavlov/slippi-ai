@@ -10,6 +10,7 @@ from melee import enums, Character
 import peppi_py
 from peppi_py.game import EndMethod
 
+from slippi_db.metadata_db import is_supported_replay_layout
 from slippi_db import parse_libmelee
 from slippi_db import parse_peppi
 from slippi_ai import types
@@ -140,6 +141,22 @@ def compute_winner(game: peppi_py.Game) -> Optional[int]:
 
   return None
 
+def replay_identity(start):
+  """Physical port lineup uses the Game Start character, including Zelda/Sheik."""
+  lineup = bytearray(b'\xff' * 16)
+  for player in start.players:
+    offset = player.port.value * 4
+    lineup[offset:offset + 4] = bytes((
+        player.character, player.type.value, player.stocks,
+        player.team.color if start.is_teams else 0))
+  match = start.match
+  return dict(match_id=(match.id or None) if match else None,
+              game_number=match.game if match else None,
+              tiebreaker=match.tiebreaker if match else None,
+              stage=start.stage, seed=start.random_seed, teams=int(start.is_teams),
+              lineup=lineup.hex())
+
+
 def get_metadata(game: peppi_py.Game) -> dict:
   result = {}
 
@@ -240,8 +257,8 @@ def is_training_replay(meta_dict: dict) -> tuple[bool, str]:
 
   if meta.slippi_version < MIN_SLP_VERSION:
     return False, 'slippi version too low'
-  #if meta.num_players != 4:
-  #  return False, 'not 2v2'
+  if not is_supported_replay_layout(meta_dict):
+    return False, 'unsupported player or team layout'
   if meta.lastFrame < MIN_FRAMES:
     return False, 'game length too short'
   if meta.timer != GAME_TIME:

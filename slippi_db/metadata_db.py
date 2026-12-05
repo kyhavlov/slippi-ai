@@ -1,4 +1,4 @@
-"""Transactional replay catalog; Parquet files remain the frame-data store."""
+"""Transactional replay catalog for preprocessed frame data."""
 
 import argparse
 import collections
@@ -94,7 +94,13 @@ class MetadataDB:
         key = row.get('slp_md5') or json.dumps([location, archive, row['name']])
         self.connection.execute('''
             INSERT INTO replays(replay_key, metadata) VALUES (?, ?)
-            ON CONFLICT(replay_key) DO UPDATE SET metadata=excluded.metadata
+            ON CONFLICT(replay_key) DO UPDATE SET metadata=
+              CASE WHEN replays.valid=1 AND json_extract(replays.metadata, '$.arrow_shard') IS NOT NULL
+                  THEN json_set(excluded.metadata,
+                         '$.raw',json_extract(replays.metadata, '$.raw'),
+                         '$.name',json_extract(replays.metadata, '$.name'))
+                   ELSE excluded.metadata END
+              WHERE excluded.valid=1 OR replays.valid IS NOT 1
             ''', (key, json.dumps(row)))
         self.connection.execute('''
             INSERT INTO archive_members VALUES (?, ?, ?, ?)
@@ -119,6 +125,14 @@ class MetadataDB:
           (row['slp_md5'], json.dumps(row['allowed_main_player_indices'])
            if 'allowed_main_player_indices' in row else None)
           for row in rows))
+
+def is_supported_replay_layout(row: dict) -> bool:
+  players = row['players']
+  if not row.get('is_teams'):
+    return len(players) == 2
+  teams = collections.Counter(player.get('team') for player in players)
+  return len(players) == 4 and None not in teams and sorted(teams.values()) == [2, 2]
+
 
 def read_training_metadata(path):
   """Read the full eligible catalog for IL, ignoring legacy dataset selection."""

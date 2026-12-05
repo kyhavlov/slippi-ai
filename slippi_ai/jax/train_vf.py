@@ -252,6 +252,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack):
       max_names=config.max_names,
       extra_frames=1,
       observation_config=config.observation,
+      require_action_targets=False,
   )
   exit_stack.callback(train_data.close)
   exit_stack.callback(test_data.close)

@@ -1,0 +1,565 @@
+--- a/gen/resources/frames.json
++++ b/gen/resources/frames.json
+@@ -303,6 +303,36 @@
+ 				"type": "u16",
+ 				"version": "3.16",
+ 				"description": "Unique, serial ID for each new action state across all characters. Resets to 0 on death"
++			},
++			{
++				"name": "stored_charge",
++				"type": "u8",
++				"version": "3.20",
++				"description": "Charge kept between uses of a move (Giant Punch, Charge Shot, Shadow Ball, needles, Oil Panic, or Kirby’s copy of one), as the game counts it. 0 for Zelda, even while her sleeping Sheik holds needles"
++			},
++			{
++				"name": "spent_flags",
++				"type": "u8",
++				"version": "3.20",
++				"description": "What can only be done once until the game resets it, usually on landing: 0x01 air neutral-B, 0x02 air side-B, 0x04 air down-B, 0x08 Peach’s float, 0x10 aerial tether, 0x20 air item catch"
++			},
++			{
++				"name": "wall_jumps_used",
++				"type": "u8",
++				"version": "3.20",
++				"description": "Wall jumps since the character last touched the ground"
++			},
++			{
++				"name": "character_byte",
++				"type": "u8",
++				"version": "3.20",
++				"description": "Kirby: copied ability (internal character ID, 4 = none). Mr. Game & Watch: last Judge number (low nibble) and the one before it (high nibble)"
++			},
++			{
++				"name": "character_value",
++				"type": "u32",
++				"version": "3.20",
++				"description": "Raw bits. Bowser’s Fire Breath fuel, Kirby’s copy of it, or Peach’s float frames left (use `f32::from_bits`); Mr. Game & Watch’s Oil Panic damage (an `i32`)"
+ 			}
+ 		]
+ 	},
+--- a/src/frame/immutable/mod.rs
++++ b/src/frame/immutable/mod.rs
+@@ -486,6 +486,16 @@
+ 	pub last_hit_by_instance: Option<PrimitiveArray<u16>>,
+ 	/// *Added: v3.16* Unique, serial ID for each new action state across all characters. Resets to 0 on death
+ 	pub instance_id: Option<PrimitiveArray<u16>>,
++	/// *Added: v3.20* Charge kept between uses of a move (Giant Punch, Charge Shot, Shadow Ball, needles, Oil Panic, or Kirby’s copy of one), as the game counts it. 0 for Zelda, even while her sleeping Sheik holds needles
++	pub stored_charge: Option<PrimitiveArray<u8>>,
++	/// *Added: v3.20* What can only be done once until the game resets it, usually on landing: 0x01 air neutral-B, 0x02 air side-B, 0x04 air down-B, 0x08 Peach’s float, 0x10 aerial tether, 0x20 air item catch
++	pub spent_flags: Option<PrimitiveArray<u8>>,
++	/// *Added: v3.20* Wall jumps since the character last touched the ground
++	pub wall_jumps_used: Option<PrimitiveArray<u8>>,
++	/// *Added: v3.20* Kirby: copied ability (internal character ID, 4 = none). Mr. Game & Watch: last Judge number (low nibble) and the one before it (high nibble)
++	pub character_byte: Option<PrimitiveArray<u8>>,
++	/// *Added: v3.20* Raw bits. Bowser’s Fire Breath fuel, Kirby’s copy of it, or Peach’s float frames left (use `f32::from_bits`); Mr. Game & Watch’s Oil Panic damage (an `i32`)
++	pub character_value: Option<PrimitiveArray<u32>>,
+ 	/// Indicates which indexes are valid (`None` means "all valid"). Invalid indexes can occur on frames where a character is absent (ICs or 2v2 games)
+ 	pub validity: Option<Bitmap>,
+ }
+@@ -522,6 +532,11 @@
+ 			animation_index: self.animation_index.as_ref().map(|x| x.values()[i]),
+ 			last_hit_by_instance: self.last_hit_by_instance.as_ref().map(|x| x.values()[i]),
+ 			instance_id: self.instance_id.as_ref().map(|x| x.values()[i]),
++			stored_charge: self.stored_charge.as_ref().map(|x| x.values()[i]),
++			spent_flags: self.spent_flags.as_ref().map(|x| x.values()[i]),
++			wall_jumps_used: self.wall_jumps_used.as_ref().map(|x| x.values()[i]),
++			character_byte: self.character_byte.as_ref().map(|x| x.values()[i]),
++			character_value: self.character_value.as_ref().map(|x| x.values()[i]),
+ 		}
+ 	}
+ }
+@@ -552,6 +567,11 @@
+ 			animation_index: x.animation_index.map(|x| x.into()),
+ 			last_hit_by_instance: x.last_hit_by_instance.map(|x| x.into()),
+ 			instance_id: x.instance_id.map(|x| x.into()),
++			stored_charge: x.stored_charge.map(|x| x.into()),
++			spent_flags: x.spent_flags.map(|x| x.into()),
++			wall_jumps_used: x.wall_jumps_used.map(|x| x.into()),
++			character_byte: x.character_byte.map(|x| x.into()),
++			character_value: x.character_value.map(|x| x.into()),
+ 			validity: x.validity.map(|v| v.into()),
+ 		}
+ 	}
+--- a/src/frame/immutable/peppi.rs
++++ b/src/frame/immutable/peppi.rs
+@@ -419,10 +419,6 @@
+ 				fields.push(Field::new("latest_finalized_frame", DataType::Int32, false))
+ 			}
+ 		};
+-		// Arrow2 requires at least one field in a StructArray
+-		if fields.is_empty() {
+-			fields.push(Field::new("_dummy", DataType::Null, true));
+-		}
+ 		DataType::Struct(fields)
+ 	}
+ 
+@@ -431,27 +427,18 @@
+ 		if version.gte(3, 7) {
+ 			values.push(self.latest_finalized_frame.unwrap().boxed())
+ 		};
+-		// Arrow2 requires at least one field in a StructArray
+-		if values.is_empty() {
+-			let len = self.validity.as_ref().map_or(0, |v| v.len());
+-			values.push(arrow2::array::NullArray::new(DataType::Null, len).boxed());
+-		}
+ 		StructArray::new(Self::data_type(version), values, self.validity)
+ 	}
+ 
+ 	fn from_struct_array(array: StructArray, version: Version) -> Self {
+ 		let (_, values, validity) = array.into_data();
+ 		Self {
+-			latest_finalized_frame: if version.gte(3, 7) {
+-				values.get(0).map(|x| {
+-					x.as_any()
+-						.downcast_ref::<PrimitiveArray<i32>>()
+-						.unwrap()
+-						.clone()
+-				})
+-			} else {
+-				None
+-			},
++			latest_finalized_frame: values.get(0).map(|x| {
++				x.as_any()
++					.downcast_ref::<PrimitiveArray<i32>>()
++					.unwrap()
++					.clone()
++			}),
+ 			validity: validity,
+ 		}
+ 	}
+@@ -757,7 +744,34 @@
+ 											"instance_id",
+ 											DataType::UInt16,
+ 											false,
+-										))
++										));
++										if version.gte(3, 20) {
++											fields.push(Field::new(
++												"stored_charge",
++												DataType::UInt8,
++												false,
++											));
++											fields.push(Field::new(
++												"spent_flags",
++												DataType::UInt8,
++												false,
++											));
++											fields.push(Field::new(
++												"wall_jumps_used",
++												DataType::UInt8,
++												false,
++											));
++											fields.push(Field::new(
++												"character_byte",
++												DataType::UInt8,
++												false,
++											));
++											fields.push(Field::new(
++												"character_value",
++												DataType::UInt32,
++												false,
++											))
++										}
+ 									}
+ 								}
+ 							}
+@@ -800,7 +814,14 @@
+ 								values.push(self.animation_index.unwrap().boxed());
+ 								if version.gte(3, 16) {
+ 									values.push(self.last_hit_by_instance.unwrap().boxed());
+-									values.push(self.instance_id.unwrap().boxed())
++									values.push(self.instance_id.unwrap().boxed());
++									if version.gte(3, 20) {
++										values.push(self.stored_charge.unwrap().boxed());
++										values.push(self.spent_flags.unwrap().boxed());
++										values.push(self.wall_jumps_used.unwrap().boxed());
++										values.push(self.character_byte.unwrap().boxed());
++										values.push(self.character_value.unwrap().boxed())
++									}
+ 								}
+ 							}
+ 						}
+@@ -942,6 +963,36 @@
+ 			instance_id: values.get(22).map(|x| {
+ 				x.as_any()
+ 					.downcast_ref::<PrimitiveArray<u16>>()
++					.unwrap()
++					.clone()
++			}),
++			stored_charge: values.get(23).map(|x| {
++				x.as_any()
++					.downcast_ref::<PrimitiveArray<u8>>()
++					.unwrap()
++					.clone()
++			}),
++			spent_flags: values.get(24).map(|x| {
++				x.as_any()
++					.downcast_ref::<PrimitiveArray<u8>>()
++					.unwrap()
++					.clone()
++			}),
++			wall_jumps_used: values.get(25).map(|x| {
++				x.as_any()
++					.downcast_ref::<PrimitiveArray<u8>>()
++					.unwrap()
++					.clone()
++			}),
++			character_byte: values.get(26).map(|x| {
++				x.as_any()
++					.downcast_ref::<PrimitiveArray<u8>>()
++					.unwrap()
++					.clone()
++			}),
++			character_value: values.get(27).map(|x| {
++				x.as_any()
++					.downcast_ref::<PrimitiveArray<u32>>()
+ 					.unwrap()
+ 					.clone()
+ 			}),
+--- a/src/frame/immutable/slippi.rs
++++ b/src/frame/immutable/slippi.rs
+@@ -372,7 +372,18 @@
+ 									w.write_u16::<BE>(
+ 										self.last_hit_by_instance.as_ref().unwrap().value(i),
+ 									)?;
+-									w.write_u16::<BE>(self.instance_id.as_ref().unwrap().value(i))?
++									w.write_u16::<BE>(self.instance_id.as_ref().unwrap().value(i))?;
++									if version.gte(3, 20) {
++										w.write_u8(self.stored_charge.as_ref().unwrap().value(i))?;
++										w.write_u8(self.spent_flags.as_ref().unwrap().value(i))?;
++										w.write_u8(
++											self.wall_jumps_used.as_ref().unwrap().value(i),
++										)?;
++										w.write_u8(self.character_byte.as_ref().unwrap().value(i))?;
++										w.write_u32::<BE>(
++											self.character_value.as_ref().unwrap().value(i),
++										)?
++									}
+ 								}
+ 							}
+ 						}
+@@ -414,7 +425,14 @@
+ 								size += size_of::<u32>();
+ 								if version.gte(3, 16) {
+ 									size += size_of::<u16>();
+-									size += size_of::<u16>()
++									size += size_of::<u16>();
++									if version.gte(3, 20) {
++										size += size_of::<u8>();
++										size += size_of::<u8>();
++										size += size_of::<u8>();
++										size += size_of::<u8>();
++										size += size_of::<u32>()
++									}
+ 								}
+ 							}
+ 						}
+--- a/src/frame/mutable.rs
++++ b/src/frame/mutable.rs
+@@ -635,6 +635,16 @@
+ 	pub last_hit_by_instance: Option<MutablePrimitiveArray<u16>>,
+ 	/// *Added: v3.16* Unique, serial ID for each new action state across all characters. Resets to 0 on death
+ 	pub instance_id: Option<MutablePrimitiveArray<u16>>,
++	/// *Added: v3.20* Charge kept between uses of a move (Giant Punch, Charge Shot, Shadow Ball, needles, Oil Panic, or Kirby’s copy of one), as the game counts it. 0 for Zelda, even while her sleeping Sheik holds needles
++	pub stored_charge: Option<MutablePrimitiveArray<u8>>,
++	/// *Added: v3.20* What can only be done once until the game resets it, usually on landing: 0x01 air neutral-B, 0x02 air side-B, 0x04 air down-B, 0x08 Peach’s float, 0x10 aerial tether, 0x20 air item catch
++	pub spent_flags: Option<MutablePrimitiveArray<u8>>,
++	/// *Added: v3.20* Wall jumps since the character last touched the ground
++	pub wall_jumps_used: Option<MutablePrimitiveArray<u8>>,
++	/// *Added: v3.20* Kirby: copied ability (internal character ID, 4 = none). Mr. Game & Watch: last Judge number (low nibble) and the one before it (high nibble)
++	pub character_byte: Option<MutablePrimitiveArray<u8>>,
++	/// *Added: v3.20* Raw bits. Bowser’s Fire Breath fuel, Kirby’s copy of it, or Peach’s float frames left (use `f32::from_bits`); Mr. Game & Watch’s Oil Panic damage (an `i32`)
++	pub character_value: Option<MutablePrimitiveArray<u32>>,
+ 	/// Indicates which indexes are valid (`None` means "all valid"). Invalid indexes can occur on frames where a character is absent (ICs or 2v2 games)
+ 	pub validity: Option<MutableBitmap>,
+ }
+@@ -691,6 +701,21 @@
+ 			instance_id: version
+ 				.gte(3, 16)
+ 				.then(|| MutablePrimitiveArray::<u16>::with_capacity(capacity)),
++			stored_charge: version
++				.gte(3, 20)
++				.then(|| MutablePrimitiveArray::<u8>::with_capacity(capacity)),
++			spent_flags: version
++				.gte(3, 20)
++				.then(|| MutablePrimitiveArray::<u8>::with_capacity(capacity)),
++			wall_jumps_used: version
++				.gte(3, 20)
++				.then(|| MutablePrimitiveArray::<u8>::with_capacity(capacity)),
++			character_byte: version
++				.gte(3, 20)
++				.then(|| MutablePrimitiveArray::<u8>::with_capacity(capacity)),
++			character_value: version
++				.gte(3, 20)
++				.then(|| MutablePrimitiveArray::<u32>::with_capacity(capacity)),
+ 			validity: None,
+ 		}
+ 	}
+@@ -733,7 +758,14 @@
+ 								self.animation_index.as_mut().unwrap().push_null();
+ 								if version.gte(3, 16) {
+ 									self.last_hit_by_instance.as_mut().unwrap().push_null();
+-									self.instance_id.as_mut().unwrap().push_null()
++									self.instance_id.as_mut().unwrap().push_null();
++									if version.gte(3, 20) {
++										self.stored_charge.as_mut().unwrap().push_null();
++										self.spent_flags.as_mut().unwrap().push_null();
++										self.wall_jumps_used.as_mut().unwrap().push_null();
++										self.character_byte.as_mut().unwrap().push_null();
++										self.character_value.as_mut().unwrap().push_null()
++									}
+ 								}
+ 							}
+ 						}
+@@ -785,8 +817,26 @@
+ 									r.read_u16::<BE>().map(|x| {
+ 										self.last_hit_by_instance.as_mut().unwrap().push(Some(x))
+ 									})?;
+-									r.read_u16::<BE>()
+-										.map(|x| self.instance_id.as_mut().unwrap().push(Some(x)))?
++									r.read_u16::<BE>().map(|x| {
++										self.instance_id.as_mut().unwrap().push(Some(x))
++									})?;
++									if version.gte(3, 20) {
++										r.read_u8().map(|x| {
++											self.stored_charge.as_mut().unwrap().push(Some(x))
++										})?;
++										r.read_u8().map(|x| {
++											self.spent_flags.as_mut().unwrap().push(Some(x))
++										})?;
++										r.read_u8().map(|x| {
++											self.wall_jumps_used.as_mut().unwrap().push(Some(x))
++										})?;
++										r.read_u8().map(|x| {
++											self.character_byte.as_mut().unwrap().push(Some(x))
++										})?;
++										r.read_u32::<BE>().map(|x| {
++											self.character_value.as_mut().unwrap().push(Some(x))
++										})?
++									}
+ 								}
+ 							}
+ 						}
+@@ -829,6 +879,11 @@
+ 			animation_index: self.animation_index.as_ref().map(|x| x.values()[i]),
+ 			last_hit_by_instance: self.last_hit_by_instance.as_ref().map(|x| x.values()[i]),
+ 			instance_id: self.instance_id.as_ref().map(|x| x.values()[i]),
++			stored_charge: self.stored_charge.as_ref().map(|x| x.values()[i]),
++			spent_flags: self.spent_flags.as_ref().map(|x| x.values()[i]),
++			wall_jumps_used: self.wall_jumps_used.as_ref().map(|x| x.values()[i]),
++			character_byte: self.character_byte.as_ref().map(|x| x.values()[i]),
++			character_value: self.character_value.as_ref().map(|x| x.values()[i]),
+ 		}
+ 	}
+ }
+--- a/src/frame/transpose.rs
++++ b/src/frame/transpose.rs
+@@ -96,6 +96,11 @@
+ 	pub animation_index: Option<u32>,
+ 	pub last_hit_by_instance: Option<u16>,
+ 	pub instance_id: Option<u16>,
++	pub stored_charge: Option<u8>,
++	pub spent_flags: Option<u8>,
++	pub wall_jumps_used: Option<u8>,
++	pub character_byte: Option<u8>,
++	pub character_value: Option<u32>,
+ }
+ 
+ #[derive(PartialEq, Clone, Copy, Debug, Default)]
+--- a/src/game/mod.rs
++++ b/src/game/mod.rs
+@@ -307,6 +307,7 @@
+ 	Game = 2,
+ 	Resolved = 3,
+ 	NoContest = 7,
++	SuddenDeath = 9,
+ }
+ 
+ /// Player placements.
+--- a/src/io/slippi/de.rs
++++ b/src/io/slippi/de.rs
+@@ -711,11 +711,6 @@
+ 			Payloads => return Err(err!("Duplicate payloads event")),
+ 			MessageSplitter => {}
+ 			GeckoCodes => {
+-				if state.game.gecko_codes.is_some() {
+-					return Err(err!(
+-						"Multiple Gecko List events found. This is not supported."
+-					));
+-				}
+ 				state.game.gecko_codes = Some(game::GeckoCodes {
+ 					bytes: buf.to_vec(),
+ 					actual_size: state.split_accumulator.actual_size,
+--- a/src/io/slippi/mod.rs
++++ b/src/io/slippi/mod.rs
+@@ -14,7 +14,7 @@
+ /// Peppi can read replays with higher versions than this, but that discards information.
+ /// So we refuse to re-serialze such replays, to avoid inadvertent information loss.
+ /// This restriction may be removed in the future.
+-pub const MAX_SUPPORTED_VERSION: Version = Version(3, 18, 0);
++pub const MAX_SUPPORTED_VERSION: Version = Version(3, 20, 0);
+ 
+ /// Every `.slp` file starts with a UBJSON opening brace, "raw" key & type (`{U\x03raw[$U#l`).
+ pub const FILE_SIGNATURE: [u8; 11] = [
+--- a/tests/peppi.rs
++++ b/tests/peppi.rs
+@@ -761,6 +761,146 @@
+ 	);
+ }
+ 
++/// Bytes v3.20 added to Game Start (ranked rating, bot status and MMR), which peppi doesn't parse.
++const V3_20_GAME_START_EXTRA: usize = 68;
++
++/// A copy of a pre-v3.20 replay with its version set to `version` and its events widened to
++/// match: from v3.20, 68 patterned bytes appended to Game Start and 8 bytes from `extra` appended
++/// to every post-frame event. Their sizes in the Event Payloads event are raised to match.
++fn widen_post_frames(bytes: &[u8], version: Version, extra: impl Fn(&[u8]) -> [u8; 8]) -> Vec<u8> {
++	let start_extra = if version.gte(3, 20) {
++		V3_20_GAME_START_EXTRA
++	} else {
++		0
++	};
++	let post_extra = if version.gte(3, 20) { 8 } else { 0 };
++	let raw_len = u32::from_be_bytes(bytes[11..15].try_into().unwrap()) as usize;
++	let raw = &bytes[15..15 + raw_len];
++	let payloads_len = raw[1] as usize;
++	let mut sizes = [0usize; 256];
++	let mut out = raw[..1 + payloads_len].to_vec();
++	for at in (2..1 + payloads_len).step_by(3) {
++		let code = raw[at] as usize;
++		sizes[code] = u16::from_be_bytes([raw[at + 1], raw[at + 2]]) as usize;
++		let grow = match code {
++			0x36 => start_extra,
++			0x38 => post_extra,
++			_ => 0,
++		};
++		out[at + 1..at + 3].copy_from_slice(&((sizes[code] + grow) as u16).to_be_bytes());
++	}
++	let mut pos = 1 + payloads_len;
++	while pos < raw.len() {
++		let code = raw[pos] as usize;
++		let mut event = raw[pos..pos + 1 + sizes[code]].to_vec();
++		if code == 0x36 {
++			event[1..4].copy_from_slice(&[version.0, version.1, version.2]);
++			event.extend((0..start_extra).map(|i| 0xa0 ^ i as u8));
++		}
++		if code == 0x38 && post_extra > 0 {
++			let e = extra(&event);
++			event.extend_from_slice(&e);
++		}
++		out.extend_from_slice(&event);
++		pos += 1 + sizes[code];
++	}
++	let mut file = bytes[..11].to_vec();
++	file.extend_from_slice(&(out.len() as u32).to_be_bytes());
++	file.extend_from_slice(&out);
++	file.extend_from_slice(&bytes[15 + raw_len..]);
++	file
++}
++
++/// Made-up v3.20 values for a post-frame event, from its frame and port.
++fn stored_state(frame: i32, port: u8) -> [u8; 8] {
++	let value = (frame as f32 / 4.0).to_bits().to_be_bytes();
++	[
++		(frame + port as i32) as u8,
++		0x01 << port,
++		(frame & 7) as u8,
++		0x40 + port,
++		value[0],
++		value[1],
++		value[2],
++		value[3],
++	]
++}
++
++#[test]
++fn v3_19() {
++	// Before v3.20 the post-frame fields are absent
++	let bytes = fs::read(get_path("v3.18")).unwrap();
++	let widened = widen_post_frames(&bytes, Version(3, 19, 1), |_| unreachable!());
++	let original = game("v3.18");
++	let game = slippi::read(Cursor::new(widened.as_slice()), None).unwrap();
++	assert_eq!(game.start.slippi.version, Version(3, 19, 1));
++	assert_eq!(game.start.bytes.0.len(), original.start.bytes.0.len());
++	assert!(game.frames.ports[0].leader.post.stored_charge.is_none());
++	_round_trip_bytes(widened);
++}
++
++#[test]
++fn v3_20() {
++	// This widens the v3.18 replay: a longer Game Start than peppi parses (the extra bytes are
++	// kept, not read or dropped) and the new post-frame fields
++	let bytes = fs::read(get_path("v3.18")).unwrap();
++	let widened = widen_post_frames(&bytes, Version(3, 20, 0), |post| {
++		stored_state(i32::from_be_bytes(post[1..5].try_into().unwrap()), post[5])
++	});
++	let original = game("v3.18");
++	let game = slippi::read(Cursor::new(widened.as_slice()), None).unwrap();
++	assert_eq!(game.start.slippi.version, Version(3, 20, 0));
++	assert_eq!(
++		game.start.bytes.0.len(),
++		original.start.bytes.0.len() + V3_20_GAME_START_EXTRA
++	);
++	assert_eq!(game.start.players, original.start.players);
++	assert!(original.frames.ports[0].leader.post.stored_charge.is_none());
++
++	let ids = game.frames.id.values();
++	for (p, port) in game.frames.ports.iter().enumerate() {
++		let post = &port.leader.post;
++		for idx in 0..game.frames.len() {
++			let [charge, spent, wall_jumps, byte, v0, v1, v2, v3] = stored_state(ids[idx], p as u8);
++			assert_eq!(post.stored_charge.as_ref().unwrap().values()[idx], charge);
++			assert_eq!(post.spent_flags.as_ref().unwrap().values()[idx], spent);
++			assert_eq!(
++				post.wall_jumps_used.as_ref().unwrap().values()[idx],
++				wall_jumps
++			);
++			assert_eq!(post.character_byte.as_ref().unwrap().values()[idx], byte);
++			assert_eq!(
++				post.character_value.as_ref().unwrap().values()[idx],
++				u32::from_be_bytes([v0, v1, v2, v3])
++			);
++		}
++	}
++
++	// Every other field reads as before
++	assert_eq!(game.frames.len(), original.frames.len());
++	for idx in 0..game.frames.len() {
++		let mut frame = game.frames.transpose_one(idx, game.start.slippi.version);
++		for port in frame.ports.iter_mut() {
++			for data in std::iter::once(&mut port.leader).chain(port.follower.as_mut()) {
++				data.post.stored_charge = None;
++				data.post.spent_flags = None;
++				data.post.wall_jumps_used = None;
++				data.post.character_byte = None;
++				data.post.character_value = None;
++			}
++		}
++		assert_eq!(
++			frame,
++			original
++				.frames
++				.transpose_one(idx, original.start.slippi.version)
++		);
++	}
++
++	// And it writes back byte for byte, through the peppi format too
++	_round_trip_bytes(widened);
++}
++
+ #[test]
+ fn unknown_event() {
+ 	// shouldn't panic
+@@ -851,8 +991,10 @@
+ }
+ 
+ fn _round_trip(in_path: impl AsRef<Path> + Clone) {
+-	let bytes1 = fs::read(in_path.clone()).unwrap();
+-
++	_round_trip_bytes(fs::read(in_path.clone()).unwrap());
++}
++
++fn _round_trip_bytes(bytes1: Vec<u8>) {
+ 	let slippi_game = slippi::read(Cursor::new(bytes1.as_slice()), None).unwrap();
+ 	let peppi_game = {
+ 		let mut buf = Vec::new();

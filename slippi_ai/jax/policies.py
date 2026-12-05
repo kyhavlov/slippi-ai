@@ -156,6 +156,7 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     # will use game state U to bootstrap the value function.
 
     outcomes = frames.outcome
+    action_valid = frames.action_valid
     state_action = frames.state_action
     # Includes "overlap" frame.
     unroll_length = state_action.state.stage.shape[0] - self._delay
@@ -177,6 +178,13 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     metrics = unroll_outputs.metrics
 
     loss = unroll_outputs.imitation_loss.astype(jnp.float32)
+    if not isinstance(action_valid, tuple):
+      valid_targets = action_valid[self._delay + 1:]
+      loss = jnp.where(valid_targets, loss, 0.)
+      metrics['loss'] = loss
+      metrics['controller'] = jax.tree.map(
+          lambda values: jnp.where(valid_targets, values, 0.), metrics['controller'])
+      metrics['action_valid'] = valid_targets.astype(jnp.float32)
     if hasattr(self, 'win_head') and not isinstance(outcomes, tuple):
       labels = outcomes[:unroll_length - 1]
       valid = (labels >= 0) & (labels <= 1)

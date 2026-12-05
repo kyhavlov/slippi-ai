@@ -19,7 +19,7 @@ from slippi_ai.controller_lib import neutral_controller
 
 from slippi_ai.types import (
     Buttons, Controller, Game, Nana, Player, Randall,
-    reify_tuple_type
+    FIGHTER_SPEED_FIELDS, StoredFighterState, empty_stored, reify_tuple_type
 )
 
 
@@ -142,8 +142,8 @@ _RANDALL_POSITIONS = np.asarray([
 ], dtype=np.float32)
 
 
-def _randall(frame):
-  xy = _RANDALL_POSITIONS[np.mod(frame['frame_id'], len(_RANDALL_POSITIONS))]
+def _randall(frame, phase):
+  xy = _RANDALL_POSITIONS[phase]
   xy = np.where((frame['stage_id'] == int(melee_sim.Stage.YOSHIS_STORY))[:, None], xy, 0)
   return Randall(x=xy[:, 0], y=xy[:, 1])
 
@@ -220,6 +220,8 @@ def _empty_player(batch_size: int) -> Player:
       nana=_empty_nana(batch_size),
       ledge_remaining=zeros_f32.copy(),
       ledge_exceeded=zeros_bool.copy(),
+      stored=empty_stored(batch_size),
+      **{name: zeros_f32.copy() for name in FIGHTER_SPEED_FIELDS},
   )
 
 
@@ -248,6 +250,8 @@ def _empty_nana(
       jumps_left=zeros(np.uint8),
       shield_strength=zeros(np.float32),
       on_ground=zeros(np.bool_),
+      stored=utils.map_nt(zeros, reify_tuple_type(StoredFighterState)),
+      **{name: zeros(np.float32) for name in FIGHTER_SPEED_FIELDS},
   )
 
 
@@ -299,13 +303,15 @@ class GameBatchBuffer:
       needs_reset: np.ndarray,
       controllers: tp.Mapping[int, Controller] | None = None,
       num_players: int = 2,
+      *,
+      physical_ports: bool = False,
   ) -> 'GameBatchBuffer':
     """Allocate a snapshot whose arrays are independent of the native buffers."""
+    size = frame.shape[0] * (1 if physical_ports else num_players)
     game_batch = utils.map_single_structure(
-        lambda dtype: np.empty(frame.shape[0] * num_players, dtype=dtype),
-        reify_tuple_type(GameBatch),
+        lambda dtype: np.empty(size, dtype=dtype), reify_tuple_type(GameBatch),
     )
-    buffer = cls(game_batch, num_players)
+    buffer = cls(game_batch, num_players, physical_ports=physical_ports)
     buffer.fill(frame, needs_reset, controllers)
     return buffer
 
@@ -313,6 +319,8 @@ class GameBatchBuffer:
       self,
       game_batch: GameBatch[Rank1],
       num_players: int = 2,
+      *,
+      physical_ports: bool = False,
   ):
     leaves: list[np.ndarray] = jax.tree.leaves(game_batch)
     (total_players,) = leaves[0].shape
@@ -329,14 +337,14 @@ class GameBatchBuffer:
       raise ValueError('num_players must be 2, 3, or 4')
     self.num_players = total_players
     self.players_per_env = num_players
-    self.num_envs, remainder = divmod(total_players, num_players)
+    if physical_ports:
+      self._perspectives = (tuple(range(4 if num_players == 3 else num_players)),)
+    else:
+      self._perspectives = tuple(perspective_sources(source, num_players) for source in range(num_players))
+    self.num_envs, remainder = divmod(total_players, len(self._perspectives))
     if remainder:
       raise ValueError('Game batch size must be divisible by num_players')
     self._players = (self.game.p0, self.game.p1, self.game.p2, self.game.p3)
-    # The native observation API does not expose Nana's follower state.
-    for player in self._players:
-      for leaf in jax.tree.leaves(player.nana):
-        leaf[:] = 0
     empty = _empty_player(total_players)
     for player in self._players:
       utils.map_nt(np.copyto, player, empty)
@@ -357,18 +365,24 @@ class GameBatchBuffer:
       controllers: tp.Mapping[int, Controller] | None = None,
   ):
     slots = _slots_by_source(frame['slots'], self.players_per_env)
+    followers = {}
+    if 'followers' in frame.dtype.fields:
+      for index in range(frame['slots'].shape[1]):
+        source = frame['slots'][:, index]['source_player']
+        if source[0] != 255 and np.all(source == source[0]):
+          followers[int(source[0])] = frame['followers'][:, index]
     items = _canonical_items(frame['items'])
-    for source in range(self.players_per_env):
-      target = slice(source * self.num_envs + env_slice.start,
-                     source * self.num_envs + env_slice.stop)
+    for view, sources in enumerate(self._perspectives):
+      target = slice(view * self.num_envs + env_slice.start,
+                     view * self.num_envs + env_slice.stop)
       self.needs_reset[target] = needs_reset
-      for player, observed_source in zip(
-          self._players, perspective_sources(source, self.players_per_env)):
+      for player, observed_source in zip(self._players, sources):
         if observed_source is None:
           if self.players_per_env != 3:
             continue
           observed_source = 3
         self._fill_player(player, target, slots[observed_source])
+        self._fill_nana(player.nana, target, followers.get(observed_source))
         if controllers is not None:
           if observed_source + 1 in controllers:
             copy_controller_slice(player.controller, controllers[observed_source + 1], target)
@@ -393,16 +407,45 @@ class GameBatchBuffer:
     dst.on_ground[target] = slot['on_ground']
     dst.stocks_left[target] = slot['stocks']
     dst.is_dead[target] = np.logical_or(slot['present'] == 0, slot['stocks'] == 0)
+    for name in FIGHTER_SPEED_FIELDS:
+      getattr(dst, name)[target] = slot[name]
+    self._fill_stored(dst.stored, target, slot)
+
+  @staticmethod
+  def _fill_stored(dst, target, slot):
+    if 'stored' not in slot.dtype.fields:
+      return
+    stored = slot['stored']
+    dst.available[target] = slot['present'] != 0
+    for name in dst._fields[1:]:
+      getattr(dst, name)[target] = stored[name]
+
+  def _fill_nana(self, dst, target, slot):
+    if slot is None:
+      return
+    present = slot['present'] != 0
+    dst.exists[target] = present
+    for field, name in (
+        ('percent', 'percent'), ('facing', 'facing'), ('x', 'pos_x'), ('y', 'pos_y'),
+        ('action', 'action_id'), ('invulnerable', 'invulnerable'), ('character', 'char_id'),
+        ('shield_strength', 'shield_hp'), ('on_ground', 'on_ground')):
+      getattr(dst, field)[target] = np.where(present, slot[name], 0)
+    dst.jumps_left[target] = np.where(present, _libmelee_jumps_left(slot), 0)
+    for name in FIGHTER_SPEED_FIELDS:
+      getattr(dst, name)[target] = np.where(present, slot[name], 0)
+    self._fill_stored(dst.stored, target, slot)
 
   def _fill_stage_like(self, frame: FrameView, target: slice):
     stage = self.game.stage[target]
     stage[:] = 0
     for sim_stage, melee_stage in _SIM_TO_MELEE_STAGE.items():
       stage[frame['stage_id'] == sim_stage] = melee_stage
-    randall = _randall(frame)
+    phase = np.mod(frame['frame_id'] + frame['stage']['randall']['phase_offset'],
+                   len(_RANDALL_POSITIONS))
+    randall = _randall(frame, phase)
     self.game.randall.x[target] = randall.x
     self.game.randall.y[target] = randall.y
-    self.game.randall_phase[target] = np.mod(frame['frame_id'], 1200)
+    self.game.randall_phase[target] = phase
     self.game.is_teams[target] = frame['is_teams']
     self.game.match_time[target] = frame['match_time']
     self.game.fod_platforms.left[target] = frame['stage']['fod_platforms']['left']
@@ -419,6 +462,13 @@ class GameBatchBuffer:
 
 
 T = tp.TypeVar('T')
+
+def game_from_native_frames(frames, controllers, num_players):
+  """Convert a recorded native trajectory to the canonical physical-slot order."""
+  return GameBatchBuffer.from_frame(
+      frames, np.zeros(len(frames), dtype=bool), controllers, num_players,
+      physical_ports=True).game
+
 
 class TrajectoryBuffer(tp.NamedTuple, tp.Generic[T]):
   """Time-major storage for a structure.

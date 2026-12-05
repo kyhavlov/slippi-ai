@@ -7,6 +7,7 @@ from melee_sim import dtypes, Stage
 import numpy as np
 
 from slippi_ai import dolphin, sim_env, utils
+from slippi_ai.match_rules import MATCH_FRAMES
 from slippi_ai.sim_env.observations import GameBatch, GameBatchBuffer
 from slippi_ai.types import FoDPlatforms, reify_tuple_type
 from slippi_db import parse_libmelee
@@ -15,6 +16,7 @@ from slippi_db import parse_libmelee
 def observation_fixture(num_players, restored_teammate=False):
   frames = np.zeros(2, dtypes.gamestate_dtype())
   frames['frame_id'] = 500
+  frames['match_time'] = np.float32(500 / MATCH_FRAMES)
   frames['stage_id'] = Stage.YOSHIS_STORY
   frames['is_teams'] = num_players != 2
   frames['stage']['fod_platforms']['left'] = 12.5
@@ -63,6 +65,17 @@ def observation_fixture(num_players, restored_teammate=False):
   return frames, controllers, state
 
 
+def shared_player(player):
+  # Stored state has a separate replay/native oracle. The live watcher
+  # cannot provide a reference for it.
+  return player._replace(stored=(), nana=player.nana._replace(stored=()))
+
+
+def shared_game(game):
+  return game._replace(**{key: shared_player(getattr(game, key))
+                          for key in ('p0', 'p1', 'p2', 'p3')})
+
+
 class ObservationParityTest(unittest.TestCase):
   def test_every_perspective_matches_independent_watcher_observations(self):
     perspectives = {
@@ -82,7 +95,12 @@ class ObservationParityTest(unittest.TestCase):
           actual = utils.map_nt(lambda x: x[(port - 1) * 2:port * 2], buffer.game)
           for lane in range(2):
             utils.map_nt(np.testing.assert_array_equal,
-                         utils.map_nt(lambda x: x[lane], actual), expected)
+                         utils.map_nt(lambda x: x[lane], shared_game(actual)),
+                         shared_game(expected))
+          for key in ('p0', 'p1', 'p2', 'p3'):
+            player = getattr(actual, key)
+            np.testing.assert_array_equal(player.stored.available, ~player.is_dead)
+            self.assertFalse(getattr(expected, key).stored.available)
 
   def test_randall_matches_watcher_across_the_full_cycle(self):
     frames = np.zeros(2400, dtypes.gamestate_dtype())
@@ -93,13 +111,18 @@ class ObservationParityTest(unittest.TestCase):
     frames['slots']['source_player'][:, :2] = [0, 1]
     frames['stage']['randall']['x'] = -999
     frames['stage']['randall']['y'] = -999
+    # Curriculum starts can seek the live stage animation independently.
+    offsets = frames['stage']['randall']['phase_offset']
+    offsets[1200:] = 317
     buffer = GameBatchBuffer(utils.map_single_structure(
         lambda dtype: np.empty(4800, dtype), reify_tuple_type(GameBatch)), 2)
     buffer.fill(frames, np.zeros(2400, bool))
     state = melee.GameState()
     state.stage = melee.Stage.YOSHIS_STORY
     expected = []
-    for frame in frames['frame_id']:
+    shifted_frames = frames['frame_id'] + offsets
+    np.testing.assert_array_equal(buffer.game.randall_phase[:2400], shifted_frames % 1200)
+    for frame in shifted_frames:
       state.frame = int(frame)
       expected.append(parse_libmelee.get_randall(state))
     for field in ('x', 'y'):
@@ -129,6 +152,7 @@ class ObservationParityTest(unittest.TestCase):
       for game in (slow, fast):
         utils.map_nt(np.testing.assert_array_equal,
                      utils.map_nt(lambda x: x[0], game.p0), expected)
+        np.testing.assert_array_equal(game.p0.stored.available[:2], [False, True])
         self.assertEqual(game.p0.percent[1], 43)
         self.assertEqual(game.p0.x[1], 100)
     finally:

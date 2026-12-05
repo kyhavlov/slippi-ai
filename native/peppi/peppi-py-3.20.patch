@@ -1,0 +1,126 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -3,6 +3,6 @@
+ name = "peppi-py"
+-version = "0.8.6"
+-edition = "2024"
++version = "0.8.2"
++edition = "2021"
+ 
+ [lib]
+ name = "peppi_py"
+@@ -10,8 +10,8 @@
+ 
+ [dependencies]
+ arrow2 = "0.17"
+-peppi = "2.1"
+-pyo3 = { version = "0.26", features = ["abi3-py310", "extension-module", "generate-import-lib"] }
++peppi = { path = "../peppi" }
++pyo3 = { version = "0.25", features = ["abi3-py310", "extension-module", "generate-import-lib"] }
+ serde = "1.0"
+ serde_json = "1.0"
+ 
+--- a/python/peppi_py/frame.py
++++ b/python/peppi_py/frame.py
+@@ -86,6 +86,11 @@
+ 	velocities: Velocities | None = None
+ 	hitlag: FloatArray | None = None
+ 	animation_index: UInt32Array | None = None
++	stored_charge: UInt8Array | None = None
++	spent_flags: UInt8Array | None = None
++	wall_jumps_used: UInt8Array | None = None
++	character_byte: UInt8Array | None = None
++	character_value: UInt32Array | None = None
+ 
+ @dataclass(slots=True)
+ class Pre:
+--- a/python/peppi_py/game.py
++++ b/python/peppi_py/game.py
+@@ -32,6 +32,7 @@
+ 	GAME = 2
+ 	RESOLVED = 3
+ 	NO_CONTEST = 7
++	SUDDEN_DEATH = 9
+ 
+ @dataclass(slots=True)
+ class Scene:
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,11 +1,12 @@
+ use arrow2::array::{Array, StructArray};
+ use pyo3::{exceptions::PyOSError, ffi::Py_uintptr_t, prelude::*, types::PyDict, wrap_pyfunction};
+-use std::{fs, io};
++use std::{any::Any, fs, io, panic::{catch_unwind, AssertUnwindSafe}};
+ 
+ use peppi::frame::PortOccupancy;
+ use peppi::game::{Start, ICE_CLIMBERS};
+ use peppi::io::peppi::de::Opts as PeppiReadOpts;
+ use peppi::io::slippi::de::Opts as SlippiReadOpts;
++use peppi::io::Error as PeppiError;
+ 
+ mod error;
+ use error::PyO3ArrowError;
+@@ -44,7 +45,7 @@
+ 	pub end: Option<Py<PyDict>>,
+ 	pub metadata: Option<Py<PyDict>>,
+ 	pub hash: Option<String>,
+-	pub frames: Option<Py<PyAny>>,
++	pub frames: Option<PyObject>,
+ }
+ 
+ fn port_occupancy(start: &Start) -> Vec<PortOccupancy> {
+@@ -58,6 +59,28 @@
+ 		.collect()
+ }
+ 
++fn panic_message(payload: Box<dyn Any + Send>) -> String {
++	if let Some(s) = payload.downcast_ref::<&str>() {
++		s.to_string()
++	} else if let Some(s) = payload.downcast_ref::<String>() {
++		s.clone()
++	} else {
++		"unknown panic".to_string()
++	}
++}
++
++fn catch_peppi_panic<T, F>(f: F) -> Result<T, PyO3ArrowError>
++where
++	F: FnOnce() -> peppi::io::Result<T>,
++{
++	match catch_unwind(AssertUnwindSafe(f)) {
++		Ok(result) => result.map_err(PyO3ArrowError::from),
++		Err(payload) => Err(PyO3ArrowError::PeppiError(PeppiError::InvalidData(
++			format!("peppi panic while parsing replay: {}", panic_message(payload))
++		))),
++	}
++}
++
+ fn _read_slippi(
+ 	py: Python,
+ 	path: String,
+@@ -65,10 +88,8 @@
+ ) -> Result<Bound<Game>, PyO3ArrowError> {
+ 	let pyarrow = py.import("pyarrow")?;
+ 	let json = py.import("json")?;
+-	let game = peppi::io::slippi::read(
+-		&mut io::BufReader::new(fs::File::open(path)?),
+-		Some(&parse_opts),
+-	)?;
++	let mut reader = io::BufReader::new(fs::File::open(path)?);
++	let game = catch_peppi_panic(|| peppi::io::slippi::read(&mut reader, Some(&parse_opts)))?;
+ 
+ 	Ok(Bound::new(
+ 		py,
+@@ -101,10 +122,8 @@
+ ) -> Result<Bound<Game>, PyO3ArrowError> {
+ 	let pyarrow = py.import("pyarrow")?;
+ 	let json = py.import("json")?;
+-	let game = peppi::io::peppi::read(
+-		&mut io::BufReader::new(fs::File::open(path)?),
+-		Some(&parse_opts),
+-	)?;
++	let mut reader = io::BufReader::new(fs::File::open(path)?);
++	let game = catch_peppi_panic(|| peppi::io::peppi::read(&mut reader, Some(&parse_opts)))?;
+ 
+ 	Ok(Bound::new(
+ 		py,
