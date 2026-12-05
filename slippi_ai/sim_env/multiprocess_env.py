@@ -194,7 +194,11 @@ class MultiprocessSimEnvironment:
       matchmaking=None,
       controller_nerfs=None,
       scenario_trace_dir=None,
+      game_capture=None,
   ):
+    if game_capture is not None and (stop_after_game or fake or game_capture.lanes != num_envs):
+      raise ValueError('Full-game capture requires a streaming native batch')
+    self._game_capture = game_capture
     self._num_envs = num_envs
     if controller_nerfs is None or isinstance(controller_nerfs, tp.Mapping):
       controller_nerfs = [controller_nerfs or {}] * num_envs
@@ -312,6 +316,7 @@ class MultiprocessSimEnvironment:
                                                              group.scenario.type == 'team_save')
                                   else None),
               replay_enabled=self._replay_raw is not None,
+              game_capture=game_capture,
               action_delay=action_delay,
               collect_combat_stats=collect_combat_stats,
               collect_team_holds=collect_team_holds,
@@ -364,7 +369,7 @@ class MultiprocessSimEnvironment:
         if process.is_alive():
           event.set()
     for process in self._processes:
-      _safe_close(process)
+      _safe_close(process, timeout=60 if self._game_capture is not None else 5)
     self._obs_alloc.close()
     self._action_alloc.close()
     self._misc_owner.close()
@@ -501,6 +506,7 @@ def _worker_main(
     controller_nerfs,
     scenario_trace_dir,
     replay_enabled,
+    game_capture,
     action_delay: int,
     collect_combat_stats: bool,
     collect_team_holds: bool,
@@ -530,6 +536,7 @@ def _worker_main(
   action_alloc = alloc_from_specs(action_specs)
   misc_attacher = SharedArrayAttacher(misc_specs)
   env = None
+  recorder = None
   try:
     obs_buffer = trajectory_buffer_from_struct(obs_alloc.arrays)
     assert len(obs_buffer) == env_runahead
@@ -578,6 +585,10 @@ def _worker_main(
         inactivity_frames=inactivity_frames,
         matchmaking=matchmaking,
     )
+    if game_capture is not None:
+      from slippi_db.full_game_capture import GameCapture
+      recorder = GameCapture(game_capture, worker_id, offset, env._observation_frame,
+                             env._env.action_view[0])
     del frame_buffer_length  # don't confuse with env runahead
     env_slice = slice(offset, offset + batch_size)
     port_slices = {
@@ -639,6 +650,9 @@ def _worker_main(
 
       episode_ids[env_slice] = env.episode_ids
       completed_games = env.pop_completed_games()
+      if recorder is not None:
+        recorder.step(env._observation_frame, env._env.action_view[env.last_step_info.step_t],
+                      local_reset, completed_games)
       if completed_games:
         for game in completed_games:
           game['env_id'] += offset
@@ -654,6 +668,11 @@ def _worker_main(
   except BaseException:
     error_queue.put(traceback.format_exc())
   finally:
+    if recorder is not None:
+      try:
+        recorder.close()
+      except BaseException:
+        error_queue.put(traceback.format_exc())
     if env is not None:
       env.stop()
     obs_alloc.close()

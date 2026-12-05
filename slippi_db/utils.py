@@ -292,7 +292,7 @@ class ZipFile(LocalFile):
 
   @property
   def name(self) -> str:
-    return self.path.removesuffix(_GZ_SUFFIX)
+    return self.path
 
   def read(self) -> bytes:
     try:

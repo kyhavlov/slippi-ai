@@ -19,6 +19,10 @@ directly with a standard Arrow IPC reader.
 
 Games store finalized Slippi frames in physical port order. The writer
 requires the full observation schema regardless of model feature flags.
+Demo exporters use
+`slippi_db.demo_clips.add_native_clip` with captured MSL observations, executed
+inputs, and a supervision bitmask per input. The loader builds perspectives and
+delayed targets from those rows.
 
 Enable the JAX feature block with
 `config.embed.player.with_stored_fighter_state=True`. The frame schema stores
