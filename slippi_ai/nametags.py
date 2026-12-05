@@ -1,7 +1,7 @@
 """Track known player nametags and connect codes."""
 
 import collections
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Union
 import melee
 from melee import Character
 
@@ -86,9 +86,11 @@ name_groups = [
   ('TK', 'TK#703'),
   ('Buttlet', 'FUZZ#987'),
   ('Azel', 'AZEL#0', 'AOI#632'),
-  ('Dragunov', 'BASK#629', 'MRGW#989', 'BLIK#539'),
+  ('Dragunov', 'BASK#629', 'MRGW#989', 'BLIK#539', 'HARD#666', 'BALL#442', 'EXTR#468', 'BEPP#895', 'KEY#639', 'MARRA#776', 'CLAU#856'),
   ('Nuckels', 'NUCK#205'),
   ('Buddyboom', 'ZAP#151'),
+  ('Drunk', 'DRNK#468'),
+  ('Jah Ridin', 'Jah Ridin’', 'JAH#516'),
 
   ('Nocki', 'NOCK#354', 'NOCK#726'),
   ('Zuijin', 'ZUIJ#435'),
@@ -111,25 +113,62 @@ def normalize_player_names(names: Optional[Iterable[str]]) -> Optional[set[str]]
   return {normalize_name(name.strip()) for name in names if name.strip()}
 
 
-def load_player_names_file(path: Optional[str]) -> Optional[set[str]]:
-  if not path:
-    return None
+def _player_name_lines(path: str) -> Iterable[str]:
   with open(path) as f:
-    return normalize_player_names(
-        line for line in f if line.strip() and not line.strip().startswith('#'))
+    for line in f:
+      name = line.strip()
+      if name and not name.startswith('#'):
+        yield name
+
+
+def load_player_names_file(path: Optional[str]) -> Optional[set[str]]:
+  return normalize_player_names(_player_name_lines(path)) if path else None
+
+
+def load_singles_blacklist(
+    source: Optional[Union[str, list[str]]],
+) -> Optional[set[str]]:
+  if isinstance(source, str):
+    return load_player_names_file(source)
+  return normalize_player_names(source)
+
+
+def load_doubles_whitelist(
+    source: Optional[Union[str, dict[str, list[str]]]],
+) -> Optional[dict[Optional[int], set[str]]]:
+  """Read default names and per-character overrides from config or a file."""
+  names: dict[Optional[int], set[str]] = {None: set()}
+  if isinstance(source, dict):
+    for group, players in source.items():
+      character = None if group == 'default' else Character[group.upper()].value
+      names[character] = normalize_player_names(players)
+    return names
+  if not source:
+    return None
+
+  character = None
+  for line in _player_name_lines(source):
+    if line.startswith('[') and line.endswith(']'):
+      character = Character[line[1:-1].strip().upper()].value
+      names.setdefault(character, set())
+    else:
+      names[character].add(normalize_name(line))
+  return names
 
 
 def selected_main_player_indices(
     row: dict, *, singles_blacklist: Optional[set[str]],
-    doubles_whitelist: Optional[set[str]],
+    doubles_whitelist: Optional[dict[Optional[int], set[str]]],
 ) -> list[int]:
-  names = doubles_whitelist if row.get('is_teams') else singles_blacklist
-  if names is None:
+  is_teams = bool(row.get('is_teams'))
+  if (doubles_whitelist if is_teams else singles_blacklist) is None:
     return list(range(len(row['players'])))
   matching = []
   for i, player in enumerate(row['players']):
     name = normalize_name(name_from_metadata(player, raw=row.get('raw')))
-    if (name in names) == bool(row.get('is_teams')):
+    names = (doubles_whitelist.get(player['character'], doubles_whitelist[None])
+             if is_teams else singles_blacklist)
+    if (name in names) == is_teams:
       matching.append(i)
   return matching
 

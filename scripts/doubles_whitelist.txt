@@ -52,3 +52,14 @@ FOUR#893
 FECF#121
 IMPX#183
 YANO#183
+
+# A character section replaces the default list for that fighter.
+[Bowser]
+DRNK#468
+
+[Luigi]
+YANO#183
+RAPM#151
+Dragunov
+Darkatma
+SIDD#539

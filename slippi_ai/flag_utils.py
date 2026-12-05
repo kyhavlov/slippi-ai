@@ -85,8 +85,9 @@ def get_flags_from_default(default) -> tp.Optional[tree.Structure[ff.Item]]:
   if dataclasses.is_dataclass(default):
     result = {}
     for field in dataclasses.fields(default):
-      if is_leaf(field.type):
-        flag = get_leaf_flag(field.type, getattr(default, field.name))
+      field_type = field.metadata.get('cli_type', field.type)
+      if is_leaf(field_type):
+        flag = get_leaf_flag(field_type, getattr(default, field.name))
         if flag is not None:
           result[field.name] = flag
       else:
@@ -112,14 +113,15 @@ def get_flags_from_dataclass(cls: type) -> tree.Structure[ff.Item]:
   result = {}
 
   for field in dataclasses.fields(cls):
-    if dataclasses.is_dataclass(field.type):
+    field_type = field.metadata.get('cli_type', field.type)
+    if dataclasses.is_dataclass(field_type):
       default = _get_default(field)
-      result[field.name] = (get_flags_from_dataclass(field.type) if default is None
+      result[field.name] = (get_flags_from_dataclass(field_type) if default is None
                             else get_flags_from_default(default))
-    elif field.type is dict:
+    elif field_type is dict:
       result[field.name] = get_flags_from_default(_get_default(field))
     else:
-      item = get_leaf_flag(field.type, _get_default(field))
+      item = get_leaf_flag(field_type, _get_default(field))
       if item is not None:
         result[field.name] = item
 

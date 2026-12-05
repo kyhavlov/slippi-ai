@@ -375,8 +375,10 @@ class DatasetConfig:
   swap: bool = True  # yield both p2/p3 opponent permutations
   seed: int = 0
   include2v2: bool = True
-  singles_blacklist: Optional[str] = None
-  doubles_whitelist: Optional[str] = None
+  singles_blacklist: Optional[Union[str, list[str]]] = dataclasses.field(
+      default=None, metadata={'cli_type': str})
+  doubles_whitelist: Optional[Union[str, dict[str, list[str]]]] = dataclasses.field(
+      default=None, metadata={'cli_type': str})
 
 is_supported_replay_layout = metadata_db.is_supported_replay_layout
 
@@ -388,8 +390,8 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
 
   allowed_characters = _charset(chars_from_string(config.allowed_characters))
   allowed_opponents = _charset(chars_from_string(config.allowed_opponents))
-  singles_blacklist = nametags.load_player_names_file(config.singles_blacklist)
-  doubles_whitelist = nametags.load_player_names_file(config.doubles_whitelist)
+  singles_blacklist = nametags.load_singles_blacklist(config.singles_blacklist)
+  doubles_whitelist = nametags.load_doubles_whitelist(config.doubles_whitelist)
 
   invalid_team_id_count = 0
 

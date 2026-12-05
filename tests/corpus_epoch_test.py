@@ -1,0 +1,100 @@
+import json
+import sqlite3
+import unittest
+from collections import Counter
+from contextlib import closing
+
+import melee
+import numpy as np
+
+from slippi_db import corpus_epoch
+
+
+class CorpusEpochTest(unittest.TestCase):
+
+  def test_caps_redistribute_only_to_available_pools(self):
+    self.assertEqual(
+        corpus_epoch.allocate(17, {'singles': 1, 'doubles': 1, 'missing': 5},
+                              {'singles': 20, 'doubles': 4, 'missing': 0}),
+        {'singles': 13, 'doubles': 4, 'missing': 0})
+
+  def test_schedule_cycles_windows_before_reuse(self):
+    rows = np.array([[1, 1, 9, 0, 1, 0, 240, 3], [2, 2, 10, 0, 1, 0, 80, 1]])
+    for situation in (False, True):
+      draw = corpus_epoch.Draws(rows, 6, situation)
+      indices = list(zip(*draw.indices(np.random.default_rng(0))))
+      self.assertEqual(len(set(indices[:4])), 4)
+      if situation:
+        self.assertEqual(len({r for r, _ in indices[:2]}), 2)
+      self.assertEqual(max(indices.count(key) for key in indices), 2)
+
+  def test_situations_share_a_global_pool_outside_character_budgets(self):
+    db = self.enterContext(closing(sqlite3.connect(':memory:')))
+    db.executescript('''
+      CREATE TABLE categories(name);
+      INSERT INTO categories VALUES ('full_game'), ('grab_break_ko');
+      CREATE TABLE recordings(id, archive);
+      CREATE TABLE examples(game_id, recording_id, event_id, category, mode, origin,
+                            start, stop, players, ports, defender_policy, start_percent, evidence);
+    ''')
+    train, test = ([i for i in range(1, 30) if corpus_epoch.game_split(i, 7, .25) == holdout]
+                   for holdout in (False, True))
+    fox, luigi = [dict(character=c.value, port=i, netplay=None, name_tag='')
+                  for i, c in enumerate((melee.Character.FOX, melee.Character.LUIGI))]
+    for i in range(1, 5):
+      db.execute('INSERT INTO recordings VALUES (?,?)', (i, 'test.zip'))
+    for game, rid, mode, category, event, stop, ports in (
+        (train[0], 1, 'singles', 'full_game', None, 640, None),
+        (train[1], 2, 'doubles', 'full_game', None, 80, None),
+        (train[0], 3, 'doubles', 'grab_break_ko', 3, 80, '[0, 1]'),
+        (test[0], 4, 'doubles', 'grab_break_ko', 4, 80, '[0]'),
+    ):
+      db.execute("INSERT INTO examples VALUES (?,?,?,?,?,'human',0,?,?,?,NULL,NULL,'{}')",
+                 (game, rid, event, category, mode, stop, json.dumps([fox, luigi]), ports))
+    run = dict(
+        dataset=dict(allowed_characters=['fox', 'luigi'], seed=7, test_ratio=.25,
+                     singles_blacklist=None, doubles_whitelist=None),
+        data=dict(unroll_length=80), policy=dict(delay=0),
+        sampling=dict(windows_per_character=7,
+                      shares=dict(human_singles=50, human_doubles=50),
+                      max_repeats=dict(human_doubles=1),
+                      hand_picked_scenarios=dict(grab_break_ko=dict(repeats=3, max_draws=1))))
+    epoch = corpus_epoch.Epoch(db, run)
+    preview = epoch.report()
+    report = preview['characters']
+    situation = preview['hand_picked_scenarios']['grab_break_ko']
+    self.assertEqual(situation['available_examples'], 1)
+    self.assertEqual(situation['available_windows'], 2)
+    self.assertEqual(situation['target_windows'], 6)
+    self.assertEqual(situation['drawn_windows'], 1)
+    self.assertEqual(situation['distinct_windows'], 1)
+    self.assertEqual(report['fox']['human_doubles']['drawn_windows'], 1)
+    self.assertEqual(report['fox']['human_singles']['drawn_windows'], 6)
+    self.assertEqual(report['luigi']['human_singles']['drawn_windows'], 6)
+    baseline = dict(run, sampling=dict(run['sampling'], hand_picked_scenarios={}))
+    base_report = corpus_epoch.Epoch(db, baseline).report()
+    self.assertEqual(report, base_report['characters'])
+    self.assertEqual(epoch.shortfalls, base_report['unfilled_windows'])
+    windows = list(epoch.windows())
+    self.assertEqual(len(windows), 15)
+    self.assertNotIn(test[0], {window[2] for window in windows})
+    self.assertEqual(len(set(windows)), len(windows))
+    selected = {row[0] for i in range(10) for row in epoch.windows(i) if row[1] == 'grab_break_ko'}
+    self.assertEqual(selected, {'fox', 'luigi'})
+    self.assertEqual({row[2] for row in corpus_epoch.Epoch(db, run, test=True).windows()}, {test[0]})
+
+    run['sampling']['hand_picked_scenarios']['grab_break_ko'].pop('max_draws')
+    repeated = corpus_epoch.Epoch(db, run)
+    draws = Counter(row[0] for row in repeated.windows() if row[1] == 'grab_break_ko')
+    self.assertEqual(draws, {'fox': 3, 'luigi': 3})
+    situation = repeated.report()['hand_picked_scenarios']['grab_break_ko']
+    self.assertEqual(situation['distinct_windows'], 2)
+
+    run['sampling']['hand_picked_scenarios']['grab_break_ko']['repeats'] = 0
+    situation = corpus_epoch.Epoch(db, run).report()['hand_picked_scenarios']['grab_break_ko']
+    self.assertEqual(situation['drawn_windows'], 0)
+    self.assertEqual(situation['available_windows'], 2)
+
+
+if __name__ == '__main__':
+  unittest.main()

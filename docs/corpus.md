@@ -1,6 +1,6 @@
 # Training corpus
 
-The training catalog is `data/RegeneratedDataset/corpus.sqlite`. `ParsedArrow/`
+The sampler reads `data/RegeneratedDataset/corpus.sqlite`. `ParsedArrow/`
 contains human replay frames, `SyntheticSingles/` and `SyntheticDoubles/`
 contain generated games, `Demos/` contains generated clips, and
 `HandPickedScenarios/` contains reviewed human clip indexes. The preprocessing
@@ -44,3 +44,20 @@ clips retain their original Arrow recording and physical ports.
 
 Keep category definitions in `slippi_db.corpus.CATEGORIES`. Update the category
 version when its admission rule or bounds change.
+
+## Preview the training mix
+
+```sh
+python -m slippi_db.corpus_epoch runs/imitation/v23.toml
+```
+
+The shared percentages and repeat caps apply within each character’s base
+budget. If one human mode reaches its cap, draws can move to the other human
+mode first. Each hand-picked scenario has a separate pool. Its `repeats` counts
+passes over eligible windows and an optional `max_draws` caps the pool. Labels
+choose the supervised players.
+
+Coverage counts windows used at least once. The same replay footage can appear
+in multiple pools. The preview counts windows from clip bounds after policy
+delay. Arrow controller masks determine which steps provide targets. Use
+`--output epoch.md` for a summary or `--output epoch.json` for detailed counts.

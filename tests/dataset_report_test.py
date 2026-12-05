@@ -89,6 +89,29 @@ class DatasetReportTest(unittest.TestCase):
       legacy = data.replays_from_meta(dataclasses.replace(config, singles_blacklist=None))
       self.assertTrue(any(nametags.normalize_name(info.main_player_name) == 'Phillip AI' for info in legacy))
 
+  def test_doubles_whitelist_character_sections_replace_defaults(self):
+    bowser, luigi, fox = melee.Character.BOWSER, melee.Character.LUIGI, melee.Character.FOX
+    roster = [
+        row(1, [player('DRNK＃468', bowser), player('IBDW#0', bowser),
+                player('SIDD#539', luigi, 1), player('IBDW#0', luigi, 1)]),
+        row(2, [player('DRNK#468', fox), player('IBDW#0', fox),
+                player('YANO#183', luigi, 1), player('CROU#224', luigi, 1)]),
+        row(3, [player('SIDD#539', bowser), player('OTHER#0', fox)]),
+    ]
+    with tempfile.TemporaryDirectory() as root:
+      root = Path(root)
+      meta = root / 'meta.json'
+      meta.write_text(json.dumps(roster))
+      whitelist = root / 'doubles.txt'
+      whitelist.write_text('Cody\n[Bowser]\nDRNK#468\n[Luigi]\nSIDD#539\nYANO#183\nDarkatma\n')
+      for replay in roster:
+        Path(file_layout.ensure_parquet_directory(root, replay['slp_md5'])).touch()
+      config = data.DatasetConfig(data_dir=str(root), meta_path=str(meta),
+                                  doubles_whitelist=str(whitelist), swap=False)
+      views = data.replays_from_meta(config)
+    selected = {(int(info.meta.slp_md5, 16), info.main_player_index) for info in views}
+    self.assertEqual(selected, {(1, 0), (1, 2), (2, 1), (2, 2), (2, 3), (3, 0), (3, 2)})
+
   def test_expected_balance_matches_production_sampler(self):
     infos = []
     fox, marth = melee.Character.FOX.value, melee.Character.MARTH.value

@@ -9,7 +9,7 @@ import unittest
 
 import pyarrow as pa
 
-from slippi_db import arrow_frames, corpus, metadata_db
+from slippi_db import arrow_frames, corpus, corpus_epoch, metadata_db
 
 
 def write_test_shard(directory, frames, batches):
@@ -41,6 +41,18 @@ class CorpusTest(unittest.TestCase):
   def test_multiple_labels_share_an_event_and_keep_their_own_windows(self):
     rows = self.db.execute('SELECT category, start FROM examples WHERE event_id=1 ORDER BY start').fetchall()
     self.assertEqual(rows, [('edgeguard', 10), ('fox_shine_gimp', 20)])
+
+  def test_epoch_accepts_the_standard_catalog_view(self):
+    run = dict(
+        dataset=dict(allowed_characters=['fox'], seed=0, test_ratio=0,
+                     singles_blacklist=None, doubles_whitelist=None),
+        data=dict(unroll_length=80), policy=dict(delay=0),
+        sampling=dict(windows_per_character=2, shares=dict(human_singles=100),
+                      hand_picked_scenarios=dict(edgeguard=dict(repeats=1))))
+    windows = list(corpus_epoch.Epoch(self.db, run).windows())
+    self.assertEqual(len(windows), 3)
+    self.assertEqual({row[2] for row in windows}, {1, 2})
+    self.assertEqual([row[2:4] for row in windows if row[1] == 'edgeguard'], [(1, 1)])
 
   def test_scenarios_select_the_intended_training_ports(self):
     directory = Path(self.enterContext(tempfile.TemporaryDirectory()))

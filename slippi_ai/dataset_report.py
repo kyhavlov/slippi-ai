@@ -97,10 +97,20 @@ def make_report(dataset_config, data_config, *, preview_selections=100000):
     raise ValueError('preview_selections must be nonnegative')
   filters = {}
   for key in ('singles_blacklist', 'doubles_whitelist'):
-    path = getattr(dataset_config, key)
-    names = nametags.load_player_names_file(path)
+    source = getattr(dataset_config, key)
+    path = source if isinstance(source, str) else None
+    if key == 'doubles_whitelist':
+      rules = nametags.load_doubles_whitelist(source)
+      names = set().union(*rules.values()) if rules is not None else None
+    else:
+      rules = None
+      names = nametags.load_singles_blacklist(source)
     filters[key] = dict(path=path, names=sorted(names) if names is not None else None,
         sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None)
+    if rules and len(rules) > 1:
+      filters[key]['by_character'] = {
+          melee.Character(character).name.lower(): sorted(names)
+          for character, names in rules.items() if character is not None}
 
   print('Counting the full training-eligible catalog before IL filters...', flush=True)
   catalog = collections.Counter()
