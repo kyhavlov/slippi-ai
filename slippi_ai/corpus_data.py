@@ -12,6 +12,7 @@ import sqlite3
 import threading
 from types import SimpleNamespace
 
+import melee
 import numpy as np
 from scipy.signal import lfilter
 
@@ -58,6 +59,42 @@ def ordered_ports(players, port, singles, flip):
   return (port, teammate, *(opponents[::-1] if flip else opponents))
 
 
+def _synthetic_name_codes(run, name_map):
+  """Compile explicit synthetic conditioning by category and focal character."""
+  dataset = run['dataset']
+  roster = dataset['allowed_characters']
+  codes = {}
+  game_name = dataset.get('synthetic_game_name')
+  if game_name is not None:
+    code = name_map.get(nametags.normalize_name(game_name))
+    if code is None:
+      raise ValueError('dataset.synthetic_game_name must be in name_whitelist')
+    for category in ('synthetic_singles', 'synthetic_doubles'):
+      codes.update({(character, category): (code,) for character in roster})
+
+  if dataset.get('randomize_synthetic_demo_names', False):
+    whitelist = run['name_whitelist']
+    if not isinstance(whitelist, dict):
+      raise ValueError('Randomized synthetic demo names require a name_whitelist table')
+    valid_characters = {name.lower() for name in melee.Character.__members__}
+    names = {character: [nametags.max_name_code(name_map)] for character in roster}
+    for name, characters in whitelist.items():
+      if not isinstance(characters, list) or not characters or any(
+          character != 'all' and character not in valid_characters for character in characters):
+        raise ValueError(f'name_whitelist entry {name!r} must list characters or "all"')
+      code = name_map.get(nametags.normalize_name(name))
+      if code is None:
+        raise ValueError(f'name_whitelist entry {name!r} is missing from the model name map')
+      for character in roster:
+        if 'all' in characters or character in characters:
+          names[character].append(code)
+    for character, eligible in names.items():
+      choices = tuple(dict.fromkeys(eligible))
+      for category in ('team_combo_ko', 'team_combo_edgeguard', 'pure_edgeguard'):
+        codes[character, category] = choices
+  return codes
+
+
 class WindowReader:
   def __init__(self, catalog, run, name_map, observation_config, reward_config):
     self.db = sqlite3.connect(read_only(catalog), uri=True)
@@ -77,7 +114,7 @@ class WindowReader:
     self.win_reward = self.reward_config.pop('win_reward')
     self.reward_key = reward_cache_key(self.reward_config)
 
-  def read(self, window, flip):
+  def read(self, window, flip, drop_name=False, synthetic_name=None):
     _, category, _, recording, event, port, start, length = window
     row = self.db.execute('''
         SELECT key, origin, mode, shard, batch, frames, players, archive, source_id
@@ -167,7 +204,10 @@ class WindowReader:
     game = utils.map_nt(lambda x: x[indices], game)
     action_valid = np.zeros(size, dtype=bool)
     action_valid[self.overlap:self.overlap + length] = valid
-    name_code = self.encode_name(names[port])
+    if origin == 'generated' and synthetic_name is not None and not drop_name:
+      name_code = synthetic_name
+    else:
+      name_code = self.encode_name(nametags.NAME_UNKNOWN if drop_name else names[port])
     frames = data.Frames(
         data.StateAction(game, game.p0.controller, np.full(size, name_code, np.int32)),
         np.arange(size) == 0, rewards, action_valid=action_valid,
@@ -196,12 +236,19 @@ def _read_windows(requests):
 class CorpusSource:
   def __init__(self, run, name_map, observation_config, reward_config, *, test):
     catalog = run['dataset']['catalog']
+    name_dropout = run['dataset'].get('name_dropout', 0.)
+    if not 0 <= name_dropout <= 1:
+      raise ValueError('dataset.name_dropout must be in [0, 1]')
+    self.name_dropout = 0. if test else name_dropout
+    self.synthetic_name_codes = _synthetic_name_codes(run, name_map)
     with closing(sqlite3.connect(read_only(catalog), uri=True)) as db:
       self.plan = corpus_epoch.Epoch(db, run, test=test)
     self.draws = sum(pool.count for groups in self.plan.pools.values() for pool in groups.values())
     identity = blake2b(digest_size=16)
     identity.update(repr((self.plan.seed, self.plan.unroll, self.plan.frame_skip,
-                          run['policy']['delay'], run['dataset']['swap'])).encode())
+                          run['policy']['delay'], run['dataset']['swap'], self.name_dropout)).encode())
+    if self.synthetic_name_codes:
+      identity.update(repr(self.synthetic_name_codes).encode())
     for key, groups in self.plan.pools.items():
       for group, pool in groups.items():
         identity.update(repr((key, group, pool.count, pool.situation, len(pool.rows))).encode())
@@ -240,7 +287,20 @@ class CorpusSource:
         if j == 0 or i == offset:
           rng = np.random.default_rng([self.plan.seed, epoch, 3, block])
           flip = rng.integers(2, size=8192, dtype=np.uint8).astype(bool)
-        yield (window, flip[j]), epoch + (i + 1) / self.draws
+          drop_name = None
+          if self.name_dropout:
+            rng = np.random.default_rng([self.plan.seed, epoch, 4, block])
+            drop_name = rng.random(8192) < self.name_dropout
+          if self.synthetic_name_codes:
+            rng = np.random.default_rng([self.plan.seed, epoch, 5, block])
+            name_draw = rng.random(8192)
+        synthetic_name = None
+        if self.synthetic_name_codes:
+          choices = self.synthetic_name_codes.get(window[:2])
+          if choices:
+            synthetic_name = choices[int(name_draw[j] * len(choices))]
+        yield (window, flip[j], drop_name is not None and drop_name[j], synthetic_name), (
+            epoch + (i + 1) / self.draws)
 
   def _read_parts(self):
     chunk = max(1, (self.batch_size + self.workers * 2 - 1) // (self.workers * 2))

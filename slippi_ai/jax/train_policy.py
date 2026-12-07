@@ -468,9 +468,6 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
   wandb.save(name_map_path, policy='now')
 
   num_codes = nametags.max_name_code(name_map) + 1
-  encode_name = nametags.name_encoder(name_map)
-  encode_name_uint8 = lambda name: np.uint8(encode_name(name))
-  batch_encode_name = np.vectorize(encode_name_uint8)
 
   if runtime.prefetch > 0 and config.learner.pack_data:
     logging.warning('Packing data, disabling prefetch')
@@ -615,6 +612,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
     test_manager.win_metrics = WinMetrics()
     per_step_eval_stats: list[dict] = []
     metas: list[data_lib.ChunkMeta] = []
+    eval_name_codes = []
     action_slot_totals = np.zeros((2, policy.frame_skip), dtype=np.float64)
 
     def time_mean(x: jax.Array) -> np.ndarray:
@@ -640,6 +638,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
       test_stats_jax, batch = test_manager.step()
 
       metas.append(batch.meta)
+      eval_name_codes.append(batch.frames.state_action.name[:, 0].copy())
       eval_steps += 1
 
     assert test_stats_jax is not None
@@ -711,9 +710,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
 
     meta = utils.batch_nest_nt(metas)
 
-    name = meta.info.main_player_name
-    encoded_name: np.ndarray = batch_encode_name(name)
-    assert encoded_name.dtype == np.uint8
+    encoded_name = np.stack(eval_name_codes)
     assert encoded_name.shape == loss.shape
 
     loss_sums_and_counts = []

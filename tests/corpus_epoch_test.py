@@ -1,18 +1,22 @@
+from itertools import islice
 import json
 import sqlite3
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import threading
 from unittest import mock
 
 import melee
 import numpy as np
 
-from slippi_ai import corpus_data, data
+from slippi_ai import corpus_data, data, nametags, observations, types
 from slippi_ai.corpus_data import CorpusSource
-from slippi_db import corpus_epoch
+from slippi_db import arrow_frames, corpus_epoch
 
 
 class CorpusEpochTest(unittest.TestCase):
@@ -68,6 +72,116 @@ class CorpusEpochTest(unittest.TestCase):
     np.testing.assert_array_equal(actual.frames, expected.frames)
     np.testing.assert_array_equal(actual.meta, expected.meta)
     self.assertEqual(resumed_cursor, cursor)
+
+  def test_window_names_follow_recording_origin_and_training_mask(self):
+    root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    frames = 32
+    game = types.array_from_nt(types._zeros_for_type(types.Game, frames))
+    record = arrow_frames.frame_batch(
+        game, np.arange(frames), np.ones(frames, dtype=np.uint8))
+    with arrow_frames.write_shard(root) as writer:
+      loc = writer.add(record)
+    ledger = root / 'human.sqlite'
+    with closing(sqlite3.connect(ledger)) as db:
+      db.execute('CREATE TABLE replays(replay_key, winner, last_frame)')
+    catalog = root / 'corpus.sqlite'
+    player = dict(port=0, character=melee.Character.FOX.value)
+    with closing(sqlite3.connect(catalog)) as db, db:
+      db.executescript("""
+        CREATE TABLE sources(id, path, kind);
+        CREATE TABLE recordings(id, key, origin, mode, shard, batch, frames, players, archive, source_id);
+        CREATE TABLE labels(event_id, category, evidence);
+      """)
+      db.execute("INSERT INTO sources VALUES (1, ?, 'human')", (str(ledger),))
+      db.executemany("INSERT INTO recordings VALUES (?, ?, ?, 'singles', ?, ?, ?, ?, NULL, ?)", [
+          (rid, str(rid), origin, str(root / loc.shard), loc.batch, frames,
+           json.dumps([dict(player, **metadata)]), rid)
+          for rid, origin, metadata in (
+              (1, 'human', {'name': 'Cody'}),
+              (2, 'generated', {'generator_conditioning_name': 'Cody'}))])
+    run = dict(dataset=dict(swap=False), data=dict(unroll_length=6),
+               policy=dict(frame_skip=6, delay=18), learner=dict(reward_halflife=8))
+    reader = corpus_data.WindowReader(
+        catalog, run, {'Master Player': 0, 'Cody': 1},
+        observations.NULL_OBSERVATION_CONFIG, {'win_reward': 5})
+    self.addCleanup(reader.db.close)
+    self.addCleanup(reader.ledgers[1].close)
+    human = ('fox', 'human_singles', 1, 1, 0, 0, 0, 6)
+    generated = ('fox', 'synthetic_singles', 2, 2, 0, 0, 0, 6)
+    for window, drop_name, synthetic_name, code in (
+        (human, False, None, 1), (human, True, None, 2), (human, False, 0, 1),
+        (generated, False, None, 2), (generated, False, 0, 0),
+        (generated, False, 1, 1), (generated, True, 0, 2)):
+      batch = reader.read(window, False, drop_name, synthetic_name)
+      np.testing.assert_array_equal(batch.frames.state_action.name, code)
+      self.assertEqual(batch.meta.info.main_player_name, 'Cody' if window == human else '')
+      self.assertEqual(int(batch.frames.action_valid.sum()), 6)
+
+  def test_name_dropout_preserves_window_order_and_resume(self):
+    def windows(epoch, offset):
+      return range(offset, 10000)
+
+    source = CorpusSource.__new__(CorpusSource)
+    source.plan = SimpleNamespace(seed=17, windows=windows)
+    source.draws = 10000
+    source.name_dropout = .5
+    source.synthetic_name_codes = {}
+    masked = list(islice(source._requests(2), source.draws))
+    resumed = list(islice(source._requests(2, 8190), source.draws - 8190))
+    self.assertEqual(masked[8190:], resumed)
+    self.assertGreater(sum(request[2] for request, _ in masked), 4800)
+    self.assertLess(sum(request[2] for request, _ in masked), 5200)
+    source.name_dropout = 0.
+    baseline = list(islice(source._requests(2), source.draws))
+    self.assertFalse(any(request[2] for request, _ in baseline))
+    self.assertEqual([(r[:2], p) for r, p in masked], [(r[:2], p) for r, p in baseline])
+
+  def test_synthetic_name_sampling_uses_character_eligible_tags(self):
+    run = dict(
+        name_whitelist={'Master Player': ['all'], 'Cody': ['fox'],
+                        'Dragunov': ['fox', 'marth'], 'Drunk': ['bowser']},
+        dataset=dict(allowed_characters=['fox', 'marth', 'bowser'], name_dropout=0.,
+                     synthetic_game_name='Master Player', randomize_synthetic_demo_names=True))
+    name_map = nametags.create_name_map((), 0, ','.join(run['name_whitelist']))
+    choices = corpus_data._synthetic_name_codes(run, name_map)
+    master = name_map['Master Player']
+    empty = nametags.max_name_code(name_map)
+    self.assertNotEqual(master, empty)
+    demo_pools = ('team_combo_ko', 'team_combo_edgeguard', 'pure_edgeguard')
+    for character, specialists in {
+        'fox': ('Cody', 'Dragunov'), 'marth': ('Dragunov',), 'bowser': ('Drunk',),
+    }.items():
+      for category in demo_pools:
+        self.assertCountEqual(choices[character, category],
+                              [empty, master, *(name_map[name] for name in specialists)])
+      for category in ('synthetic_singles', 'synthetic_doubles'):
+        self.assertEqual(choices[character, category], (master,))
+      self.assertNotIn((character, 'edgeguard'), choices)
+      self.assertNotIn((character, 'human_singles'), choices)
+
+    source = CorpusSource.__new__(CorpusSource)
+    source.draws = 10000
+    source.name_dropout = run['dataset']['name_dropout']
+    source.synthetic_name_codes = choices
+    categories = (*demo_pools, 'synthetic_doubles', 'edgeguard', 'armada_shine')
+    source.plan = SimpleNamespace(
+        seed=17, windows=lambda _, offset: (
+            ('fox', categories[i % len(categories)], i) for i in range(offset, source.draws)))
+    draws = list(islice(source._requests(2), source.draws))
+    resumed = list(islice(source._requests(2, 8190), source.draws - 8190))
+    self.assertEqual(draws[8190:], resumed)
+    demo_counts = Counter()
+    for (window, _, drop, code), _ in draws:
+      self.assertFalse(drop)
+      category = window[1]
+      if category in demo_pools:
+        demo_counts[code] += 1
+      else:
+        self.assertEqual(code, master if category == 'synthetic_doubles' else None)
+    self.assertEqual(set(demo_counts), set(choices['fox', demo_pools[0]]))
+    expected = sum(demo_counts.values()) / len(demo_counts)
+    for count in demo_counts.values():
+      self.assertLess(abs(count - expected), .1 * expected)
 
   def test_caps_redistribute_only_to_available_pools(self):
     self.assertEqual(

@@ -1,6 +1,6 @@
 # Experiment journal
 
-Last recorded state: **October 25, 2026**. This is a navigation page, not a live
+Last recorded state: **December 7, 2026**. This is a navigation page, not a live
 monitor. Run status and settings below describe the last saved observation.
 
 ## Current experiment
@@ -23,6 +23,25 @@ opponent results moved in opposite directions, with essentially unchanged
 average performance. These comparisons precede the scheduled 120k KL change.
 [Results, uncertainty and protocol](research/v58.md#october-19-1905-pdt--117k-progression-assessment-completed).
 No evaluation is queued.
+
+## Imitation training
+
+December 5–7, 2026. V23 established the Arrow training path. The indexed repack
+preserved recording addresses and sampled batch contents. Shard verification
+covered 142,673 files. Arrow loading and learner optimizations raised warm
+throughput from 0.71–0.72 to about 4.7 updates/s. See
+`reports/triage/v23-loader-20261205/` and
+`reports/triage/v23-launch-review-20261205/` for the loader comparison and
+resume checks. V24, V25 and V26 are stopped. Their run directories retain
+launch configs, logs and checkpoints.
+
+V27 launched fresh on December 7. Full synthetic games use Master Player, and
+generated demo windows draw from the focal character's eligible tags, including
+Master Player and the empty tag. The first 10 minutes of warm training ranged
+from 4.72 to 4.79 updates/s with 8–10 ms data wait. The second rolling save
+completed with finite policy and critic losses. W&B run `bh07k8n5` and
+`experiments/jax/doubles_imitation_v27/` record the launch. The next gameplay
+comparison is by character and tag against V24 and V26.
 
 ## Decisions and evidence
 
