@@ -14,7 +14,7 @@ import types
 from concurrent import futures
 from typing import (
     Any, Callable, Iterable, List, Optional, Set, Tuple, Iterator, NamedTuple,
-    Union, Generic, TypeVar,
+    Union, Generic, Sequence, TypeVar,
 )
 import zlib
 
@@ -545,10 +545,11 @@ def train_test_split(
 
 name_to_character = {c.name.lower(): c for c in melee.Character}
 
-def chars_from_string(chars: str) -> Optional[List[melee.Character]]:
-  if chars == 'all':
-    return None
-  chars = chars.split(',')
+def chars_from_string(chars: str | Sequence[str]) -> Optional[List[melee.Character]]:
+  if isinstance(chars, str):
+    if chars == 'all':
+      return None
+    chars = chars.split(',')
   return [name_to_character[c] for c in chars]
 
 

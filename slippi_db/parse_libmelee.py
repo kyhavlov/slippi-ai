@@ -58,8 +58,21 @@ _EMPTY_CONTROLLER = Controller(
     ),
 )
 
-# The live watcher protocol does not carry the standard Slippi 3.20 block.
 _UNAVAILABLE_STORED = utils.map_nt(lambda t: t(0), utils.reify_tuple_type(StoredFighterState))
+
+
+def _get_stored(player: melee.PlayerState) -> StoredFighterState:
+    stored = getattr(player, 'stored', None)
+    if stored is None:
+        return _UNAVAILABLE_STORED
+    return StoredFighterState(
+        available=np.bool_(True),
+        charge=np.uint8(stored.charge),
+        spent=np.uint8(stored.spent_flags),
+        wall_jumps=np.uint8(stored.wall_jumps_used),
+        character_byte=np.uint8(stored.character_byte),
+        character_value_bits=np.uint32(stored.character_value_bits),
+    )
 
 _EMPTY_NANA = utils.map_nt(
     lambda t: t(0),
@@ -158,7 +171,7 @@ def get_player(
         jumps_left=np.uint8(nana_state.jumps_left),
         shield_strength=np.float32(nana_state.shield_strength),
         on_ground=np.bool_(nana_state.on_ground),
-        stored=_UNAVAILABLE_STORED,
+        stored=_get_stored(nana_state),
         **{name: np.float32(getattr(nana_state, name)) for name in FIGHTER_SPEED_FIELDS},
     )
   else:
@@ -166,7 +179,7 @@ def get_player(
 
   return Player(
       nana=nana,
-      stored=_UNAVAILABLE_STORED,
+      stored=_get_stored(player),
       **base,
   )
 

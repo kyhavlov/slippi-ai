@@ -904,6 +904,8 @@ def get_name_code(state: dict, name: str) -> int:
 
   if name in name_map:
     return name_map[name]
+  if name == nametags.NAME_UNKNOWN:
+    return nametags.max_name_code(name_map)
 
   normalized_name = nametags.normalize_name(name)
   if normalized_name in name_map:
@@ -960,11 +962,11 @@ def build_delayed_agent(
     raise ValueError(
         'async_inference and threaded_inference are mutually exclusive.')
 
-  if isinstance(name, str) and not name.strip():
+  if isinstance(name, str) and name and not name.strip():
     name = nametags.DEFAULT_NAME
   elif isinstance(name, list):
     name = [
-        (n if not isinstance(n, str) or n.strip() else nametags.DEFAULT_NAME)
+        nametags.DEFAULT_NAME if isinstance(n, str) and n and not n.strip() else n
         for n in name
     ]
 
@@ -975,12 +977,12 @@ def build_delayed_agent(
 
     if name is None:
       override = True
-    elif isinstance(name, str) and name not in rl_name:
+    elif isinstance(name, str) and name != nametags.NAME_UNKNOWN and name not in rl_name:
       logging.warning(f'Agent trained with name(s) "{rl_name}", got "{name}"')
       override = True
     elif isinstance(name, list):
       for n in name:
-        if n not in rl_name:
+        if n != nametags.NAME_UNKNOWN and n not in rl_name:
           raise ValueError(f'Agent trained with name(s) {rl_name}, got "{n}"')
       logging.info('Requested agent name batch is valid.')
 

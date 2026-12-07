@@ -1,6 +1,7 @@
 import unittest
 from unittest import mock
 
+import melee
 import numpy as np
 
 from slippi_ai import eval_lib
@@ -40,6 +41,13 @@ class EvalLibTest(unittest.TestCase):
           state=dict(state=dict(policy=[])), console_delay=0, threaded_inference=True)
       agent.assert_called_once()
 
+  def test_update_character_accepts_both_roster_formats(self):
+    for roster in ('fox,marth', ['fox', 'marth']):
+      with self.subTest(roster=roster):
+        player = eval_lib.dolphin.AI(melee.Character.MARTH)
+        eval_lib.update_character(player, dict(dataset=dict(allowed_characters=roster)))
+        self.assertEqual(player.character, melee.Character.MARTH)
+
   def test_get_name_code_empty_map_defaults_to_zero(self):
     state = dict(name_map={})
     self.assertEqual(eval_lib.get_name_code(state, 'anything'), 0)
@@ -47,6 +55,19 @@ class EvalLibTest(unittest.TestCase):
   def test_get_name_code_missing_name_map_defaults_to_zero(self):
     state = {}
     self.assertEqual(eval_lib.get_name_code(state, 'anything'), 0)
+
+  def test_explicit_empty_name_reaches_scalar_and_batched_agents(self):
+    for name_map in ({'Cody': 0}, {'Cody': 0, 'Master Player': 1}):
+      for rl in (False, True):
+        state = dict(state=dict(policy={}), name_map=name_map)
+        if rl:
+          state['rl_config'] = dict(agent=dict(name=['Cody']))
+        empty = max(name_map.values()) + 1
+        for name, expected in (('', empty), (['', 'Cody', ''], [empty, 0, empty])):
+          with (self.subTest(name=name, name_map=name_map, rl=rl),
+                mock.patch.object(eval_lib, 'JaxDelayedAgent') as agent):
+            eval_lib.build_delayed_agent(state, console_delay=0, name=name)
+            self.assertEqual(agent.call_args.kwargs['name_code'], expected)
 
   def test_get_name_code_exact_match(self):
     state = dict(name_map={'Master Player': 3})

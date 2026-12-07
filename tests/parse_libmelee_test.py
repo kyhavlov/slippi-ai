@@ -1,3 +1,4 @@
+import struct
 import types
 import unittest
 
@@ -68,6 +69,39 @@ class ObservationCompatTest(unittest.TestCase):
     # A player standing on Randall at replay frame 3433 has foot Y=-18.826309.
     self.assertAlmostEqual(float(parsed.randall.y), -18.826309, places=3)
     self.assertAlmostEqual(float(parsed.randall.x), -97.65, places=3)
+
+
+class StoredFighterStateTest(unittest.TestCase):
+
+  def test_post_frame_stored_state_for_leader_and_follower(self):
+    console = melee.Console(path='unused.slp', is_dolphin=False)
+    console._events_this_frame = []
+    console.slp_version_tuple = (3, 20, 0)
+    console.eventsize[0x38] = 0x5D
+    game = melee.GameState(frame=0)
+    leader = bytearray(0x5D)
+    leader[0] = 0x38
+    struct.pack_into('>BBBBI', leader, 0x55, 7, 0x20, 2, 0x95, 0x43800000)
+    follower = leader.copy()
+    follower[6] = 1
+    struct.pack_into('>BBBBI', follower, 0x55, 0, 4, 1, 0, 0)
+
+    console._Console__handle_slippstream_events(leader + follower, game)
+    player = parse_libmelee.get_player(game.players[1])
+    self.assertEqual(player.stored, (True, 7, 0x20, 2, 0x95, 0x43800000))
+    self.assertEqual(player.nana.stored, (True, 0, 4, 1, 0, 0))
+    self.assertEqual(game.players[1].ecb_bottom, (0, 0))
+
+  def test_short_post_frame_keeps_stored_state_unavailable(self):
+    console = melee.Console(path='unused.slp', is_dolphin=False)
+    console._events_this_frame = []
+    console.slp_version_tuple = (3, 19, 0)
+    console.eventsize[0x38] = 0x55
+    game = melee.GameState(frame=0)
+    event = bytes([0x38]) + bytes(0x54)
+    console._Console__handle_slippstream_events(event * 2, game)
+    self.assertEqual(parse_libmelee.get_player(game.players[1]).stored,
+                     (False, 0, 0, 0, 0, 0))
 
 
 if __name__ == '__main__':
