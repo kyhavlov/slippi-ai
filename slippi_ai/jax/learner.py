@@ -13,7 +13,7 @@ from flax import nnx
 from slippi_ai.data import Frames
 from slippi_ai.reward import RewardConfig
 from slippi_ai.jax.policies import Policy
-from slippi_ai.jax.networks import RecurrentState
+from slippi_ai.jax.networks import LSTM, RecurrentState
 from slippi_ai.jax import value_function as vf_lib
 from slippi_ai.jax import jax_utils, optimizers
 from slippi_ai.jax.policy_learner import (
@@ -30,6 +30,8 @@ Array = jax.Array
 class LearnerConfig(PolicyLearnerConfig):
   reward_halflife: float = 4
   reward: RewardConfig = dataclasses.field(default_factory=RewardConfig)
+  value_bf16: bool = False
+  batched_lstm_gradients: bool = False
 
 class Learner(nnx.Module):
 
@@ -47,6 +49,13 @@ class Learner(nnx.Module):
     self.compile = compile
     self.config = config
     self.policy_loss_fn = policy_loss_fn(config)
+    self.value_loss_fn = value_loss_fn
+    if config.value_bf16:
+      self.value_loss_fn = jax_utils.with_compute_dtype(self.value_loss_fn, jnp.bfloat16)
+    if config.batched_lstm_gradients:
+      for _, module in nnx.iter_graph((self.policy, self.value_function)):
+        if isinstance(module, LSTM):
+          module.batch_weight_gradients = True
 
     if config.lr_decay.steps is None:
       schedule = config.learning_rate
@@ -62,6 +71,8 @@ class Learner(nnx.Module):
         policy,
         optimizers.adamw(
             schedule,
+            b1=config.adam_beta1,
+            b2=config.adam_beta2,
             weight_decay=config.weight_decay,
             cautious=config.cautious_weight_decay,
             nesterov=config.nesterov_momentum),
@@ -71,6 +82,8 @@ class Learner(nnx.Module):
         self.value_function,
         optimizers.adamw(
             schedule,
+            b1=config.adam_beta1,
+            b2=config.adam_beta2,
             weight_decay=config.weight_decay,
             cautious=config.cautious_weight_decay),
         wrt=nnx.Param)
@@ -111,7 +124,7 @@ class Learner(nnx.Module):
       )
 
       value_loss = functools.partial(
-          value_loss_fn, delay=policy.delay + policy.frame_skip - 1)
+          self.value_loss_fn, delay=policy.delay + policy.frame_skip - 1)
       self.sharded_train_value_function = jax_utils.data_parallel_train(
           module=self.value_function,
           optimizer=self.value_optimizer,
@@ -132,10 +145,10 @@ class Learner(nnx.Module):
     policy_state = self.policy.initial_state(batch_size, rngs)
     if self.config.bf16:
       policy_state = jax_utils.cast_floats_to_dtype(policy_state, jnp.bfloat16)
-    return (
-        policy_state,
-        self.value_function.initial_state(batch_size, rngs),
-    )
+    value_state = self.value_function.initial_state(batch_size, rngs)
+    if self.config.value_bf16:
+      value_state = jax_utils.cast_floats_to_dtype(value_state, jnp.bfloat16)
+    return policy_state, value_state
 
   def _step_policy(
       self,
@@ -173,7 +186,7 @@ class Learner(nnx.Module):
   ) -> tuple[Array, Metrics, RecurrentState]:
     """Single training/eval step for value function only."""
     def loss_fn(value_function):
-      loss, metrics, final_states = value_loss_fn(
+      loss, metrics, final_states = self.value_loss_fn(
           value_function, bm_frames, initial_states, self.discount,
           delay=self.policy.delay + self.policy.frame_skip - 1)
       return jnp.mean(loss), (metrics, final_states)

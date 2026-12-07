@@ -69,7 +69,8 @@ See [SQLite metadata](sqlite_metadata.md) for catalog details.
 - `config.runtime.save_interval` controls periodic atomic `latest.pkl` saves.
   `save_every_n_steps` retains numbered checkpoints; `eval_every_n` selects an
   update-based evaluation cadence. `best.pkl` is selected by NLL over valid controller targets.
-- `learner.bf16` enables BF16 policy compute with FP32 master weights and optimizer state.
+- `learner.bf16` and `learner.value_bf16` enable BF16 compute for the policy
+  and critic respectively. Master weights and optimizer state stay FP32.
 - `config.learner.lr_decay.steps` and `.alpha` configure IL cosine decay and
   its final LR fraction. Policy and critic follow the shared schedule.
 - `weight_decay` applies to matrix parameters in both IL optimizers.

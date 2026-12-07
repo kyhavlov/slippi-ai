@@ -35,6 +35,8 @@ class LRDecayConfig:
 class LearnerConfig:
   learning_rate: float = 1e-4
   lr_decay: LRDecayConfig = dataclasses.field(default_factory=LRDecayConfig)
+  adam_beta1: float = 0.9
+  adam_beta2: float = 0.999
   weight_decay: float = 0
   cautious_weight_decay: bool = False
   nesterov_momentum: bool = False
@@ -48,6 +50,8 @@ class LearnerConfig:
   win_trunk_gradient_scale: float = 0.0
 
   def __post_init__(self):
+    if not (0 <= self.adam_beta1 < 1 and 0 <= self.adam_beta2 < 1):
+      raise ValueError('Adam betas must be in [0, 1)')
     if not 0 <= self.weight_decay < float('inf'):
       raise ValueError('weight_decay must be finite and nonnegative')
     for value in (self.win_loss_weight, self.win_trunk_gradient_scale):
@@ -133,6 +137,8 @@ class PolicyLearner(nnx.Module):
         policy,
         optimizers.adamw(
             schedule,
+            b1=config.adam_beta1,
+            b2=config.adam_beta2,
             weight_decay=config.weight_decay,
             cautious=config.cautious_weight_decay,
             nesterov=config.nesterov_momentum),

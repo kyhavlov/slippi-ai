@@ -10,7 +10,7 @@ import numpy as np
 from flax import nnx
 
 from slippi_ai import data, flag_utils, observations
-from slippi_ai.jax import embed, jax_utils, learner as learner_lib, policy_learner, saving, train_policy, value_function
+from slippi_ai.jax import embed, jax_utils, learner as learner_lib, networks, policy_learner, saving, train_policy, value_function
 
 
 def tiny_config():
@@ -151,22 +151,55 @@ class ImitationJaxTest(unittest.TestCase):
         jax_utils.set_module_state(restored, saved)
         jax.tree.map(np.testing.assert_array_equal, saved, jax_utils.get_module_state(restored))
 
-  def test_critic_delay_alignment_matches_jit_and_shard_map(self):
-    config = tiny_config()
-    policy = make_policy(config)
-    vf = value_function.ValueFunction(nnx.Rngs(3), config.network, 2, config.embed)
-    frames = make_frames(policy)
-    learner = learner_lib.Learner(policy, vf, learner_lib.LearnerConfig(),
-                                   mesh=jax_utils.get_mesh())
-    initial = learner.initial_state(2, nnx.Rngs(0))
-    sharded, sharded_state = learner.step(frames, initial, train=False, compile=True)
-    initial = learner.initial_state(2, nnx.Rngs(0))
-    ordinary, ordinary_state = learner.step(frames, initial, train=False, compile=False)
-    jax.tree.map(lambda x, y: np.testing.assert_allclose(x, y, rtol=1e-5, atol=1e-6),
-                 sharded['value'], ordinary['value'])
-    jax.tree.map(lambda x, y: np.testing.assert_allclose(x, y, rtol=1e-5, atol=1e-6),
-                 sharded_state[1], ordinary_state[1])
-    self.assertEqual(sharded['value']['loss'].shape, (2, 4))
+  def test_value_bf16_keeps_master_parameters_and_optimizer_fp32(self):
+    for sharded in (False, True):
+      with self.subTest(sharded=sharded):
+        config = tiny_config()
+        policy = make_policy(config)
+        vf = value_function.ValueFunction(nnx.Rngs(3), config.network, 2, config.embed)
+        learner = learner_lib.Learner(policy, vf, learner_lib.LearnerConfig(
+            bf16=True, use_shard_map=sharded, value_bf16=True, batched_lstm_gradients=True),
+            mesh=jax_utils.get_mesh() if sharded else None)
+        lstms = [layer for _, layer in nnx.iter_graph(vf) if isinstance(layer, networks.LSTM)]
+        self.assertTrue(lstms and all(layer.batch_weight_gradients for layer in lstms))
+        initial = learner.initial_state(2, nnx.Rngs(0))
+        frames = make_frames(policy)
+        for _ in range(2):
+          metrics, initial = learner.step(frames, initial)
+          self.assertTrue(np.isfinite(metrics['value']['loss']).all())
+          self.assertEqual(metrics['value']['loss'].dtype, jnp.float32)
+          for leaf in jax.tree.leaves(initial[1]):
+            self.assertEqual(leaf.dtype, jnp.bfloat16)
+        for leaf in jax.tree.leaves(nnx.state(vf, nnx.Param)):
+          self.assertEqual(leaf.dtype, jnp.float32)
+        for leaf in jax.tree.leaves(nnx.state(learner.value_optimizer)):
+          if jnp.issubdtype(leaf.dtype, jnp.floating):
+            self.assertEqual(leaf.dtype, jnp.float32)
+
+  def test_batched_lstm_gradient_preserves_outputs_and_resets(self):
+    for dtype, tolerance in ((jnp.float32, 2e-6), (jnp.bfloat16, .005)):
+      with self.subTest(dtype=dtype):
+        model = networks.LSTM(nnx.Rngs(4), 8, 16)
+        model = jax_utils.cast_params_to_dtype(model, dtype)
+        inputs = jax.random.normal(jax.random.key(2), (7, 3, 8)).astype(dtype)
+        state = tuple(jnp.full((3, 16), .1, dtype) for _ in range(2))
+        reset = jnp.zeros((7, 3), bool).at[0, 0].set(True).at[4, 2].set(True)
+
+        def unroll(m, x, initial):
+          outputs, final = m.unroll(x, reset, initial)
+          loss = jnp.mean(outputs.astype(jnp.float32)) + sum(
+              jnp.mean(s.astype(jnp.float32)) for s in final)
+          return loss, (outputs, final)
+
+        run = nnx.jit(nnx.value_and_grad(unroll, argnums=(0, 1, 2), has_aux=True))
+        original, original_grad = run(model, inputs, state)
+        model.batch_weight_gradients = True
+        batched, batched_grad = run(model, inputs, state)
+        jax.tree.map(np.testing.assert_array_equal, original, batched)
+        for a, b in zip(original_grad, batched_grad):
+          a, b = [np.concatenate([np.asarray(x, np.float32).ravel()
+                                   for x in jax.tree.leaves(g)]) for g in (a, b)]
+          self.assertLessEqual(np.linalg.norm(a - b), tolerance * np.linalg.norm(a))
 
   def test_critic_delay_alignment_matches_jit_and_shard_map(self):
     config = tiny_config()

@@ -11,7 +11,7 @@ import jax.numpy as jnp
 from flax import nnx
 import tree
 
-from slippi_ai.jax import jax_utils
+from slippi_ai.jax import jax_utils, lstm_training
 from slippi_ai.jax import embed as embed_lib
 from slippi_ai.jax import opponent_pooling as opponent_pooling_lib
 from slippi_ai.data import StateAction
@@ -516,16 +516,18 @@ class LSTMCell(nnx.LSTMCell):
     inputs, kernel = self.promote_dtype((inputs, kernel), dtype=self.dtype)
     return inputs @ kernel
 
-  def step_projected(self, carry, projected):
-    c, h = carry
+  def recurrent_projection(self, hidden):
     gates = (self.hi, self.hf, self.hg, self.ho)
     kernel = jnp.concatenate([gate.kernel[...] for gate in gates], axis=-1)
     bias = jnp.concatenate([gate.bias[...] for gate in gates])
-    h, kernel, bias = self.promote_dtype((h, kernel, bias), dtype=self.dtype)
+    return self.promote_dtype((hidden, kernel, bias), dtype=self.dtype)
+
+  def step_projected(self, carry, projected):
+    c, h = carry
+    h, kernel, bias = self.recurrent_projection(h)
     # Same equations as nnx.OptimizedLSTMCell, without changing saved weights.
-    i, f, g, o = jnp.split(projected + (h @ kernel + bias), 4, axis=-1)
-    new_c = self.gate_fn(f) * c + self.gate_fn(i) * self.activation_fn(g)
-    new_h = self.gate_fn(o) * self.activation_fn(new_c)
+    new_c, new_h = lstm_training.update_cell(
+        c, projected + (h @ kernel + bias), self.gate_fn, self.activation_fn)
     return (new_c, new_h), new_h
 
   def __call__(self, carry, inputs):
@@ -553,6 +555,7 @@ class LSTM(RecurrentWrapper, BuildableNetwork[Array, Array]):
         input_size=input_size,
         output_size=hidden_size,
         remat=remat)
+    self.batch_weight_gradients = False
 
   def unroll(self, inputs, reset, initial_state):
     # Inputs are known for the whole training sequence. Project them in one
@@ -560,6 +563,10 @@ class LSTM(RecurrentWrapper, BuildableNetwork[Array, Array]):
     projected = self._core.project_input(inputs)
     fresh_state = self.initial_state(reset.shape[1:], nnx.Rngs(0))
     state_dtype = first_floating_dtype(initial_state)
+    if self.batch_weight_gradients and not self._remat:
+      _, kernel, bias = self._core.recurrent_projection(initial_state[1])
+      if projected.dtype == kernel.dtype == state_dtype:
+        return lstm_training.unroll(projected, reset, initial_state, fresh_state, kernel, bias)
     step = LSTMCell.step_projected
     if self._remat:
       step = nnx.remat(step, prevent_cse=False)

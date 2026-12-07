@@ -64,7 +64,8 @@ def muon(learning_rate):
   )
 
 
-def adamw(learning_rate, *, weight_decay=0.0, cautious=False, nesterov=False):
+def adamw(learning_rate, *, b1=0.9, b2=0.999, weight_decay=0.0,
+          cautious=False, nesterov=False):
   """Decay matrix parameters, using Adam's update direction for CWD.
 
   CWD follows https://arxiv.org/abs/2510.12402: the sign test precedes
@@ -84,7 +85,7 @@ def adamw(learning_rate, *, weight_decay=0.0, cautious=False, nesterov=False):
     return jax.tree.map(apply, updates, params), state
 
   return optax.chain(
-      optax.scale_by_adam(nesterov=nesterov),
+      optax.scale_by_adam(b1=b1, b2=b2, nesterov=nesterov),
       optax.GradientTransformation(lambda _: optax.EmptyState(), decay),
       optax.scale_by_learning_rate(learning_rate),
   )
