@@ -104,6 +104,8 @@ stage_to_edge_x = {
     stage.value: x for stage, x in melee.stages.EDGE_POSITION.items()
 }
 get_edge_x = np.vectorize(lambda x: stage_to_edge_x.get(x, 100))
+_STAGE_EDGE_X = np.array([stage_to_edge_x.get(stage, 100) for stage in range(256)],
+                         dtype=np.float32)
 
 # Above this height is considered offstage for the purposes of stalling.
 # The highest top platform is at 54.4 on Battlefield.
@@ -172,7 +174,7 @@ def reward_frames(game: Game, is_resetting=None) -> np.ndarray:
   shape = np.asarray(game.p0.percent).shape
   frames = np.zeros(shape, dtype=native_reward.FRAME_DTYPE)
   stage = np.broadcast_to(np.asarray(game.stage), shape)
-  frames['edge_x'] = get_edge_x(stage)
+  frames['edge_x'] = (_STAGE_EDGE_X[stage] if stage.dtype == np.uint8 else get_edge_x(stage))
   frames['is_teams'] = np.broadcast_to(np.asarray(game.is_teams), shape)
   if is_resetting is not None:
     frames['is_resetting'] = is_resetting

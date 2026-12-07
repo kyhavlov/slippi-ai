@@ -556,7 +556,7 @@ class RewardReplayTest(unittest.TestCase):
       # Preserve the historical replay fixture; newly added native-only events are zero.
       cls.frames = np.zeros(recorded.shape, reward.native_reward.FRAME_DTYPE)
       for name in recorded.dtype.names:
-        if name != 'players':
+        if name not in ('players', '_pad'):
           cls.frames[name] = recorded[name]
       for name in recorded['players'].dtype.names:
         cls.frames['players'][name] = recorded['players'][name]

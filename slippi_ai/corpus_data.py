@@ -42,6 +42,13 @@ def _reward_game(game, ports):
       is_teams=game.field('is_teams').to_numpy(zero_copy_only=False))
 
 
+def reward_cache_key(config):
+  # Existing blocks hashed the default legacy reward setting explicitly.
+  settings = {'legacy_v49': False, **config}
+  return blake2b(json.dumps(settings, sort_keys=True).encode(), digest_size=16,
+                 person=b'msl-rewards-v1').digest()
+
+
 def ordered_ports(players, port, singles, flip):
   team = players[port].get('team')
   allies = [p for p in players if p != port and players[p].get('team') == team]
@@ -68,6 +75,7 @@ class WindowReader:
     self.discount = 0.5 ** (1 / (60 * run['learner']['reward_halflife']))
     self.reward_config = dict(reward_config)
     self.win_reward = self.reward_config.pop('win_reward')
+    self.reward_key = reward_cache_key(self.reward_config)
 
   def read(self, window, flip):
     _, category, _, recording, event, port, start, length = window
@@ -85,7 +93,7 @@ class WindowReader:
     _, teammate, *opponents = order
     opponents = tuple(opponents)
 
-    record = arrow_frames.read_batch(shard, batch)
+    record = arrow_frames.open_recording(shard, batch)
     if record.num_rows != count:
       raise ValueError(f'Catalog length differs from {shard} batch {batch}')
     stop = start + length + self.overlap
@@ -129,10 +137,7 @@ class WindowReader:
     if winner is not None and stockout:
       losers = [p for i, p in enumerate(ports)
                 if (i if singles else players[p]['team']) != winner]
-      game = record.column('game')
-      alive = np.flatnonzero(np.logical_or.reduce([
-          game.field(f'p{p}').field('stocks_left').to_numpy() > 0 for p in losers]))
-      last_alive = int(alive[-1]) if alive.size else -1
+      last_alive = record.last_alive(losers)
       if last_alive < 0 or last_alive + 1 >= count:
         winner = None
       else:
@@ -145,8 +150,10 @@ class WindowReader:
     if winner is None:
       info = info._replace(outcome=-1.)
     if winner is not None and start < finish:
-      remainder = record.slice(start, finish - start + 1).column('game')
-      dense = reward.compute_rewards(_reward_game(remainder, order), **self.reward_config)
+      dense = record.rewards(self.reward_key, port, flip, start, finish)
+      if dense is None:
+        remainder = record.slice(start, finish - start + 1).column('game')
+        dense = reward.compute_rewards(_reward_game(remainder, order), **self.reward_config)
       value_targets[:value_length] = discounted_targets(
           dense, self.discount, 2 * main_result - 1, finish - start, self.win_reward)[:value_length]
       rewards[:min(len(dense), len(rewards))] = dense[:len(rewards)]

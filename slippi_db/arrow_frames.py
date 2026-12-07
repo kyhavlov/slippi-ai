@@ -32,6 +32,22 @@ PACKED_SCHEMA = pa.schema([('record', pa.binary())], metadata={
     b'slippi_ai.record_schema': SCHEMA.serialize().to_pybytes(),
 })
 CODECS = ('zstd', 'ipc-zstd', 'lz4', 'none')
+BLOCK_FRAMES = 1024
+BLOCK_SCHEMA = pa.schema([
+    ('blocks', pa.list_(pa.binary())),
+    ('frames', pa.int32()),
+    ('last_alive', pa.list_(pa.int32(), 4)),
+    ('rewards', pa.binary()),
+], metadata={_VERSION_KEY: b'3'})
+
+
+def block_schema(reward_key):
+  return BLOCK_SCHEMA.with_metadata({**BLOCK_SCHEMA.metadata, b'slippi_ai.reward_key': reward_key})
+
+
+def is_blocked(schema):
+  return (schema == BLOCK_SCHEMA
+          and (schema.metadata or {}).get(_VERSION_KEY) == BLOCK_SCHEMA.metadata[_VERSION_KEY])
 
 
 def frame_batch(game, frame_ids, action_ports):
@@ -121,10 +137,16 @@ def _reader(path):
     readers.move_to_end(path)
   else:
     reader = ipc.open_file(pa.memory_map(path, 'r'), options=ipc.IpcReadOptions(use_threads=False))
-    packed = reader.schema.equals(PACKED_SCHEMA, check_metadata=True)
-    if not packed and not reader.schema.equals(SCHEMA, check_metadata=True):
+    schema = reader.schema
+    if is_blocked(schema):
+      codec = 'blocked'
+    elif schema.equals(PACKED_SCHEMA, check_metadata=True):
+      codec = 'packed'
+    elif schema.equals(SCHEMA, check_metadata=True):
+      codec = 'ipc'
+    else:
       raise ValueError(f'Unsupported frame schema in {path}')
-    readers[path] = (reader, packed)
+    readers[path] = (reader, codec)
     if len(readers) > 16:
       readers.popitem(last=False)
   return readers[path]
@@ -136,17 +158,79 @@ def check_batch_address(path, batch):
     raise ValueError(f'No Arrow batch {batch} in {path}')
 
 
-def read_batch(path, batch):
-  reader, packed = _reader(path)
-  record = reader.get_batch(batch)
-  if not packed:
-    return record
+def _decompress(payload):
   decoder = getattr(_readers, 'decoder', None)
   if decoder is None:
     decoder = _readers.decoder = zstandard.ZstdDecompressor()
-  data = decoder.decompress(record.column(0)[0].as_buffer())
-  return ipc.read_record_batch(pa.py_buffer(data), SCHEMA)
+  return decoder.decompress(payload)
 
+
+def _decode_batch(payload):
+  return ipc.read_record_batch(pa.py_buffer(_decompress(payload)), SCHEMA)
+
+
+class Recording:
+  def __init__(self, record, reward_key=None):
+    self.record = record
+    self.reward_key = reward_key
+    self.num_rows = record.num_rows if reward_key is None else record.column('frames')[0].as_py()
+
+  def slice(self, start, length):
+    if self.reward_key is None:
+      return self.record.slice(start, length)
+    if not 0 <= start < start + length <= self.num_rows:
+      raise ValueError((start, length, self.num_rows))
+    first = start // BLOCK_FRAMES
+    final = (start + length - 1) // BLOCK_FRAMES
+    blocks = self.record.column('blocks')[0].values
+    start %= BLOCK_FRAMES
+    parts = []
+    for i in range(first, final + 1):
+      block = _decode_batch(blocks[i].as_buffer())
+      part = block.slice(start, length)
+      parts.append(part)
+      length -= part.num_rows
+      start = 0
+    if length:
+      raise ValueError('Incomplete Arrow blocks')
+    if len(parts) == 1:
+      return parts[0]
+    return pa.RecordBatch.from_arrays(
+        [pa.concat_arrays([part.column(i) for part in parts]) for i in range(len(SCHEMA))],
+        schema=SCHEMA)
+
+  def last_alive(self, losers):
+    if self.reward_key is not None:
+      ends = self.record.column('last_alive')[0].values
+      return max((ends[port].as_py() for port in losers), default=-1)
+    game = self.record.column('game')
+    alive = np.flatnonzero(np.logical_or.reduce([
+        game.field(f'p{p}').field('stocks_left').to_numpy() > 0 for p in losers]))
+    return int(alive[-1]) if alive.size else -1
+
+  def rewards(self, key, port, flip, start, finish):
+    if self.reward_key != key:
+      return None
+    payload = self.record.column('rewards')[0]
+    if not payload.is_valid:
+      return None
+    dense = np.frombuffer(_decompress(payload.as_buffer()), dtype='<f4')
+    return dense.reshape(8, self.num_rows - 1)[2 * port + int(flip), start:finish]
+
+
+def open_recording(path, batch):
+  reader, codec = _reader(path)
+  record = reader.get_batch(batch)
+  if codec == 'blocked':
+    return Recording(record, reader.schema.metadata.get(b'slippi_ai.reward_key', b''))
+  if codec == 'packed':
+    record = _decode_batch(record.column(0)[0].as_buffer())
+  return Recording(record)
+
+
+def read_batch(path, batch):
+  rec = open_recording(path, batch)
+  return rec.slice(0, rec.num_rows)
 
 
 def action_target_mask(record, port, *, start, length, delay, frame_skip=1):
@@ -173,16 +257,17 @@ def read_window(path, batch, frames, port, start, length, *, unroll, delay, fram
     raise ValueError('delay and unroll must be multiples of positive frame_skip')
   if not 0 < length <= unroll or stop > frames:
     raise ValueError('Window exceeds its recording')
-  record = read_batch(path, batch)
-  if record.num_rows != frames:
+  recording = open_recording(path, batch)
+  if recording.num_rows != frames:
     raise ValueError(f'Catalog length differs from {path} batch {batch}')
+  record = recording.slice(start, stop - start)
   if not action_target_mask(
-      record, port, start=start, length=length, delay=delay, frame_skip=frame_skip).any():
+      record, port, start=0, length=length, delay=delay, frame_skip=frame_skip).any():
     return None
   size = unroll + overlap
   if length == unroll:
-    return record.slice(start, size)
-  indices = np.minimum(np.arange(start, start + size), stop - 1)
+    return record
+  indices = np.minimum(np.arange(size), stop - start - 1)
   window = record.take(pa.array(indices))
   ports = window.column('action_ports').to_numpy().copy()
   ports[stop - start:] = 0

@@ -46,6 +46,20 @@ recordings store the generator's conditioning tag separately from human names.
 Keep category definitions in `slippi_db.corpus.CATEGORIES`. Update the category
 version when its admission rule or bounds change.
 
+## Repack frame blocks
+
+```sh
+python -m slippi_db.repack_corpus path/to/run.toml --replace --workers 16
+```
+
+This rewrites Arrow shards into independently compressed 1,024-frame blocks
+and verifies every shard before replacing it. Recording addresses and the
+catalog stay the same. Running it again skips shards with the same layout
+and reward settings. The loader can read either layout and recomputes dense
+rewards if the cache key differs from the run's settings. When dense reward
+semantics change, update the cache version in
+`slippi_ai.corpus_data.reward_cache_key` before repacking.
+
 ## Preview the training mix
 
 ```sh

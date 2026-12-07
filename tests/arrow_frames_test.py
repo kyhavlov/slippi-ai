@@ -1,3 +1,4 @@
+from hashlib import blake2b
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,14 +10,39 @@ import melee_sim
 import numpy as np
 import pyarrow as pa
 import peppi_py
+import zstandard
 
 from slippi_ai import data, types, utils
 from slippi_ai.jax import embed, policy_learner
-from slippi_db import arrow_frames, demo_clips, parse_peppi
+from slippi_db import arrow_frames, demo_clips, parse_peppi, repack_corpus
 from tests.imitation_jax_test import make_policy, tiny_config
 
 
 class ArrowFramesTest(unittest.TestCase):
+  def test_repacked_window_crosses_a_block_boundary(self):
+    boundary = arrow_frames.BLOCK_FRAMES
+    size = boundary + 9
+    game = types.array_from_nt(types._zeros_for_type(types.Game, size))
+    record = arrow_frames.frame_batch(game, np.arange(size), np.ones(size, dtype=np.uint8))
+    schema = arrow_frames.block_schema(b'test')
+    columns = repack_corpus._encode(record, None, {}, zstandard.ZstdCompressor(), blake2b())
+
+    with tempfile.TemporaryDirectory() as tmp:
+      blocked = str(Path(tmp) / 'blocks.arrow')
+      with pa.ipc.new_file(blocked, schema) as writer:
+        writer.write_batch(pa.record_batch(columns, schema=schema))
+      with arrow_frames.write_shard(tmp) as writer:
+        original = str(Path(tmp) / writer.add(record).shard)
+
+      self.assertTrue(arrow_frames.read_batch(blocked, 0).equals(record))
+      args = (0, size, 0, boundary - 8, 9)
+      options = dict(unroll=16, delay=6, frame_skip=2)
+      expected = arrow_frames.read_window(original, *args, **options)
+      actual = arrow_frames.read_window(blocked, *args, **options)
+      self.assertTrue(actual.equals(expected))
+      np.testing.assert_array_equal(actual.column('frame_id')[-7:].to_numpy(),
+                                    np.full(7, boundary + 8))
+
   def test_arrow_schema_covers_jax_observations(self):
     def check_fields(embedding, schema):
       if isinstance(embedding, embed.MLPWrapper):

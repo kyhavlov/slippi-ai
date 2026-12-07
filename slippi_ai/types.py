@@ -279,10 +279,22 @@ def array_to_nt(nt: type, val: pa.Array) -> Union[tuple, np.ndarray]:
   assert val.type.num_fields == 0
   return val.to_numpy(zero_copy_only=False).astype(node_or_leaf, copy=False)
 
+def _compile_array_decoder(nt):
+  fields = get_node_or_leaf(nt)
+  if not isinstance(fields, list):
+    return lambda val: val.to_numpy(zero_copy_only=False).astype(fields, copy=False)
+  tuple_type = getattr(nt, '__origin__', nt)
+  decoders = tuple(_compile_array_decoder(field_type) for _, field_type in fields)
+  return lambda val: tuple_type(*(decode(val.field(i)) for i, decode in enumerate(decoders)))
+
+
+_decode_game = _compile_array_decoder(Game)
+
+
 def game_array_to_nt(game: pa.StructArray) -> Game:
-  result = array_to_nt(Game, game)
-  assert isinstance(result, Game)
-  return result
+  if game.type == GAME_TYPE:
+    return _decode_game(game)
+  return array_to_nt(Game, game)
 
 class InvalidGameError(Exception):
   """Base class for invalid game exceptions."""

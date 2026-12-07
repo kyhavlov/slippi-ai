@@ -26,6 +26,12 @@ class CorpusEpochTest(unittest.TestCase):
       list(threads.map(lambda _: source.close(), range(2)))
     source.executor.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
 
+  def test_reward_cache_key_preserves_the_default_reward_layout(self):
+    self.assertEqual(corpus_data.reward_cache_key({'damage_ratio': .01}),
+                     corpus_data.reward_cache_key({'damage_ratio': .01, 'legacy_v49': False}))
+    self.assertNotEqual(corpus_data.reward_cache_key({'damage_ratio': .01}),
+                        corpus_data.reward_cache_key({'damage_ratio': .01, 'legacy_v49': True}))
+
   def test_prefetched_parts_preserve_batch_contents_and_resume_cursor(self):
     def requests(start_epoch=0, start_offset=0):
       for i in range(start_offset, 32):
