@@ -35,7 +35,10 @@ def value_loss_fn(
   if delay:
     tm_frames = jax.tree.map(lambda x: x[:-delay], tm_frames)
   value_outputs, final_states = value_function.loss(tm_frames, initial_states, discount)
-  loss = jnp.mean(value_outputs.loss, axis=0)
+  loss = value_outputs.loss
+  if not isinstance(tm_frames.value_valid, tuple):
+    loss = loss * (loss.size / jnp.maximum(tm_frames.value_valid.sum(), 1))
+  loss = jnp.mean(loss, axis=0)
   bm_metrics = jax.tree.map(swap_axes, value_outputs.metrics)
   return loss, bm_metrics, final_states
 

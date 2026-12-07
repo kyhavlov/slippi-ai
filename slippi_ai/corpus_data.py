@@ -1,0 +1,285 @@
+"""Read scheduled corpus windows for JAX imitation training."""
+
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing
+from hashlib import blake2b
+import itertools
+import json
+import math
+import multiprocessing
+import sqlite3
+import threading
+from types import SimpleNamespace
+
+import numpy as np
+from scipy.signal import lfilter
+
+from slippi_ai import data, nametags, observations, reward, types, utils
+from slippi_db import arrow_frames, corpus_epoch
+from slippi_db.corpus import read_only
+
+
+def discounted_targets(rewards, discount, result, finish, win_reward):
+  """Return-to-go for each transition leading to a resolved result."""
+  rewards = rewards[:finish].copy()
+  rewards[-1] += win_reward * result
+  return lfilter([1.], [1., -discount], rewards[::-1])[::-1].astype(np.float32)
+
+
+def _reward_game(game, ports):
+  def player(index):
+    column = game.field(f'p{index}')
+    return SimpleNamespace(**{
+        field: column.field(field).to_numpy(zero_copy_only=False)
+        for field in ('percent', 'x', 'y', 'action', 'stocks_left', 'invulnerable',
+                      'on_ground', 'character')
+    })
+
+  return SimpleNamespace(
+      p0=player(ports[0]), p1=player(ports[1]), p2=player(ports[2]), p3=player(ports[3]),
+      stage=game.field('stage').to_numpy(),
+      is_teams=game.field('is_teams').to_numpy(zero_copy_only=False))
+
+
+def ordered_ports(players, port, singles, flip):
+  team = players[port].get('team')
+  allies = [p for p in players if p != port and players[p].get('team') == team]
+  teammate = (next(p for p in range(4) if p not in players) if singles or not allies
+              else allies[0])
+  opponents = tuple(p for p in range(4) if p not in (port, teammate))
+  return (port, teammate, *(opponents[::-1] if flip else opponents))
+
+
+class WindowReader:
+  def __init__(self, catalog, run, name_map, observation_config, reward_config):
+    self.db = sqlite3.connect(read_only(catalog), uri=True)
+    self.ledgers = {
+        source: sqlite3.connect(read_only(path), uri=True)
+        for source, path in self.db.execute("SELECT id,path FROM sources WHERE kind='human'")
+    }
+    self.encode_name = nametags.name_encoder(name_map)
+    self.filter = observations.build_observation_filter(observation_config)
+    self.swap = run['dataset']['swap']
+    self.unroll = run['data']['unroll_length']
+    self.skip = run['policy']['frame_skip']
+    self.delay = run['policy']['delay']
+    self.overlap = self.skip + self.delay
+    self.discount = 0.5 ** (1 / (60 * run['learner']['reward_halflife']))
+    self.reward_config = dict(reward_config)
+    self.win_reward = self.reward_config.pop('win_reward')
+
+  def read(self, window, flip):
+    _, category, _, recording, event, port, start, length = window
+    row = self.db.execute('''
+        SELECT key, origin, mode, shard, batch, frames, players, archive, source_id
+        FROM recordings WHERE id=?
+    ''', (recording,)).fetchone()
+    key, origin, mode, shard, batch, count, players_json, archive, source_id = row
+    players = {p['port']: p for p in json.loads(players_json)}
+    main = players[port]
+    singles = mode == 'singles'
+    team = main.get('team')
+    flip = self.swap and flip
+    order = ordered_ports(players, port, singles, flip)
+    _, teammate, *opponents = order
+    opponents = tuple(opponents)
+
+    record = arrow_frames.read_batch(shard, batch)
+    if record.num_rows != count:
+      raise ValueError(f'Catalog length differs from {shard} batch {batch}')
+    stop = start + length + self.overlap
+    size = self.unroll + self.overlap
+    prefix = max(0, start - observations.STARTUP_FRAMES)
+    window_rows = record.slice(prefix, stop - prefix)
+    valid = arrow_frames.action_target_mask(
+        window_rows, port, start=start - prefix, length=length, delay=self.delay, frame_skip=self.skip)
+    if not valid.any():
+      return None
+
+    winner = None
+    finish = count - 1
+    stockout = False
+    if origin == 'human':
+      result = self.ledgers[source_id].execute(
+          "SELECT winner, last_frame FROM replays WHERE replay_key=?", (key,)).fetchone()
+      if result is not None and result[0] is not None and result[1] == count - 124:
+        winner, stockout = result[0], True
+    elif category in ('synthetic_singles', 'synthetic_doubles'):
+      result = self.db.execute('''
+          SELECT json_extract(evidence, '$.winner_team'), json_extract(evidence, '$.stockout')
+          FROM labels WHERE event_id=? AND category=?
+      ''', (event, category)).fetchone()
+      if result is not None:
+        winner, stockout = result
+
+    ports = tuple(players)
+    main_result = float(winner == (ports.index(port) if singles else team)) if winner is not None else -1.
+    names = {p: player.get('name') or nametags.NAME_UNKNOWN for p, player in players.items()}
+    if origin == 'human':
+      names = {p: name or nametags.name_from_metadata(players[p], archive)
+               for p, name in names.items()}
+    meta = data.ReplayMeta(*(
+        data.PlayerMeta(players[p]['character'], names[p], players[p].get('team') or 0)
+        if p in players else data.PlayerMeta(0, '', 0) for p in range(4)
+    ), stage=int(window_rows.column('game').field('stage')[start - prefix].as_py()),
+                           slp_md5=key, is_singles=singles)
+    info = data.ReplayInfo(shard, port, teammate, names[port], meta, opponents, main_result, batch)
+    raw = data.swap_players(types.game_array_to_nt(window_rows.column('game')), info)
+    if winner is not None and stockout:
+      losers = [p for i, p in enumerate(ports)
+                if (i if singles else players[p]['team']) != winner]
+      game = record.column('game')
+      alive = np.flatnonzero(np.logical_or.reduce([
+          game.field(f'p{p}').field('stocks_left').to_numpy() > 0 for p in losers]))
+      last_alive = int(alive[-1]) if alive.size else -1
+      if last_alive < 0 or last_alive + 1 >= count:
+        winner = None
+      else:
+        finish = last_alive + 1
+
+    # Keep the real continuation for the critic even if the policy window is short.
+    value_targets = np.full(size - 1, np.nan, dtype=np.float32)
+    value_length = min(self.unroll, stop - start - 1, max(0, finish - start))
+    rewards = np.zeros(size - 1, dtype=np.float32)
+    if winner is None:
+      info = info._replace(outcome=-1.)
+    if winner is not None and start < finish:
+      remainder = record.slice(start, finish - start + 1).column('game')
+      dense = reward.compute_rewards(_reward_game(remainder, order), **self.reward_config)
+      value_targets[:value_length] = discounted_targets(
+          dense, self.discount, 2 * main_result - 1, finish - start, self.win_reward)[:value_length]
+      rewards[:min(len(dense), len(rewards))] = dense[:len(rewards)]
+    else:
+      dense = reward.compute_rewards(raw, **self.reward_config)[start - prefix:]
+      rewards[:len(dense)] = dense
+
+    self.filter.reset()
+    game = self.filter.filter_time(raw)
+    indices = np.minimum(np.arange(start, start + size), stop - 1) - prefix
+    game = utils.map_nt(lambda x: x[indices], game)
+    action_valid = np.zeros(size, dtype=bool)
+    action_valid[self.overlap:self.overlap + length] = valid
+    name_code = self.encode_name(names[port])
+    frames = data.Frames(
+        data.StateAction(game, game.p0.controller, np.full(size, name_code, np.int32)),
+        np.arange(size) == 0, rewards, action_valid=action_valid,
+        value_targets=value_targets, value_valid=np.arange(size - 1) < value_length)
+    return data.Batch(frames, 0, data.ChunkMeta(start, stop, info))
+
+
+_reader = None
+
+
+def _init_reader(*args):
+  global _reader
+  _reader = WindowReader(*args)
+
+
+def _read_windows(requests):
+  batches = []
+  accepted = []
+  for i, request in enumerate(requests):
+    if (batch := _reader.read(*request)) is not None:
+      batches.append(batch)
+      accepted.append(i)
+  return (utils.batch_nest_nt(batches), accepted) if batches else (None, accepted)
+
+
+class CorpusSource:
+  def __init__(self, run, name_map, observation_config, reward_config, *, test):
+    catalog = run['dataset']['catalog']
+    with closing(sqlite3.connect(read_only(catalog), uri=True)) as db:
+      self.plan = corpus_epoch.Epoch(db, run, test=test)
+    self.draws = sum(pool.count for groups in self.plan.pools.values() for pool in groups.values())
+    identity = blake2b(digest_size=16)
+    identity.update(repr((self.plan.seed, self.plan.unroll, self.plan.frame_skip,
+                          run['policy']['delay'], run['dataset']['swap'])).encode())
+    for key, groups in self.plan.pools.items():
+      for group, pool in groups.items():
+        identity.update(repr((key, group, pool.count, pool.situation, len(pool.rows))).encode())
+        identity.update(memoryview(pool.rows).cast('B'))
+    self.schedule_id = identity.hexdigest()
+    if not self.draws:
+      raise ValueError(f'No {"holdout" if test else "training"} windows in the corpus')
+    self.batch_size = run['data']['batch_size']
+    self.workers = run['data'].get('num_workers', 1)
+    self.executor = ProcessPoolExecutor(
+        self.workers, mp_context=multiprocessing.get_context('spawn'),
+        initializer=_init_reader, initargs=(catalog, run, name_map, observation_config, reward_config))
+    self.requests = self._requests()
+    self.batches = self._batches()
+    self.count = 0
+    self._close_lock = threading.Lock()
+    self._closed = False
+
+  def resume(self, progress, same_schedule):
+    if same_schedule:
+      epoch = math.floor(progress)
+      offset = round((progress - epoch) * self.draws)
+      if offset == self.draws:
+        epoch, offset = epoch + 1, 0
+    else:
+      epoch, offset = math.ceil(progress), 0
+    self.requests = self._requests(epoch, offset)
+    self.batches = self._batches()
+    return epoch + offset / self.draws
+
+  def _requests(self, start_epoch=0, start_offset=0):
+    for epoch in itertools.count(start_epoch):
+      offset = start_offset if epoch == start_epoch else 0
+      for i, window in enumerate(self.plan.windows(epoch, offset), offset):
+        block, j = divmod(i, 8192)
+        if j == 0 or i == offset:
+          rng = np.random.default_rng([self.plan.seed, epoch, 3, block])
+          flip = rng.integers(2, size=8192, dtype=np.uint8).astype(bool)
+        yield (window, flip[j]), epoch + (i + 1) / self.draws
+
+  def _read_parts(self):
+    chunk = max(1, (self.batch_size + self.workers * 2 - 1) // (self.workers * 2))
+    pending = deque()
+
+    def submit():
+      rows = list(itertools.islice(self.requests, chunk))
+      if rows:
+        requests, progress = zip(*rows)
+        pending.append((self.executor.submit(_read_windows, requests), progress))
+
+    for _ in range(min(self.workers * 3, 2 * self.batch_size // chunk)):
+      submit()
+    while pending:
+      future, progress = pending.popleft()
+      samples, accepted = future.result()
+      submit()
+      if accepted:
+        yield samples, [progress[i] for i in accepted]
+
+  def _batches(self):
+    parts = []
+    remaining = self.batch_size
+    for samples, progress in self._read_parts():
+      start = 0
+      while start < len(progress):
+        stop = min(start + remaining, len(progress))
+        part = (samples if start == 0 and stop == len(progress)
+                else utils.map_nt(lambda x: x[start:stop], samples))
+        parts.append(part)
+        remaining -= stop - start
+        if not remaining:
+          # Checkpoint the last consumed draw even when the queue has read ahead.
+          yield utils.concat_nest_nt(parts), progress[stop - 1]
+          parts.clear()
+          remaining = self.batch_size
+        start = stop
+
+  def __next__(self):
+    batch, progress = next(self.batches)
+    result = batch._replace(count=self.count)
+    self.count += 1
+    return result, progress
+
+  def close(self):
+    with self._close_lock:
+      if not self._closed:
+        self._closed = True
+        self.executor.shutdown(wait=True, cancel_futures=True)

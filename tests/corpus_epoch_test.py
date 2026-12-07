@@ -2,15 +2,66 @@ import json
 import sqlite3
 import unittest
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import threading
+from unittest import mock
 
 import melee
 import numpy as np
 
+from slippi_ai import corpus_data, data
+from slippi_ai.corpus_data import CorpusSource
 from slippi_db import corpus_epoch
 
 
 class CorpusEpochTest(unittest.TestCase):
+
+  def test_prefetch_and_trainer_can_close_the_same_corpus(self):
+    source = CorpusSource.__new__(CorpusSource)
+    source.executor = mock.Mock()
+    source._close_lock = threading.Lock()
+    source._closed = False
+    with ThreadPoolExecutor(2) as threads:
+      list(threads.map(lambda _: source.close(), range(2)))
+    source.executor.shutdown.assert_called_once_with(wait=True, cancel_futures=True)
+
+  def test_prefetched_parts_preserve_batch_contents_and_resume_cursor(self):
+    def requests(start_epoch=0, start_offset=0):
+      for i in range(start_offset, 32):
+        yield (i, False), start_epoch + (i + 1) / 32
+
+    def read(i, _flip):
+      if i not in (1, 4, 10):
+        return data.Batch(np.array([i]), 0, np.int32(i))
+
+    def source():
+      loader = CorpusSource.__new__(CorpusSource)
+      loader.executor = self.enterContext(ThreadPoolExecutor(1))
+      loader.batch_size = 6
+      loader.workers = 1
+      loader.draws = 32
+      loader.count = 0
+      loader._requests = requests
+      loader.requests = requests()
+      loader.batches = loader._batches()
+      return loader
+
+    self.enterContext(mock.patch.object(corpus_data, '_reader', mock.Mock(read=read)))
+    loader = source()
+    batch, cursor = next(loader)
+    np.testing.assert_array_equal(batch.meta, [0, 2, 3, 5, 6, 7])
+    self.assertEqual(cursor, 8 / 32)
+
+    expected, cursor = next(loader)
+    np.testing.assert_array_equal(expected.meta, [8, 9, 11, 12, 13, 14])
+    self.assertEqual(cursor, 15 / 32)
+    resumed = source()
+    resumed.resume(8 / 32, same_schedule=True)
+    actual, resumed_cursor = next(resumed)
+    np.testing.assert_array_equal(actual.frames, expected.frames)
+    np.testing.assert_array_equal(actual.meta, expected.meta)
+    self.assertEqual(resumed_cursor, cursor)
 
   def test_caps_redistribute_only_to_available_pools(self):
     self.assertEqual(
@@ -89,6 +140,7 @@ class CorpusEpochTest(unittest.TestCase):
 
     windows = list(epoch.windows())
     self.assertEqual(len(windows), 15)
+    self.assertEqual(list(epoch.windows(offset=7)), windows[7:])
     self.assertNotIn(test[0], {window[2] for window in windows})
     self.assertEqual(len(set(windows)), len(windows))
     selected = {row[0] for i in range(10) for row in epoch.windows(i) if row[1] == 'grab_break_ko'}

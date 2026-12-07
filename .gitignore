@@ -131,6 +131,7 @@ dmypy.json
 
 # mainly tf checkpoints
 experiments/
+/runs/imitation/
 
 # don't track replays
 untracked/

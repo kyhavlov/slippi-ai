@@ -168,6 +168,23 @@ class ImitationJaxTest(unittest.TestCase):
                  sharded_state[1], ordinary_state[1])
     self.assertEqual(sharded['value']['loss'].shape, (2, 4))
 
+  def test_critic_delay_alignment_matches_jit_and_shard_map(self):
+    config = tiny_config()
+    policy = make_policy(config)
+    vf = value_function.ValueFunction(nnx.Rngs(3), config.network, 2, config.embed)
+    frames = make_frames(policy)
+    learner = learner_lib.Learner(policy, vf, learner_lib.LearnerConfig(),
+                                   mesh=jax_utils.get_mesh())
+    initial = learner.initial_state(2, nnx.Rngs(0))
+    sharded, sharded_state = learner.step(frames, initial, train=False, compile=True)
+    initial = learner.initial_state(2, nnx.Rngs(0))
+    ordinary, ordinary_state = learner.step(frames, initial, train=False, compile=False)
+    jax.tree.map(lambda x, y: np.testing.assert_allclose(x, y, rtol=1e-5, atol=1e-6),
+                 sharded['value'], ordinary['value'])
+    jax.tree.map(lambda x, y: np.testing.assert_allclose(x, y, rtol=1e-5, atol=1e-6),
+                 sharded_state[1], ordinary_state[1])
+    self.assertEqual(sharded['value']['loss'].shape, (2, 4))
+
   def test_policy_loss_ignores_padded_targets_in_reporting(self):
     metrics = dict(loss=np.array([[2., 3.], [4., 0.]]),
                    action_valid=np.array([[1, 1], [1, 0]]))

@@ -1,6 +1,7 @@
 import collections.abc
 import enum
 import dataclasses
+from types import UnionType
 import typing as tp
 
 from absl import flags
@@ -19,13 +20,10 @@ TYPE_TO_ITEM = {
 }
 
 def maybe_undo_optional(t: type) -> type:
-  if (
-      hasattr(t, '__origin__') and
-      t.__origin__ is tp.Union and
-      len(t.__args__) == 2 and
-      t.__args__[1] is type(None)
-  ):
-    return t.__args__[0]
+  if tp.get_origin(t) in (tp.Union, UnionType):
+    args = tp.get_args(t)
+    if len(args) == 2 and type(None) in args:
+      return next(arg for arg in args if arg is not type(None))
   return t
 
 def get_leaf_flag(field_type: type, default: tp.Any) -> tp.Optional[ff.Item]:
@@ -38,7 +36,7 @@ def get_leaf_flag(field_type: type, default: tp.Any) -> tp.Optional[ff.Item]:
   if origin in (list, tuple, collections.abc.Sequence):
     (elem_type, *rest) = tp.get_args(field_type)
     if rest not in ([], [Ellipsis]):
-      logging.warn(f'Unsupported sequence field of type {field_type}')
+      logging.warning(f'Unsupported sequence field of type {field_type}')
       return None
     if elem_type in (int, float, str):
       default_seq = list(default or [])
@@ -52,7 +50,7 @@ def get_leaf_flag(field_type: type, default: tp.Any) -> tp.Optional[ff.Item]:
     )
 
   # TODO: also log path to unsupported field
-  logging.warn(f'Unsupported field of type {field_type}')
+  logging.warning(f'Unsupported field of type {field_type}')
   return None
 
 def is_leaf(type_: type) -> bool:

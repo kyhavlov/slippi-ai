@@ -49,7 +49,7 @@ def value_function_from_config(
   )
 
 
-def train(config: Config):
+def train(config: Config, *, corpus_run=None):
   def make_learner(policy, mesh, **kwargs):
     return learner_lib.Learner(
         policy=policy, mesh=mesh,
@@ -57,4 +57,4 @@ def train(config: Config):
         **kwargs)
 
   with contextlib.ExitStack() as exit_stack:
-    train_policy._train(config, exit_stack, make_learner=make_learner)
+    train_policy._train(config, exit_stack, make_learner=make_learner, corpus_run=corpus_run)

@@ -146,13 +146,23 @@ class ValueFunction(nnx.Module):
       if isinstance(combo_context, tuple) or combo_context.shape != frames.is_resetting.shape:
         raise ValueError('Combo critic context must match observation frames')
     base_rewards = rewards - combo_rewards if self.combo_context else rewards
+    valid = frames.value_valid
+    if not isinstance(valid, tuple):
+      # Bootstrap at the first excluded transition of a padded window.
+      base_rewards = jnp.where(valid, base_rewards, values)
+      discounts = jnp.where(valid, discounts, 0.)
     base_targets = combat_returns(
         rewards=base_rewards,
         discounts=discounts,
         values=jnp.concatenate([values, last_value[None]], axis=0),
         outcome=outcome)
+    if not isinstance(frames.value_targets, tuple):
+      recorded = frames.value_targets
+      base_targets = jnp.where(jnp.isfinite(recorded), recorded, base_targets)
     base_targets = jax.lax.stop_gradient(base_targets)
     base_loss = jnp.square(base_targets - values)
+    if not isinstance(valid, tuple):
+      base_loss = jnp.where(valid, base_loss, 0.)
     value_targets, value_loss = base_targets, base_loss
     if self.combo_context:
       features = jnp.concatenate([outputs, last_output[None]], axis=0)
@@ -181,6 +191,9 @@ class ValueFunction(nnx.Module):
         'variance': jnp.full(value_loss.shape, value_variance),
         'uev': uev,  # unexplained variance
     }
+    if not isinstance(valid, tuple):
+      metrics['valid'] = valid.astype(jnp.float32)
+      metrics['recorded_return'] = (valid & jnp.isfinite(frames.value_targets)).astype(jnp.float32)
     if return_predictions:
       metrics['_return_predictions'] = values
     if self.combo_context:

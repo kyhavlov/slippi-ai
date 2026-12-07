@@ -3,6 +3,7 @@ import unittest
 import jax.numpy as jnp
 import numpy as np
 
+from slippi_ai.corpus_data import discounted_targets
 from slippi_ai.evaluators import GameOutcome
 from slippi_ai.jax.value_function import combat_returns
 
@@ -51,3 +52,13 @@ class ValueReturnsTest(unittest.TestCase):
         np.testing.assert_array_equal(following, complete[2:])
         self.assertEqual(float(first[-1, 0]), 2 if terminal else 22)
         self.assertEqual(float(following[0, 0]), 0 if terminal else 40)
+
+  def test_recorded_terminal_reward_is_discounted_once_across_window_boundaries(self):
+    discount = 0.5 ** (1 / 480)
+    rewards = np.zeros(961, np.float32)
+    rewards[480] = 1
+    wins = discounted_targets(rewards, discount, 1, 961, 5)
+    losses = discounted_targets(rewards, discount, -1, 961, 5)
+    np.testing.assert_allclose(wins[[0, 480, 960]], [1.75, 3.5, 5])
+    np.testing.assert_allclose(losses[[0, 480, 960]], [-.75, -1.5, -5])
+    self.assertEqual(rewards[-1], 0)

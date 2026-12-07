@@ -11,6 +11,7 @@ import optax
 from flax import nnx
 
 from slippi_ai.data import Frames
+from slippi_ai.reward import RewardConfig
 from slippi_ai.jax.policies import Policy
 from slippi_ai.jax.networks import RecurrentState
 from slippi_ai.jax import value_function as vf_lib
@@ -28,6 +29,7 @@ Array = jax.Array
 @dataclasses.dataclass
 class LearnerConfig(PolicyLearnerConfig):
   reward_halflife: float = 4
+  reward: RewardConfig = dataclasses.field(default_factory=RewardConfig)
 
 class Learner(nnx.Module):
 

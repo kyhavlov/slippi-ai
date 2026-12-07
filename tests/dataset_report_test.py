@@ -150,6 +150,7 @@ class DatasetReportTest(unittest.TestCase):
     from slippi_ai.jax.scripts import train
     config = train.train_lib.Config(tag='test')
     with mock.patch.object(train, 'CONFIG', SimpleNamespace(value=dataclasses.asdict(config))), \
+         mock.patch.object(train, 'RUN', SimpleNamespace(value=None)), \
          mock.patch.object(train, 'DRY_RUN', SimpleNamespace(value=True)), \
          mock.patch.object(train, 'DATA_REPORT', SimpleNamespace(value='report.json')), \
          mock.patch.object(dataset_report, 'run') as report, \

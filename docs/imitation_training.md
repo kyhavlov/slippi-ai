@@ -10,7 +10,24 @@ the Discord-priority wrapper, and JAX preallocation disabled. Choose training
 settings explicitly for the experiment. The historical
 [v22 recipe](archive/imitation_v22.md) records that run's settings and changes.
 
-## Dataset selection and dry run
+## Arrow training
+
+With the current MSL Python package and native reward library available, run
+from the Slippi-AI checkout:
+
+```bash
+python scripts/with_discord_priority.py -- \
+  python -m slippi_ai.jax.scripts.train --run=path/to/run.toml
+```
+
+Keep individual run configs in the ignored `runs/imitation/` directory and
+save the launch config next to the run's checkpoints. The TOML sets the corpus
+mix, model, reward, and runtime. See
+[Training corpus](corpus.md) for the matching sampler preview. The critic
+uses discounted recorded returns for known match results and bootstraps
+unfinished recordings and standalone demos from their last available state.
+
+## Legacy dataset selection and dry run
 
 Preprocessing retains the complete eligible catalog. IL reads its SQLite
 records and applies `config.dataset.allowed_characters`,
@@ -42,17 +59,17 @@ See [SQLite metadata](sqlite_metadata.md) for catalog details.
 
 ## Training and resume semantics
 
-- Each loader worker owns fixed recurrent batch positions. The parent keeps
-  the catalog and feeds bounded queues with individual replay tasks; workers
-  do not receive a copy of the full catalog.
+- Arrow windows reset the recurrent state at their start. Workers receive
+  window requests from the sampler. The legacy loader keeps fixed recurrent
+  batch positions and feeds workers individual replay tasks.
 - Checkpoints save the name map, observation configuration, model/optimizer
-  state and counted updates. Resume restarts replay streams and recurrent state
-  at replay boundaries; it does not restore the exact replay cursor.
+  state and counted updates. Arrow training resumes from the saved window
+  position when the schedule matches. A changed schedule starts a new
+  epoch. The legacy loader restarts its replay streams on resume.
 - `config.runtime.save_interval` controls periodic atomic `latest.pkl` saves.
   `save_every_n_steps` retains numbered checkpoints; `eval_every_n` selects an
-  update-based evaluation cadence. `best.pkl` is selected by action NLL.
-- `config.learner.bf16=True` changes policy compute while retaining FP32 master
-  weights and optimizer state. The separate IL critic remains FP32.
+  update-based evaluation cadence. `best.pkl` is selected by NLL over valid controller targets.
+- `learner.bf16` enables BF16 policy compute with FP32 master weights and optimizer state.
 - `config.learner.lr_decay.steps` and `.alpha` configure IL cosine decay and
   its final LR fraction. Policy and critic follow the shared schedule.
 - `weight_decay` applies to matrix parameters in both IL optimizers.

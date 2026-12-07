@@ -267,7 +267,7 @@ def train(config: Config):
     _train(config, exit_stack)
 
 
-def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
+def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, corpus_run=None):
 
   if config.runtime.profile_server_port is not None:
     jax.profiler.start_server(config.runtime.profile_server_port)
@@ -282,6 +282,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
 
   pickle_path = os.path.join(expt_dir, 'latest.pkl')
 
+  if corpus_run is not None and os.path.exists(pickle_path) and not corpus_run['resume']:
+    raise FileExistsError(f'{pickle_path} already exists. Set resume = true to continue it.')
   restored = False
   combined_state: tp.Optional[dict] = None
   if config.restore_path:
@@ -350,7 +352,14 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
   for comp in ['network', 'controller_head']:
     logging.info(f'Using {comp}: {getattr(config, comp)["name"]}')
 
-  wandb.config.update(dataclasses.asdict(config), allow_val_change=True)
+  def saved_config():
+    settings = dataclasses.asdict(config)
+    if corpus_run is not None:
+      for key in ('dataset', 'sampling', 'device', 'wandb', 'resume'):
+        settings[key] = corpus_run[key]
+    return settings
+
+  wandb.config.update(saved_config(), allow_val_change=True)
 
   runtime = config.runtime
   mesh: tp.Optional[jax.sharding.Mesh] = None
@@ -399,7 +408,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
   if restored:
     assert isinstance(combined_state, dict)
     jax_utils.set_module_state(learner, combined_state['state'])
-    logging.info('Restored optimizer and weights at step %d; replay streams restart.', step)
+    logging.info('Restored optimizer and weights at step %d.', step)
 
   ### Dataset Creation ###
   name_map: tp.Optional[dict[str, int]] = None
@@ -415,19 +424,42 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
       num_workers=2 * train_data_config.num_workers,
   )
 
-  train_data, test_data, name_map = data_lib.build_sources(
-      dataset_config=config.dataset,
-      train_data_config=train_data_config,
-      test_data_config=test_data_config,
-      name_map=name_map,
-      max_names=config.max_names,
-      extra_frames=policy.delay + policy.frame_skip,
-      observation_config=config.observation,
-      name_whitelist=config.name_whitelist,
-      random_offset=policy.frame_skip if policy.frame_skip > 1 else 0,
-  )
-  exit_stack.callback(train_data.close)
-  exit_stack.callback(test_data.close)
+  if corpus_run is None:
+    train_data, test_data, name_map = data_lib.build_sources(
+        dataset_config=config.dataset,
+        train_data_config=train_data_config,
+        test_data_config=test_data_config,
+        name_map=name_map,
+        max_names=config.max_names,
+        extra_frames=policy.delay + policy.frame_skip,
+        random_offset=policy.frame_skip if policy.frame_skip > 1 else 0,
+        observation_config=config.observation,
+        name_whitelist=config.name_whitelist,
+    )
+    exit_stack.callback(train_data.close)
+    exit_stack.callback(test_data.close)
+  else:
+    from slippi_ai.corpus_data import CorpusSource
+
+    if name_map is None:
+      name_map = nametags.create_name_map((), config.max_names, config.name_whitelist)
+    reward_config = dataclasses.asdict(config.learner.reward)
+    kwargs = dict(
+        run=corpus_run, name_map=name_map, observation_config=config.observation,
+        reward_config=reward_config)
+    train_data = CorpusSource(**kwargs, test=False)
+    exit_stack.callback(train_data.close)
+    if restored:
+      same_schedule = combined_state['counters'].get('corpus_schedule_id') == train_data.schedule_id
+      train_epoch = train_data.resume(train_epoch, same_schedule)
+      if not same_schedule:
+        best_eval_loss = float('inf')
+      logging.info('Resume corpus at epoch %.6f (same schedule: %s).', train_epoch, same_schedule)
+    test_data = CorpusSource(**kwargs, test=True)
+    exit_stack.callback(test_data.close)
+    logging.info('Corpus windows per epoch: %s train, %s holdout',
+                 f'{train_data.draws:,}', f'{test_data.draws:,}')
+    runtime.prefetch = train_data_config.prefetch_buffer
 
   logging.info(name_map)
   name_map_path = os.path.join(expt_dir, 'name_map.json')
@@ -444,17 +476,16 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
     logging.warning('Packing data, disabling prefetch')
     runtime.prefetch = 0
 
-  manager_kwargs = dict(
-      rngs=rngs,
-      data_sharding=data_sharding,
-      prefetch=runtime.prefetch,
-  )
+  manager_kwargs = dict(rngs=rngs, data_sharding=data_sharding)
 
   train_manager = TrainManager(
       learner, train_data, dict(train=True, compile=runtime.compile),
-      epoch_offset=train_epoch, **manager_kwargs)
+      epoch_offset=train_epoch if corpus_run is None else 0.,
+      prefetch=runtime.prefetch, **manager_kwargs)
+  train_manager.last_epoch = train_epoch
   test_manager = TrainManager(
       learner, test_data, dict(train=False, compile=runtime.compile),
+      prefetch=min(runtime.prefetch, 1) if corpus_run is not None else runtime.prefetch,
       **manager_kwargs)
 
   exit_stack.callback(train_manager.stop)
@@ -471,11 +502,13 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
         best_eval_loss=eval_loss if eval_loss is not None else best_eval_loss,
         train_epoch=train_manager.last_epoch,
     )
+    if corpus_run is not None:
+      counters['corpus_schedule_id'] = train_data.schedule_id
 
     combined = dict(
         state=state,
         step=step,
-        config=dataclasses.asdict(config),
+        config=saved_config(),
         name_map=name_map,
         counters=counters,
     )
@@ -549,6 +582,10 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
     print(f'step={total_steps} epoch={epoch:.3f}')
     print(f'sps={sps:.2f} mps={mps:.2f} eph={eph:.2e}')
     print(f'losses: train={train_loss:.4f} test={test_loss:.4f}')
+    if corpus_run is not None:
+      value = train_stats['value']
+      print(f'value: loss={reduced["train"]["value"]["loss"]:.4f} '
+            f'recorded_returns={np.sum(value["recorded_return"]) / max(1, np.sum(value["valid"])):.1%}')
     print(f'timing:'
           f' data={data_time:.3f}'
           f' step={step_time:.3f}')

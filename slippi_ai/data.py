@@ -130,6 +130,8 @@ class Frames(NamedTuple, Generic[S, ActionT]):
   reward: np.float32
   outcome: Any = ()  # Optional IL labels; never part of StateAction.
   action_valid: Any = ()
+  value_targets: Any = ()  # Recorded returns where the result is known.
+  value_valid: Any = ()
 
 class Batch(NamedTuple, Generic[S]):
   frames: Frames

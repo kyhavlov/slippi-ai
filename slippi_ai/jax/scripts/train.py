@@ -1,6 +1,10 @@
 """Train a model using imitation learning - JAX version."""
 
+import os
 from pathlib import Path
+import tomllib
+
+import jax
 
 from absl import app, flags
 import fancyflags as ff
@@ -13,6 +17,7 @@ from slippi_ai.jax import train_lib
 
 CONFIG = ff.DEFINE_dict(
     'config', **flag_utils.get_flags_from_dataclass(train_lib.Config))
+RUN = flags.DEFINE_string('run', None, 'TOML run configuration for Arrow corpus training.')
 DRY_RUN = flags.DEFINE_bool('dry_run', False, 'Report dataset inclusion and sampling without training.')
 DATA_REPORT = flags.DEFINE_string('data_report', None, 'JSON output path for the dry-run report.')
 
@@ -27,7 +32,27 @@ WANDB = ff.DEFINE_dict(
     dir=ff.String(None, 'directory to save logs'),
 )
 
+def train_corpus(path):
+  with open(path, 'rb') as stream:
+    run = tomllib.load(stream)
+  device = run['device']
+  jax.config.update('jax_platforms', device['platform'])
+  os.environ['XLA_PYTHON_CLIENT_PREALLOCATE'] = str(device['preallocate']).lower()
+  os.environ['XLA_PYTHON_CLIENT_MEM_FRACTION'] = str(device['memory_fraction'])
+  settings = dict(run, name_whitelist=','.join(run['name_whitelist']),
+                  dataset=dict(allowed_characters=','.join(run['dataset']['allowed_characters'])))
+  config = flag_utils.dataclass_from_dict(train_lib.Config, settings)
+  wandb.init(config=run, name=config.tag, **run['wandb'])
+  train_lib.train(config, corpus_run=run)
+
+
 def main(_):
+  if RUN.value:
+    if DRY_RUN.value:
+      raise app.UsageError('Use python -m slippi_db.corpus_epoch to preview an Arrow run.')
+    train_corpus(RUN.value)
+    return
+
   config = flag_utils.dataclass_from_dict(train_lib.Config, CONFIG.value)
 
   if DRY_RUN.value:
