@@ -99,12 +99,9 @@ def make_report(dataset_config, data_config, *, preview_selections=100000):
   for key in ('singles_blacklist', 'doubles_whitelist'):
     source = getattr(dataset_config, key)
     path = source if isinstance(source, str) else None
-    if key == 'doubles_whitelist':
-      rules = nametags.load_doubles_whitelist(source)
-      names = set().union(*rules.values()) if rules is not None else None
-    else:
-      rules = None
-      names = nametags.load_singles_blacklist(source)
+    rules = (nametags.load_doubles_whitelist(source) if key == 'doubles_whitelist'
+             else nametags.load_singles_blacklist(source))
+    names = set().union(*rules.values()) if rules is not None else None
     filters[key] = dict(path=path, names=sorted(names) if names is not None else None,
         sha256=hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None)
     if rules and len(rules) > 1:

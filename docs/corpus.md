@@ -40,7 +40,8 @@ Recordings and labels are deduplicated in the import transaction. Slippi game
 IDs are checked against the stage, seed, and physical port lineup. For older
 replays with the same start signature, matching game trajectories can establish
 identity. Each game and all its clips share a train/holdout split. Eligible
-clips retain their original Arrow recording and physical ports.
+clips retain their original Arrow recording and physical ports. Generated
+recordings store the generator's conditioning tag separately from human names.
 
 Keep category definitions in `slippi_db.corpus.CATEGORIES`. Update the category
 version when its admission rule or bounds change.
@@ -48,14 +49,17 @@ version when its admission rule or bounds change.
 ## Preview the training mix
 
 ```sh
-python -m slippi_db.corpus_epoch runs/imitation/v23.toml
+python -m slippi_db.corpus_epoch path/to/run.toml
 ```
 
 The shared percentages and repeat caps apply within each character’s base
 budget. If one human mode reaches its cap, draws can move to the other human
 mode first. Each hand-picked scenario has a separate pool. Its `repeats` counts
 passes over eligible windows and an optional `max_draws` caps the pool. Labels
-choose the supervised players.
+choose the supervised players. Per-character singles blacklist entries extend
+the default list for full human singles games. The holdout uses the same
+shares and repeat caps, with its draw budget scaled by the holdout-to-training
+split ratio.
 
 Coverage counts windows used at least once. The same replay footage can appear
 in multiple pools. The preview counts windows from clip bounds after policy

@@ -4,7 +4,7 @@ import argparse
 from array import array
 from collections import defaultdict
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import blake2b
 import json
 import math
@@ -232,6 +232,10 @@ class Epoch:
     categories = {row[0] for row in db.execute('SELECT name FROM categories')}
     config = SamplingConfig.from_dict(run['sampling'], categories - {'full_game'})
     roster, pools, weights = index_pools(db, dataset, config, self.unroll, delay, test)
+    ratio = dataset['test_ratio']
+    scale = ratio / (1 - ratio) if test else 1.
+    if test:
+      config = replace(config, windows_per_character=max(1, round(config.windows_per_character * scale)))
     self.config = config
     self.roster = roster
     self.targets = {}
@@ -275,7 +279,8 @@ class Epoch:
     for category, spec in config.hand_picked_scenarios.items():
       repeats = spec['repeats']
       target = capacity(None, category, repeats)
-      draws = min(target, spec.get('max_draws', target))
+      cap = spec.get('max_draws')
+      draws = target if cap is None else min(target, max(1, round(cap * scale)) if cap else 0)
       set_draws(None, category, target, draws, repeats, True)
 
   def selections(self, epoch=0):
@@ -355,12 +360,14 @@ class Epoch:
         value['configured_share'] = self.config.shares[name]
         value['target_share'] = 100 * value['target_windows'] / self.config.windows_per_character
         value['realized_share'] = 100 * value['drawn_windows'] / pool_draws if pool_draws else 0
-    return dict(characters=results, hand_picked_scenarios=situations, unfilled_windows=self.shortfalls)
+    return dict(characters=results, hand_picked_scenarios=situations,
+                unfilled_windows=self.shortfalls, windows_per_character=self.config.windows_per_character)
 
 
 def summarize(report, run):
   """Compare the eligible catalog and one scheduled epoch."""
   sampling = run['sampling']
+  budget = report['windows_per_character']
   characters = report['characters']
   situations = report['hand_picked_scenarios']
   cells = {(char, name): pool for char, pools in characters.items() for name, pool in pools.items()}
@@ -444,7 +451,7 @@ def summarize(report, run):
     gaps = ', '.join(f'{char} {n:,}' for char, n in shortfalls.items())
     lines.append(f'- **Unfilled base draws.** {gaps}.')
   else:
-    lines.append(f"- All characters filled their {sampling['windows_per_character']:,}-draw base budget.")
+    lines.append(f"- All characters filled their {budget:,}-draw base budget.")
 
   missing = defaultdict(list)
   shifts, reuse, balance_shifts = {}, {}, []
@@ -455,7 +462,7 @@ def summarize(report, run):
       missing[char].append((name, requested))
     elif requested:
       gap = abs(drawn - requested)
-      if 2 * gap >= requested or gap >= .02 * sampling['windows_per_character']:
+      if 2 * gap >= requested or gap >= .02 * budget:
         shifts[char, name] = gap
       if drawn >= 1.5 * available:
         reuse[char, name] = drawn / available

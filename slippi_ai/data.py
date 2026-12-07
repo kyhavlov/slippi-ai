@@ -375,7 +375,7 @@ class DatasetConfig:
   swap: bool = True  # yield both p2/p3 opponent permutations
   seed: int = 0
   include2v2: bool = True
-  singles_blacklist: Optional[Union[str, list[str]]] = dataclasses.field(
+  singles_blacklist: Optional[Union[str, list[str], dict[str, list[str]]]] = dataclasses.field(
       default=None, metadata={'cli_type': str})
   doubles_whitelist: Optional[Union[str, dict[str, list[str]]]] = dataclasses.field(
       default=None, metadata={'cli_type': str})

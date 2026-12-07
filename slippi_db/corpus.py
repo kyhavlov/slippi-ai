@@ -9,7 +9,7 @@ import sqlite3
 import tempfile
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 CATEGORIES = {
     'full_game': (1, 'Full recorded match', 'General play in its original context.'),
     'synthetic_singles': (1, 'Full matches between released singles policies.',
@@ -310,6 +310,8 @@ def refresh_duplicate_labels(db):
 def add_generated(db, key, source, mode, stage, frames, first, shard, batch, players):
   from slippi_db import arrow_frames
 
+  if any('name' in player for player in players):
+    raise ValueError(f'Generated recording {key} has human player names')
   existing = db.execute("""
     SELECT id,origin,mode,stage,frames,first_frame,players,shard,batch FROM recordings
     WHERE key=? OR (shard IN (?,?) AND batch=?)
@@ -427,7 +429,8 @@ def generated_players(row):
     roles[row['grabber']] = 'grabber'
     roles[3 - row['grabber']] = 'partner'
   return [dict(port=port, character=character, role=roles[port], team=int(port != 0),
-               name=row['names'][port]) for port, character in enumerate(characters)]
+               generator_conditioning_name=row['names'][port])
+          for port, character in enumerate(characters)]
 
 
 def generation_runs(path, pure):
@@ -523,7 +526,7 @@ def import_synthetic_doubles(db, directory):
           len(counts) != len(teams) or [p for p, count in enumerate(counts) if count > 0] != ports or
           row['training_ports'] != ports or row['arrow_frames'] != row['frames'] + 1):
         raise ValueError(f'Invalid synthetic recording: {path}, case {row["case_id"]}')
-      players = [dict(port=p, character=char, name=name, team=team,
+      players = [dict(port=p, character=char, team=team, generator_conditioning_name=name,
                       checkpoint=checkpoints[int(match != 'self_play' and team != teacher)])
                  for p, (char, name, team) in enumerate(zip(row['assigned_characters'],
                                                             row['names'], teams, strict=True))]
@@ -572,7 +575,7 @@ def import_synthetic_singles(db, directory, match, *, selected_character=None):
     players = []
     for port, (char, label) in enumerate(zip(row['assigned_characters'], row['names'], strict=True)):
       model, name = label.split(' / ', 1)
-      players.append(dict(port=port, character=char, name=name, team=port,
+      players.append(dict(port=port, character=char, team=port, generator_conditioning_name=name,
                           checkpoint=models[model], model=model))
     if selected_character is not None:
       ports = [p for p in ports if players[p]['character'] == selected_character]
@@ -623,6 +626,23 @@ def import_singles_bank(db, spec):
   return added
 
 
+def _upgrade_generated_names(db):
+  rows = db.execute("""
+    SELECT id, players FROM recordings
+    WHERE origin='generated' AND EXISTS (
+      SELECT 1 FROM json_each(players) p WHERE json_type(p.value, '$.name') IS NOT NULL)
+  """)
+  for recording, encoded_players in rows:
+    players = json.loads(encoded_players)
+    for player in players:
+      if 'name' in player:
+        name = player.pop('name')
+        if player.setdefault('generator_conditioning_name', name) != name:
+          raise ValueError(f'Conflicting generator names for recording {recording}')
+    db.execute('UPDATE recordings SET players=? WHERE id=?', (encode(players), recording))
+  db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+
+
 def add_arrow(db, spec):
   """Add reviewed Arrow sources and update eligibility in one transaction."""
   allowed = {'human', 'hand_picked_scenarios', 'peach', 'combos', 'edgeguard_banks',
@@ -630,9 +650,6 @@ def add_arrow(db, spec):
   if not spec or set(spec) - allowed:
     raise ValueError(f'Invalid Arrow source list: {set(spec) - allowed}')
   db.execute('PRAGMA foreign_keys=ON')
-  version, = db.execute('PRAGMA user_version').fetchone()
-  if version != SCHEMA_VERSION:
-    raise ValueError(f'Expected corpus schema {SCHEMA_VERSION}, found {version}')
   counts = {}
   # SQLite limits the number of attached databases. Read detector indexes one
   # at a time into temp tables, then import all sources in a single transaction.
@@ -647,6 +664,11 @@ def add_arrow(db, spec):
     paths = {'human_input': spec['human']['catalog']} if 'human' in spec else {}
     with attached(db, paths), db:
       db.execute('BEGIN IMMEDIATE')
+      version, = db.execute('PRAGMA user_version').fetchone()
+      if version == 2:
+        _upgrade_generated_names(db)
+      elif version != SCHEMA_VERSION:
+        raise ValueError(f'Expected corpus schema 2 or {SCHEMA_VERSION}, found {version}')
       if 'human' in spec:
         human = spec['human']
         counts['full_game'] = import_human(db, human)

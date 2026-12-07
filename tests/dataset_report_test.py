@@ -89,6 +89,19 @@ class DatasetReportTest(unittest.TestCase):
       legacy = data.replays_from_meta(dataclasses.replace(config, singles_blacklist=None))
       self.assertTrue(any(nametags.normalize_name(info.main_player_name) == 'Phillip AI' for info in legacy))
 
+  def test_singles_blacklist_character_sections_extend_defaults(self):
+    fox, peach = melee.Character.FOX, melee.Character.PEACH
+    replay = row(1, [player('', fox, name='Diamond Player'),
+                     player('', peach, name='Diamond Player')])
+    rules = nametags.load_singles_blacklist(
+        {'default': ['Platinum Player'], 'fox': ['Diamond Player']})
+    self.assertEqual(nametags.selected_main_player_indices(
+        replay, singles_blacklist=rules, doubles_whitelist=None), [1])
+    for p in replay['players']:
+      p['netplay']['name'] = 'Platinum Player'
+    self.assertEqual(nametags.selected_main_player_indices(
+        replay, singles_blacklist=rules, doubles_whitelist=None), [])
+
   def test_doubles_whitelist_character_sections_replace_defaults(self):
     bowser, luigi, fox = melee.Character.BOWSER, melee.Character.LUIGI, melee.Character.FOX
     roster = [

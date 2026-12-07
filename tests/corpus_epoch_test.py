@@ -81,7 +81,9 @@ class CorpusEpochTest(unittest.TestCase):
     self.assertEqual(len(set(windows)), len(windows))
     selected = {row[0] for i in range(10) for row in epoch.windows(i) if row[1] == 'grab_break_ko'}
     self.assertEqual(selected, {'fox', 'luigi'})
-    self.assertEqual({row[2] for row in corpus_epoch.Epoch(db, run, test=True).windows()}, {test[0]})
+    holdout = corpus_epoch.Epoch(db, run, test=True)
+    self.assertEqual(holdout.config.windows_per_character, 2)
+    self.assertEqual({row[2] for row in holdout.windows()}, {test[0]})
 
     run['sampling']['hand_picked_scenarios']['grab_break_ko'].pop('max_draws')
     repeated = corpus_epoch.Epoch(db, run)

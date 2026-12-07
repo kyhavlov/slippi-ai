@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from pathlib import Path
+import json
 import os
 import sqlite3
 import tempfile
@@ -192,8 +193,27 @@ class CorpusTest(unittest.TestCase):
     write_test_shard(directory, 81, 1).rename(directory / 'demo.arrow')
     self.db.commit()
     spec = dict(combos=[str(manifest)])
+    self.assertEqual(corpus.add_arrow(self.db, spec)[str(manifest)], 1)
+    current, = self.db.execute("SELECT players FROM recordings WHERE origin='generated'").fetchone()
+    document = json.loads(current)
+    for player in document:
+      player['name'] = player.pop('generator_conditioning_name')
+    legacy = corpus.encode(document)
+    with self.db:
+      self.db.execute("UPDATE recordings SET players=? WHERE origin='generated'", (legacy,))
+      self.db.execute('PRAGMA user_version=2')
+
+    with self.assertRaises(FileNotFoundError):
+      corpus.add_arrow(self.db, dict(combos=[str(manifest), str(directory / 'missing.jsonl')]))
+    self.assertEqual(self.db.execute('PRAGMA user_version').fetchone(), (2,))
+    self.assertEqual(self.db.execute(
+        "SELECT players FROM recordings WHERE origin='generated'").fetchone(), (legacy,))
+
     for _ in range(2):
-      corpus.add_arrow(self.db, spec)
+      self.assertEqual(corpus.add_arrow(self.db, spec)[str(manifest)], 0)
+    self.assertEqual(self.db.execute('PRAGMA user_version').fetchone(), (corpus.SCHEMA_VERSION,))
+    self.assertEqual(self.db.execute(
+        "SELECT players FROM recordings WHERE origin='generated'").fetchone(), (current,))
     self.assertEqual(self.db.execute(
         "SELECT count(*) FROM examples WHERE category='team_combo_ko'").fetchone()[0], 1)
     row = self.db.execute('''

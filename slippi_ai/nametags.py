@@ -126,11 +126,17 @@ def load_player_names_file(path: Optional[str]) -> Optional[set[str]]:
 
 
 def load_singles_blacklist(
-    source: Optional[Union[str, list[str]]],
-) -> Optional[set[str]]:
-  if isinstance(source, str):
-    return load_player_names_file(source)
-  return normalize_player_names(source)
+    source: Optional[Union[str, list[str], dict[str, list[str]]]],
+) -> Optional[dict[Optional[int], set[str]]]:
+  """Read global exclusions and add per-character exclusions."""
+  if isinstance(source, dict):
+    default = normalize_player_names(source.get('default', ()))
+    return {None: default, **{
+        Character[group.upper()].value: default | normalize_player_names(names)
+        for group, names in source.items() if group != 'default'}}
+  names = (load_player_names_file(source) if isinstance(source, str)
+           else normalize_player_names(source))
+  return {None: names} if names is not None else None
 
 
 def load_doubles_whitelist(
@@ -157,17 +163,17 @@ def load_doubles_whitelist(
 
 
 def selected_main_player_indices(
-    row: dict, *, singles_blacklist: Optional[set[str]],
+    row: dict, *, singles_blacklist: Optional[dict[Optional[int], set[str]]],
     doubles_whitelist: Optional[dict[Optional[int], set[str]]],
 ) -> list[int]:
   is_teams = bool(row.get('is_teams'))
-  if (doubles_whitelist if is_teams else singles_blacklist) is None:
+  rules = doubles_whitelist if is_teams else singles_blacklist
+  if rules is None:
     return list(range(len(row['players'])))
   matching = []
   for i, player in enumerate(row['players']):
     name = normalize_name(name_from_metadata(player, raw=row.get('raw')))
-    names = (doubles_whitelist.get(player['character'], doubles_whitelist[None])
-             if is_teams else singles_blacklist)
+    names = rules.get(player['character'], rules[None])
     if (name in names) == is_teams:
       matching.append(i)
   return matching
