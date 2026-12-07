@@ -109,7 +109,7 @@ class TrainManager:
       hidden_state = jax_utils.device_put(hidden_state, data_sharding)
     self.hidden_state = hidden_state
 
-    self._encode_state_action = learner.policy.network.encode
+    self._encode_state_action = learner.policy.encode_state_action
 
     self.prefetch = prefetch
 
@@ -243,13 +243,23 @@ class Config:
   platform: str = Platform.JAX.value
 
 
-def _get_loss(stats: dict):
-  loss = stats['policy']['loss']
-  if isinstance(loss, jax.Array):
-    loss = np.asarray(loss)
-  if isinstance(loss, np.ndarray):
-    return loss.mean().item()
-  return loss
+def _mean_loss(metrics, valid_key):
+  loss = np.asarray(metrics['loss'])
+  if valid_key in metrics:
+    count = np.asarray(metrics[valid_key]).sum()
+    return float(loss.sum(dtype=np.float64) / count) if count else float("nan")
+  return float(loss.mean())
+
+
+def _action_slot_totals(metrics, frame_skip):
+  loss = np.asarray(metrics['loss']).reshape(-1, frame_skip)
+  valid = np.asarray(metrics['action_valid'], dtype=bool).reshape(-1, frame_skip)
+  return np.stack((loss.sum(axis=0, where=valid, dtype=np.float64), valid.sum(axis=0)))
+
+
+def _action_slot_losses(totals):
+  return {str(slot): float(loss / count)
+          for slot, (loss, count) in enumerate(totals.T, start=1) if count}
 
 
 def train(config: Config):
@@ -320,7 +330,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
     keys = ['network', 'controller_head', 'embed', 'max_names']
     if hasattr(config, 'value_function'):
       keys.append('value_function')
-    if (config.policy.win_probability != restore_config.policy.win_probability or
+    if (config.policy.frame_skip != restore_config.policy.frame_skip or
+        config.policy.win_probability != restore_config.policy.win_probability or
         config.policy.win_probability_state != restore_config.policy.win_probability_state or
         config.policy.opponent_pooling != restore_config.policy.opponent_pooling):
       raise ValueError('Policy architecture must match the restored checkpoint')
@@ -397,6 +408,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
     name_map = combined_state['name_map']
 
   train_data_config = config.data
+  if train_data_config.unroll_length % policy.frame_skip:
+    raise ValueError('data.unroll_length must be a multiple of policy.frame_skip')
   test_data_config = dataclasses.replace(
       train_data_config,
       num_workers=2 * train_data_config.num_workers,
@@ -408,9 +421,10 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
       test_data_config=test_data_config,
       name_map=name_map,
       max_names=config.max_names,
-      extra_frames=policy.delay + 1,
+      extra_frames=policy.delay + policy.frame_skip,
       observation_config=config.observation,
       name_whitelist=config.name_whitelist,
+      random_offset=policy.frame_skip if policy.frame_skip > 1 else 0,
   )
   exit_stack.callback(train_data.close)
   exit_stack.callback(test_data.close)
@@ -520,10 +534,17 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
     if train_manager.win_metrics.sums:
       all_stats['train_win'] = train_manager.win_metrics.report()
       train_manager.win_metrics = WinMetrics()
-    log_stats(all_stats, total_steps)
-
-    train_loss = _get_loss(train_stats)
-    test_loss = _get_loss(test_stats)
+    train_loss = _mean_loss(train_stats['policy'], 'action_valid')
+    test_loss = _mean_loss(test_stats['policy'], 'action_valid')
+    reduced = utils.map_nt(mean, all_stats)
+    for label, stats, loss in (('train', train_stats, train_loss), ('test', test_stats, test_loss)):
+      reduced[label]['policy']['loss'] = loss
+      if policy.frame_skip > 1:
+        reduced[label]['policy']['action_loss'] = _action_slot_losses(
+            _action_slot_totals(stats['policy'], policy.frame_skip))
+      if 'value' in stats:
+        reduced[label]['value']['loss'] = _mean_loss(stats['value'], 'valid')
+    log_stats(reduced, total_steps, take_mean=False)
 
     print(f'step={total_steps} epoch={epoch:.3f}')
     print(f'sps={sps:.2f} mps={mps:.2f} eph={eph:.2e}')
@@ -557,10 +578,16 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
     test_manager.win_metrics = WinMetrics()
     per_step_eval_stats: list[dict] = []
     metas: list[data_lib.ChunkMeta] = []
+    action_slot_totals = np.zeros((2, policy.frame_skip), dtype=np.float64)
 
     def time_mean(x: jax.Array) -> np.ndarray:
       assert x.shape[0] == config.data.batch_size
       return np.mean(np.asarray(x), axis=1)
+
+    def add_eval_stats(stats):
+      per_step_eval_stats.append(utils.map_single_structure(time_mean, stats))
+      if policy.frame_skip > 1:
+        action_slot_totals[:] += _action_slot_totals(stats['policy'], policy.frame_skip)
 
     start_time = time.perf_counter()
     initial_test_epoch = test_manager.last_epoch
@@ -571,8 +598,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
       and (runtime.max_eval_steps is None or eval_steps < runtime.max_eval_steps)
     ):
       if test_stats_jax is not None:
-        test_stats_np = utils.map_single_structure(time_mean, test_stats_jax)
-        per_step_eval_stats.append(test_stats_np)
+        add_eval_stats(test_stats_jax)
 
       test_stats_jax, batch = test_manager.step()
 
@@ -580,8 +606,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
       eval_steps += 1
 
     assert test_stats_jax is not None
-    test_stats_np = utils.map_single_structure(time_mean, test_stats_jax)
-    per_step_eval_stats.append(test_stats_np)
+    add_eval_stats(test_stats_jax)
 
     eval_time = time.perf_counter() - start_time
 
@@ -619,7 +644,12 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
     if test_manager.win_metrics.sums:
       to_log['eval_win'] = test_manager.win_metrics.report()
 
-    eval_loss = eval_stats['policy']['loss'].mean()
+    eval_loss = _mean_loss(eval_stats['policy'], 'action_valid')
+    to_log['eval']['policy']['loss'] = eval_loss
+    if policy.frame_skip > 1:
+      to_log['eval']['policy']['action_loss'] = _action_slot_losses(action_slot_totals)
+    if 'value' in eval_stats:
+      to_log['eval']['value']['loss'] = _mean_loss(eval_stats['value'], 'valid')
 
     print(f'EVAL step={step} epoch={train_epoch:.3f} loss={eval_loss:.4f}')
     print(f'sps={sps:.2f} mps={mps:.2f}'
@@ -634,6 +664,12 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
       save(eval_loss=best_eval_loss, path=os.path.join(expt_dir, 'best.pkl'))
 
     loss = eval_stats['policy']['loss']
+    valid = eval_stats['policy'].get('action_valid')
+    if valid is None:
+      counts = np.ones(loss.shape, dtype=np.uint32)
+    else:
+      loss = loss * config.data.unroll_length
+      counts = np.rint(valid * config.data.unroll_length).astype(np.uint32)
     assert loss.shape == (len(per_step_eval_stats), test_data.batch_size)
 
     meta = utils.batch_nest_nt(metas)
@@ -646,12 +682,12 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
     loss_sums_and_counts = []
     for i in range(num_codes):
       mask = encoded_name == i
-      loss_sums_and_counts.append((np.sum(loss * mask), np.sum(mask)))
+      loss_sums_and_counts.append((np.sum(loss * mask), np.sum(counts * mask)))
 
-    losses, counts = zip(*loss_sums_and_counts)
+    losses, name_counts = zip(*loss_sums_and_counts)
     to_log['eval_names'] = dict(
         losses=np.array(losses, dtype=np.float32),
-        counts=np.array(counts, dtype=np.uint32),
+        counts=np.array(name_counts, dtype=np.uint32),
     )
 
     if len(allowed_characters) > 1:
@@ -662,9 +698,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None):
         mask = character.value == characters
         name = character.name.lower()
         per_character_loss_sums[name] = np.sum(loss * mask)
-        per_character_loss_counts[name] = np.sum(mask)
+        per_character_loss_counts[name] = np.sum(counts * mask)
 
-      losses, counts = zip(*loss_sums_and_counts)
       to_log['eval_characters'] = dict(
           losses=per_character_loss_sums,
           counts=per_character_loss_counts,

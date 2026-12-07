@@ -611,6 +611,10 @@ class JaxDelayedAgent:
     self.warmup = self._agent.warmup
     self._policy = policy
     self.embed_controller = policy.controller_head.controller_embedding
+    if policy.frame_skip > 1:
+      if batch_steps:
+        raise ValueError('Frame-skipped checkpoints currently use unbatched delayed inference')
+      legacy_controller_compat = False
     if legacy_controller_compat:
       self._agent._prev_controller = self.embed_controller.dummy([batch_size])
 
@@ -682,6 +686,15 @@ class JaxDelayedAgent:
     if forced is not None and self._batch_steps == 0:
       raise ValueError("Forced replay inputs require batched JAX inference")
     game = self.observation_filter.filter(game, needs_reset)
+    if self.policy.frame_skip > 1 and np.any(needs_reset):
+      # A reset can affect just one lane; preserve other lanes' committed actions.
+      queued = [self._output_queue.get() for _ in range(self._output_queue.qsize())]
+      for action in queued:
+        self._output_queue.put(self._map_fn(
+            lambda neutral, previous: np.where(
+                needs_reset.reshape(needs_reset.shape + (1,) * (previous.ndim - needs_reset.ndim)),
+                neutral, previous),
+            self.dummy_sample_outputs, action))
     if self._batch_steps == 0:
       with self.step_profiler:
         sampled_controller = self._agent.step(game, needs_reset)

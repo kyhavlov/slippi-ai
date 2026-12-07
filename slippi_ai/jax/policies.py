@@ -7,6 +7,7 @@ import jax.numpy as jnp
 from flax import nnx
 
 from slippi_ai.jax.controller_heads import (
+    FrameSkipAutoRegressive,
     ControllerHead,
     DistanceOutputs,
     SampleOutputs,
@@ -58,11 +59,18 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
       win_probability: bool = False,
       rngs: nnx.Rngs | None = None,
       win_probability_state: bool = False,
+      frame_skip: int = 1,
   ):
+    if frame_skip < 1 or delay < 0 or delay % frame_skip:
+      raise ValueError('delay must be a nonnegative multiple of positive frame_skip')
+    if frame_skip > 1 and (
+        not isinstance(controller_head, FrameSkipAutoRegressive) or win_probability):
+      raise ValueError('Frameskip imitation requires its autoregressive head without win prediction')
     self.network = network
     self._controller_head = controller_head
 
     self._delay = delay
+    self._frame_skip = frame_skip
     if win_probability:
       self.win_head = win_lib.make_head(
           network.output_size, rngs or nnx.Rngs(0), win_probability_state)
@@ -72,11 +80,23 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     return self._delay
 
   @property
+  def frame_skip(self) -> int:
+    return self._frame_skip
+
+  @property
   def controller_head(self) -> ControllerHead[ControllerType]:
     return self._controller_head
 
   def encode_game(self, game: data.Game) -> data.Game:
     return self.network.encode_game(game)
+
+  def encode_state_action(self, state_action):
+    """Encode raw replay rows before aligning them into decisions."""
+    if self.frame_skip == 1:
+      return self.network.encode(state_action)
+    return state_action._replace(
+        state=self.network.encode_game(state_action.state),
+        action=self.controller_head.controller_embedding.from_state(state_action.action))
 
   def initial_state(self, batch_size: networks.Shape, rngs: tp.Optional[nnx.Rngs] = None) -> RecurrentState:
     if rngs is None:
@@ -98,6 +118,8 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
       initial_state: Batch of initial recurrent states.
       discount: Per-frame discount factor for returns.
     """
+    if self.frame_skip > 1:
+      raise ValueError('Per-frame unroll is unsupported for frame-skipped policies')
     inputs = utils.map_nt(lambda t: t[:-1], frames.state_action)
     outputs, final_state = self.network.unroll(
         inputs, frames.is_resetting[:-1], initial_state)
@@ -129,6 +151,8 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
       frames: data.Frames[S, ControllerType],
       initial_state: RecurrentState,
   ) -> LogitUnrollOutputs[ControllerType]:
+    if self.frame_skip > 1:
+      raise ValueError('Per-frame unroll is unsupported for frame-skipped policies')
     inputs = utils.map_nt(lambda t: t[:-1], frames.state_action)
     outputs, final_state = self.network.unroll(
         inputs, frames.is_resetting[:-1], initial_state)
@@ -154,6 +178,9 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     # actions being [D, U + D - 1]). The final hidden state should be the one
     # preceding timestep U, meaning we compute it from game states [0, U-1]. We
     # will use game state U to bootstrap the value function.
+
+    if self.frame_skip > 1:
+      return self._imitation_block_loss(frames, initial_state)
 
     outcomes = frames.outcome
     action_valid = frames.action_valid
@@ -204,13 +231,48 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     # All metrics and loss should have shape [T, B]
     return loss, metrics, unroll_outputs.final_state
 
+  def _imitation_block_loss(self, frames, initial_state):
+    skip = self.frame_skip
+    state, action, name = frames.state_action
+    total, batch = frames.is_resetting.shape
+    unroll = total - self.delay - skip
+    if unroll <= 0 or unroll % skip:
+      raise ValueError('The game-frame unroll must be a positive multiple of frame_skip')
+
+    # Observe the last row of each block. The previous action block is
+    # already committed by the delay queue when that observation is made.
+    observe = slice(skip - 1, unroll, skip)
+    targets = slice(self.delay + skip, total)
+
+    def blocks(start):
+      return [jax.tree.map(lambda x: x[start+i:start+unroll:skip], action)
+              for i in range(skip)]
+
+    previous = blocks(self.delay)
+    inputs = data.StateAction(
+        state=jax.tree.map(lambda x: x[observe], state), action=previous, name=name[observe])
+    resets = frames.is_resetting[:unroll].reshape(-1, skip, batch).any(axis=1)
+    outputs, final_state = self.network.unroll(inputs, resets, initial_state)
+
+    distances = self.controller_head.distance_outputs(outputs, previous, blocks(targets.start))
+    distances = jax.tree.map(
+        lambda *xs: jnp.stack(xs, axis=1).reshape(unroll, batch).astype(jnp.float32),
+        *(output.distance for output in distances))
+    valid = (jnp.ones((unroll, batch), bool) if isinstance(frames.action_valid, tuple)
+             else frames.action_valid[targets])
+    distances = jax.tree.map(lambda x: jnp.where(valid, x, 0.), distances)
+    loss = jax_utils.add_n(jax.tree.leaves(distances))
+    return loss, dict(loss=loss, controller=types.nt_to_nest(distances),
+                      action_valid=valid.astype(jnp.float32)), final_state
+
   def unroll_with_outputs(
       self,
       frames: data.Frames[S, ControllerType],
       initial_state: RecurrentState,
   ) -> UnrollWithOutputs[S, ControllerType]:
+    if self.frame_skip > 1:
+      raise ValueError('Per-frame unroll is unsupported for frame-skipped policies')
     inputs = utils.map_nt(lambda t: t[:-1], frames.state_action)
-    last_input = utils.map_nt(lambda t: t[-1], frames.state_action)
     outputs, final_state = self.network.unroll(
         inputs, frames.is_resetting[:-1], initial_state)
 
@@ -244,10 +306,18 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
       initial_state: RecurrentState,
       is_resetting: Optional[Array] = None,
       **kwargs,
-  ) -> tp.Tuple[SampleOutputs[ControllerType], RecurrentState]:
+  ) -> tp.Tuple[SampleOutputs[ControllerType] | tuple[SampleOutputs[ControllerType], ...],
+                RecurrentState]:
     if is_resetting is None:
       batch_size = state_action.state.stage.shape[0]
       is_resetting = jnp.zeros([batch_size], dtype=jnp.bool_)
+
+    if self.frame_skip > 1:
+      previous_block = [
+          jax.tree.map(lambda x: x[i], state_action.action) for i in range(self.frame_skip)]
+      output, final_state = self.network.step_with_reset(
+          state_action._replace(action=previous_block), is_resetting, initial_state)
+      return tuple(self.controller_head.sample(rngs, output, previous_block, **kwargs)), final_state
 
     output, final_state = self.network.step_with_reset(
         state_action, is_resetting, initial_state)
@@ -266,7 +336,8 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
       initial_state: RecurrentState,
       **kwargs,
   ) -> Tuple[list[SampleOutputs[ControllerType]], RecurrentState]:
-    # TODO: use scan?
+    if self.frame_skip > 1:
+      raise ValueError('Use the frame-skipped agent to sample consecutive game frames')
     actions = []
     hidden_state = initial_state
     for game in states:
@@ -296,6 +367,7 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
 class PolicyConfig:
   train_value_head: bool = True
   delay: int = 0
+  frame_skip: int = 1
   win_probability: bool = False
   win_probability_state: bool = False
   opponent_pooling: opponent_pooling_lib.OpponentPoolingConfig = (

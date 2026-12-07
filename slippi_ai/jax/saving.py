@@ -54,12 +54,14 @@ def policy_from_configs(
       num_names=max_name,
       network_config=network_config,
       opponent_pooling=policy_config.opponent_pooling,
+      frame_skip=policy_config.frame_skip,
   )
 
   controller_head = controller_heads.construct(
       rngs=rngs,
       input_size=network.output_size,
       embed_controller=embed_controller,
+      frame_skip=policy_config.frame_skip,
       **controller_head_config,
   )
 
@@ -67,6 +69,7 @@ def policy_from_configs(
       network=network,
       controller_head=controller_head,
       delay=policy_config.delay,
+      frame_skip=policy_config.frame_skip,
       win_probability=policy_config.win_probability,
       win_probability_state=policy_config.win_probability_state,
       rngs=rngs,

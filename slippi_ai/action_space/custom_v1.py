@@ -212,6 +212,8 @@ class PolarStickBucketer:
     raw_y = stick_to_raw(stick.y)
     radius = np.sqrt(raw_x**2 + raw_y**2)
     is_origin = radius <= (MIN_NONZERO_RADIUS - 1)
+    # Square-gate inputs can extend beyond the outer radius on diagonals.
+    radius = np.clip(radius, MIN_NONZERO_RADIUS, MAX_RADIUS)
 
     normalized_radius = (np.log(radius + 1e-3) - min_log_radius) / (max_log_radius - min_log_radius)
     nonzero_radius_bucket = np.rint(normalized_radius * (self.n_radius_buckets - 1)).astype(np.uint16)

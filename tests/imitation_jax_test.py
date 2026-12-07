@@ -168,6 +168,14 @@ class ImitationJaxTest(unittest.TestCase):
                  sharded_state[1], ordinary_state[1])
     self.assertEqual(sharded['value']['loss'].shape, (2, 4))
 
+  def test_policy_loss_ignores_padded_targets_in_reporting(self):
+    metrics = dict(loss=np.array([[2., 3.], [4., 0.]]),
+                   action_valid=np.array([[1, 1], [1, 0]]))
+    self.assertEqual(train_policy._mean_loss(metrics, 'action_valid'), 3.)
+    collapsed = dict(loss=np.array([.5, 0.]), action_valid=np.array([.25, 0.]))
+    self.assertEqual(train_policy._mean_loss(collapsed, 'action_valid'), 2.)
+    self.assertEqual(train_policy._mean_loss(dict(loss=metrics['loss']), 'action_valid'), 2.25)
+
   def test_win_metrics_normalize_only_resolved_frames(self):
     player = data.PlayerMeta(np.array([2, 3]), np.array(['a', 'b']), np.array([0, 1]))
     meta = data.ReplayMeta(player, player, player, player, np.array([2, 2]),

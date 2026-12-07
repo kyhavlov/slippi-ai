@@ -75,6 +75,18 @@ class CorpusEpochTest(unittest.TestCase):
     base_report = corpus_epoch.Epoch(db, baseline).report()
     self.assertEqual(report, base_report['characters'])
     self.assertEqual(epoch.shortfalls, base_report['unfilled_windows'])
+    phase_run = dict(run, data=dict(unroll_length=84), policy=dict(delay=18, frame_skip=6))
+    phase_epoch = corpus_epoch.Epoch(db, phase_run)
+    seen = set()
+    for e in range(40):
+      wins = [row for row in phase_epoch.windows(e) if row[3] == 1 and row[5] == 0]
+      offsets = {start % 84 for *_, start, _ in wins}
+      self.assertEqual(len(offsets), 1)
+      seen.update(offsets)
+      self.assertTrue(all(length > 0 and start + length + 24 <= 640
+                          for *_, start, length in wins))
+    self.assertEqual(seen, set(range(6)))
+
     windows = list(epoch.windows())
     self.assertEqual(len(windows), 15)
     self.assertNotIn(test[0], {window[2] for window in windows})

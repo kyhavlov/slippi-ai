@@ -149,33 +149,37 @@ def read_batch(path, batch):
 
 
 
-def action_target_mask(record, port, *, start, length, delay):
-  """Map a policy step at t to the executed action target at t + delay + 1."""
-  if not 0 <= port < 4 or min(start, length, delay) < 0:
+def action_target_mask(record, port, *, start, length, delay, frame_skip=1):
+  """Return the controller labels starting one row after the delayed first observation."""
+  if not 0 <= port < 4 or min(start, length, delay) < 0 or frame_skip < 1:
     raise ValueError('invalid action target window')
   ports = record.column(2).to_numpy()
-  first = start + delay + 1
+  first = start + delay + frame_skip
   bits = ports[first:first + length]
   valid = np.zeros(length, dtype=bool)
   valid[:len(bits)] = (bits & (1 << port)) != 0
   return valid
 
 
-def read_window(path, batch, frames, port, start, length, *, unroll, delay):
+def read_window(path, batch, frames, port, start, length, *, unroll, delay, frame_skip=1):
   """Read an independent policy window, including delayed targets and context.
 
   Return None when this perspective has no supervised input in the window.
   The action bits on padded rows are clear for every port.
   """
-  stop = start + length + delay + 1
+  overlap = delay + frame_skip
+  stop = start + length + overlap
+  if frame_skip < 1 or delay % frame_skip or unroll % frame_skip:
+    raise ValueError('delay and unroll must be multiples of positive frame_skip')
   if not 0 < length <= unroll or stop > frames:
     raise ValueError('Window exceeds its recording')
   record = read_batch(path, batch)
   if record.num_rows != frames:
     raise ValueError(f'Catalog length differs from {path} batch {batch}')
-  if not action_target_mask(record, port, start=start, length=length, delay=delay).any():
+  if not action_target_mask(
+      record, port, start=start, length=length, delay=delay, frame_skip=frame_skip).any():
     return None
-  size = unroll + delay + 1
+  size = unroll + overlap
   if length == unroll:
     return record.slice(start, size)
   indices = np.minimum(np.arange(start, start + size), stop - 1)

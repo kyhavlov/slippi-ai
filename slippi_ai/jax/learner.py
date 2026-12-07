@@ -15,7 +15,6 @@ from slippi_ai.jax.policies import Policy
 from slippi_ai.jax.networks import RecurrentState
 from slippi_ai.jax import value_function as vf_lib
 from slippi_ai.jax import jax_utils, optimizers
-from slippi_ai.jax.jax_utils import swap_axes
 from slippi_ai.jax.policy_learner import (
     LRDecayConfig, LearnerConfig as PolicyLearnerConfig,
     jit_method, Metrics, policy_loss_fn,
@@ -109,10 +108,12 @@ class Learner(nnx.Module):
           mesh=mesh,
       )
 
+      value_loss = functools.partial(
+          value_loss_fn, delay=policy.delay + policy.frame_skip - 1)
       self.sharded_train_value_function = jax_utils.data_parallel_train(
           module=self.value_function,
           optimizer=self.value_optimizer,
-          loss_fn=functools.partial(value_loss_fn, delay=policy.delay),
+          loss_fn=value_loss,
           mesh=mesh,
           explicit_pmean=config.explicit_pmean,
           smap_optimizer=config.smap_optimizer,
@@ -121,7 +122,7 @@ class Learner(nnx.Module):
 
       self.sharded_run_value_function = jax_utils.shard_map_loss_fn(
           module=self.value_function,
-          loss_fn=functools.partial(value_loss_fn, delay=policy.delay),
+          loss_fn=value_loss,
           mesh=mesh,
       )
 
@@ -169,33 +170,24 @@ class Learner(nnx.Module):
       train: bool = True,
   ) -> tuple[Array, Metrics, RecurrentState]:
     """Single training/eval step for value function only."""
-    # Switch axes to time-major
-    tm_frames: Frames = jax.tree.map(swap_axes, bm_frames)
-
-    # Define loss function for value function
-    def value_loss_fn(value_function: vf_lib.ValueFunction):
-      delay = self.policy._delay
-      # Value function sees non-delayed actions
-      value_frames = jax.tree.map(
-          lambda t: t[:t.shape[0] - delay] if delay > 0 else t, tm_frames)
-      value_outputs, value_final_states = value_function.loss(
-          value_frames, initial_states, self.discount)
-      return jnp.mean(value_outputs.loss), (value_outputs.metrics, value_final_states)
+    def loss_fn(value_function):
+      loss, metrics, final_states = value_loss_fn(
+          value_function, bm_frames, initial_states, self.discount,
+          delay=self.policy.delay + self.policy.frame_skip - 1)
+      return jnp.mean(loss), (metrics, final_states)
 
     if train:
       # Compute gradients for value function
-      (loss, (tm_metrics, final_states)), value_grads = nnx.value_and_grad(
-          value_loss_fn, has_aux=True)(self.value_function)
+      (loss, (metrics, final_states)), value_grads = nnx.value_and_grad(
+          loss_fn, has_aux=True)(self.value_function)
 
       # Apply gradients
       self.value_optimizer.update(self.value_function, value_grads)
     else:
       # Just compute forward pass without gradients
-      loss, (tm_metrics, final_states) = value_loss_fn(self.value_function)
+      loss, (metrics, final_states) = loss_fn(self.value_function)
 
-    bm_metrics = jax.tree.map(swap_axes, tm_metrics)
-
-    return loss, bm_metrics, final_states
+    return loss, metrics, final_states
 
   def _step(
       self,

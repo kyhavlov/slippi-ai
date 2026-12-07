@@ -111,7 +111,7 @@ def game_split(game_id, seed, test_ratio):
   return score < test_ratio * (1 << 64)
 
 
-def index_pools(db, dataset, config, unroll, delay, test):
+def index_pools(db, dataset, config, unroll, delay, test, frame_skip=1):
   """Index the train or holdout partition without opening frame shards."""
   roster = {melee.Character[name.upper()].value: name for name in dataset['allowed_characters']}
   if not roster or len(roster) != len(dataset['allowed_characters']):
@@ -150,7 +150,7 @@ def index_pools(db, dataset, config, unroll, delay, test):
     situation = category in config.hand_picked_scenarios
     if situation and origin != 'human':
       raise ValueError(f'{category} is not a hand-picked human scenario')
-    stop -= delay + 1
+    stop -= delay + frame_skip
     if stop <= start:
       continue
     players = json.loads(players)
@@ -228,10 +228,14 @@ class Epoch:
     if not self.unroll:
       raise ValueError('unroll_length must be positive')
     delay = nonnegative_int(run['policy']['delay'], 'policy.delay')
+    frame_skip = nonnegative_int(run['policy'].get('frame_skip', 1), 'policy.frame_skip')
+    if not frame_skip or delay % frame_skip or self.unroll % frame_skip:
+      raise ValueError('delay and unroll_length must be multiples of positive frame_skip')
     self.seed = dataset['seed']
+    self.frame_skip = frame_skip
     categories = {row[0] for row in db.execute('SELECT name FROM categories')}
     config = SamplingConfig.from_dict(run['sampling'], categories - {'full_game'})
-    roster, pools, weights = index_pools(db, dataset, config, self.unroll, delay, test)
+    roster, pools, weights = index_pools(db, dataset, config, self.unroll, delay, test, frame_skip)
     ratio = dataset['test_ratio']
     scale = ratio / (1 - ratio) if test else 1.
     if test:
@@ -289,7 +293,7 @@ class Epoch:
     for (character, category), pools in self.pools.items():
       yield (character, category), [(p, *p.indices(rng)) for p in pools.values()]
 
-  def windows(self, epoch=0):
+  def windows(self, epoch=0, offset=0):
     """Yield character, category, game, recording, event, port, start and length."""
     # Scheduling is mixed across cells while keeping each cell's epoch budget.
     scheduled = [(key, p, rows, offsets) for key, groups in self.selections(epoch)
@@ -300,13 +304,30 @@ class Epoch:
     order = np.repeat(np.arange(len(scheduled), dtype=np.uint16),
                       [len(rows) for _, _, rows, _ in scheduled])
     rng.shuffle(order)
+    phases = None
+    if self.frame_skip > 1:
+      phase_rng = np.random.default_rng([self.seed, epoch, 2])
+      phases = []
+      for _, pool, _, _ in scheduled:
+        start, stop, count = pool.rows[:, -3:].T
+        # Keep one phase per replay perspective, including a partial final window.
+        tail = stop - start - (count - 1) * self.unroll
+        phases.append(phase_rng.integers(np.minimum(self.frame_skip, tail)))
     next_row = [0] * len(scheduled)
-    for stream in order:
+    if offset:
+      # Recover the position within each pool without iterating past individual windows.
+      counts = np.zeros(len(scheduled), dtype=np.int64)
+      for i in range(0, offset, 1_000_000):
+        counts += np.bincount(order[i:min(i + 1_000_000, offset)], minlength=len(scheduled))
+      next_row = counts.tolist()
+    for stream in order[offset:]:
       (_, category), pool, rows, windows = scheduled[stream]
       i = next_row[stream]
       next_row[stream] += 1
       game, recording, event, port, character, start, stop, _ = pool.rows[rows[i]]
       start += windows[i] * self.unroll
+      if phases is not None:
+        start += phases[stream][rows[i]]
       yield (self.roster[character], category, int(game), int(recording), int(event),
              int(port), int(start), int(min(self.unroll, stop - start)))
 

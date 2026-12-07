@@ -1,5 +1,7 @@
 import abc
 import copy
+import logging
+import operator
 import typing as tp
 
 import jax
@@ -14,10 +16,11 @@ from slippi_ai.policy_types import (
 )
 from slippi_ai import policy_types
 
-from slippi_ai.jax import embed, jax_utils
+from slippi_ai.jax import embed, jax_utils, networks
 from slippi_ai.types import Controller
 
 Array = jax.Array
+T = tp.TypeVar('T')
 
 
 class ControllerHead(nnx.Module, policy_types.ControllerHead[ControllerType]):
@@ -299,12 +302,256 @@ class AutoRegressive(ControllerHead[ControllerType]):
 
     return self.embed_controller.unflatten(iter(logits))
 
+NetworkState = tuple[Array, networks.RecurrentState]
+
+class FrameSkipAutoRegressiveEncoder(nnx.Module):
+
+  def __init__(
+      self,
+      rngs: nnx.Rngs,
+      input_size: int,
+      network_config: dict,
+  ):
+    self.network = networks.construct_network(rngs, input_size, **network_config)
+
+  def __call__(self, inputs: Array) -> NetworkState:
+    batch_shape = inputs.shape[:-1]
+    state = self.network.initial_state(batch_shape, rngs=nnx.Rngs(0))
+    state = networks.cast_floating_tree(state, inputs.dtype)
+    return self.network.step(inputs, state)
+
+class FrameSkipAutoRegressiveComponent(nnx.Module):
+
+  def __init__(
+      self,
+      rngs: nnx.Rngs,
+      embedder: embed.Embedding,
+      network_config: dict,
+  ):
+    self.embedder = embedder
+
+    self.network = networks.construct_network(rngs, embedder.size, **network_config)
+    self.encoder = nnx.Linear(
+        self.network.output_size + embedder.size, embedder.distribution_size(),
+        rngs=rngs)
+
+  def sample(
+      self,
+      rng: jax.Array,
+      residual: NetworkState,
+      prev_raw: Array,
+      **kwargs,
+  ) -> tp.Tuple[NetworkState, SampleOutputs]:
+    output, state = residual
+    # Directly connect from the same component at time t-1
+    prev_embedding = self.embedder(prev_raw).astype(output.dtype)
+    input_ = jnp.concatenate([output, prev_embedding], axis=-1)
+    # Project down to the size desired by the component
+    logits = self.encoder(input_)
+    # Sample the component
+    sample = self.embedder.sample(rng, logits, **kwargs)
+    # Condition future components on the current sample
+    sample_embedding = self.embedder(sample).astype(output.dtype)
+    residual = self.network.step(sample_embedding, state)
+    return residual, SampleOutputs(controller_state=sample, logits=logits)
+
+  def distance(
+      self,
+      residual: NetworkState,
+      prev_raw: Array,
+      target_raw: Array,
+  ) -> tp.Tuple[NetworkState, DistanceOutputs]:
+    output, state = residual
+    # Directly connect from the same component at time t-1
+    prev_embedding = self.embedder(prev_raw).astype(output.dtype)
+    input_ = jnp.concatenate([output, prev_embedding], axis=-1)
+    # Project down to the size desired by the component
+    logits = self.encoder(input_)
+    # Compute the distance between prediction and target
+    distance = self.embedder.distance(logits, target_raw)
+    # Auto-regress using the target (aka teacher forcing)
+    target_embedding = self.embedder(target_raw).astype(output.dtype)
+    residual = self.network.step(target_embedding, state)
+    return residual, DistanceOutputs(distance=distance, logits=logits)
+
+
+class FrameSkipAutoRegressive(ControllerHead[ControllerType]):
+  """Samples components sequentially conditioned on past samples."""
+
+  @classmethod
+  def default_config(cls):
+    network_config = networks.default_config()
+    del network_config['embed']  # no embed module
+    network_config['name'] = 'lstm'
+
+    return dict(
+        component=network_config,
+        shared=True,
+    )
+
+  def __init__(
+      self,
+      rngs: nnx.Rngs,
+      input_size: int,
+      frame_skip: int,
+      embed_controller: embed.Embedding[Controller, ControllerType],
+      component: dict,
+      remat: bool = False,
+      shared: bool = True,
+  ):
+    self.embed_controller = embed_controller
+    self.encoder = FrameSkipAutoRegressiveEncoder(rngs, input_size, component)
+    self.embed_struct = self.embed_controller.map(lambda e: e)
+    self.embed_flat = list(self.embed_controller.flatten(self.embed_struct))
+
+    # Remat used to be part of the config, but it should instead be set at
+    # runtime (i.e. post-initialization).
+    if remat:
+      logging.warning('Setting remat in the AutoRegressiveControllerHead config is deprecated, ignoring.')
+    self.remat = False
+
+    def build_res_blocks():
+      return nnx.List([
+          FrameSkipAutoRegressiveComponent(
+              rngs, e,
+              network_config=component)
+          for e in self.embed_flat
+      ])
+
+    if not shared:
+      if frame_skip != 1:
+        raise NotImplementedError('Non-shared autoregressive controller heads are no longer supported.')
+      # With frame_skip == 1 shared and non-shared heads are identical.
+      logging.warning('shared=False is deprecated for autoregressive controller heads.')
+
+    # Store as a list for compatibility with old checkpoints.
+    res_blocks = [build_res_blocks()]
+    self.res_blocks = nnx.List(res_blocks)
+
+  @property
+  def controller_embedding(self) -> embed.Embedding[Controller, ControllerType]:
+    return self.embed_controller
+
+  def sample(
+      self,
+      rngs: nnx.Rngs | nnx.RngStream,
+      inputs: Array,
+      prev_controller_state: list[ControllerType],
+      temperature: tp.Optional[float] = None,
+  ) -> list[SampleOutputs[ControllerType]]:
+    residual = self.encoder(inputs)
+
+    def single_action_sample(
+        res_blocks: tp.Iterable[FrameSkipAutoRegressiveComponent],
+        rngs: nnx.Rngs | nnx.RngStream,
+        prev_controller: ControllerType,
+        residual: NetworkState,
+    ):
+      prev_controller_flat = list(self.embed_controller.flatten(prev_controller))
+      component_outputs: list[SampleOutputs] = []
+      for res_block, prev in zip(res_blocks, prev_controller_flat):
+        residual, sample = res_block.sample(rngs(), residual, prev, temperature=temperature)
+        component_outputs.append(sample)
+
+      samples, logits = zip(*component_outputs)
+      return SampleOutputs(
+          controller_state=self.embed_controller.unflatten(iter(samples)),
+          logits=self.embed_controller.unflatten(iter(logits)),
+      ), residual
+
+    # A python loop rather than nnx.scan, so that each frame's sampling is
+    # traced separately; ONNX export relies on this to give every frame its
+    # own noise. Slicing the forked rngs gives the same keys as scanning over
+    # them would.
+    rngs_graphdef, rngs_state = nnx.split(
+        rngs.fork(split=len(prev_controller_state)))
+
+    outputs: list[SampleOutputs[ControllerType]] = []
+    for i, prev_controller in enumerate(prev_controller_state):
+      frame_rngs = nnx.merge(
+          rngs_graphdef, jax.tree.map(operator.itemgetter(i), rngs_state))
+      output, residual = single_action_sample(
+          self.res_blocks[0], frame_rngs, prev_controller, residual)
+      outputs.append(output)
+
+    return outputs
+
+  def _distance_outputs(
+      self,
+      inputs: Array,
+      prev_controller_state: list[ControllerType],
+      target_controller_state: list[ControllerType],
+      output_fn: tp.Callable[[DistanceOutputs[ControllerType]], T],
+  ) -> list[T]:
+    if self.remat:
+      residual = jax.remat(self.encoder)(inputs)
+    else:
+      residual = self.encoder(inputs)
+
+    stack = lambda *xs: jnp.stack(xs, axis=0)
+    stacked_prev_controller_state = jax.tree.map(stack, *prev_controller_state)
+    stacked_target_controller_state = jax.tree.map(stack, *target_controller_state)
+
+    def single_action_distance(
+        res_blocks: tp.Iterable[FrameSkipAutoRegressiveComponent],
+        prev_controller: ControllerType,
+        target_controller: ControllerType,
+        residual: NetworkState,
+    ):
+      prev_controller_flat = list(self.embed_controller.flatten(prev_controller))
+      target_controller_flat = list(self.embed_controller.flatten(target_controller))
+
+      component_distances: list[DistanceOutputs] = []
+      for res_block, prev, target in zip(
+          res_blocks, prev_controller_flat, target_controller_flat):
+        residual, distance = res_block.distance(residual, prev, target)
+        component_distances.append(distance)
+
+      distances, logits = zip(*component_distances)
+      distance_outputs = DistanceOutputs(
+          distance=self.embed_controller.unflatten(iter(distances)),
+          logits=self.embed_controller.unflatten(iter(logits)),
+      )
+      return output_fn(distance_outputs), residual
+
+    if self.remat:
+      single_action_distance = nnx.remat(single_action_distance)
+
+    stacked_outputs, _ = nnx.scan(
+        single_action_distance,
+        in_axes=(None, 0, 0, nnx.Carry), out_axes=(0, nnx.Carry))(
+        self.res_blocks[0], stacked_prev_controller_state,
+        stacked_target_controller_state, residual)
+
+    return [jax.tree.map(lambda x: x[i], stacked_outputs)
+            for i in range(len(prev_controller_state))]
+
+  def distance_outputs(
+      self,
+      inputs: Array,
+      prev_controller_state: list[ControllerType],
+      target_controller_state: list[ControllerType],
+  ) -> list[DistanceOutputs[ControllerType]]:
+    return self._distance_outputs(inputs, prev_controller_state, target_controller_state, lambda do: do)
+
+  def distance(
+      self,
+      inputs: Array,
+      prev_controller_state: list[ControllerType],
+      target_controller_state: list[ControllerType],
+  ) -> list[Array]:
+    return self._distance_outputs(
+        inputs, prev_controller_state, target_controller_state,
+        lambda do: jax_utils.add_n(self.controller_embedding.flatten(do.distance)))
+
+
 CONSTRUCTORS: dict[str, type[ControllerHead]] = dict(
     independent=Independent,
     autoregressive=AutoRegressive,
 )
 
 DEFAULT_CONFIG: dict[str, tp.Any] = dict({k: c.default_config() for k, c in CONSTRUCTORS.items()})
+DEFAULT_CONFIG['autoregressive'].update(FrameSkipAutoRegressive.default_config())
 DEFAULT_CONFIG.update(name='independent')
 
 def default_config() -> dict:
@@ -315,6 +562,7 @@ def construct(
     input_size: int,
     embed_controller: embed.Embedding[Controller, ControllerType],
     name: str,
+    frame_skip: int = 1,
     **config,
 ) -> ControllerHead[ControllerType]:
   """Construct a controller head from config.
@@ -329,11 +577,15 @@ def construct(
   Returns:
     Constructed controller head.
   """
-  ch_type = CONSTRUCTORS[name]
-  kwargs = dict(
-      config[name],
-      rngs=rngs,
-      input_size=input_size,
-      embed_controller=embed_controller,
-  )
-  return ch_type.construct(**kwargs)
+  options = dict(config[name])
+  if name == 'autoregressive':
+    if frame_skip > 1:
+      options.pop('residual_size', None)
+      options.pop('component_depth', None)
+      return FrameSkipAutoRegressive(
+          rngs, input_size, frame_skip, embed_controller, **options)
+    # Existing launches and checkpoints use this name for the residual head.
+    options.pop('component', None)
+    options.pop('shared', None)
+  return CONSTRUCTORS[name].construct(
+      rngs=rngs, input_size=input_size, embed_controller=embed_controller, **options)

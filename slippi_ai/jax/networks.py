@@ -582,8 +582,14 @@ class ResBlock(nnx.Module):
       residual_size: int,
       hidden_size: Optional[int] = None,
       activation: Callable[[Array], Array] = nnx.relu,
+      layer_norm: str = 'tensorflow',
   ):
-    self.layernorm = LayerNorm(residual_size, rngs=rngs)
+    if layer_norm == 'nnx':
+      self.layernorm = nnx.LayerNorm(residual_size, rngs=rngs)
+    elif layer_norm == 'tensorflow':
+      self.layernorm = LayerNorm(residual_size, rngs=rngs)
+    else:
+      raise ValueError(f'Unknown layer norm type: {layer_norm}')
     self.linear1 = nnx.Linear(residual_size, hidden_size or residual_size, rngs=rngs)
     self.activation = activation
     # Initialize the output projection to zero so resnet starts as identity
@@ -615,6 +621,8 @@ class TransformerLike(Sequential, BuildableNetwork[Array, Array]):
         ffw_multiplier=4,
         recurrent_layer='lstm',
         activation='gelu',
+        gelu_approximate=False,
+        layer_norm='tensorflow',
     )
 
   def __init__(
@@ -627,6 +635,8 @@ class TransformerLike(Sequential, BuildableNetwork[Array, Array]):
       recurrent_layer: str,
       activation: str,
       remat: bool = False,
+      gelu_approximate: bool = False,
+      layer_norm: str = 'tensorflow',
   ):
     self._hidden_size = hidden_size
     self._num_layers = num_layers
@@ -637,12 +647,9 @@ class TransformerLike(Sequential, BuildableNetwork[Array, Array]):
         gru=GRU,
     )[recurrent_layer]
 
-    def gelu_exact(x):
-      return nnx.gelu(x, approximate=False)
-
     activation_fn = dict(
         relu=nnx.relu,
-        gelu=gelu_exact,
+        gelu=lambda x: nnx.gelu(x, approximate=gelu_approximate),
         tanh=nnx.tanh,
     )[activation]
 
@@ -659,7 +666,7 @@ class TransformerLike(Sequential, BuildableNetwork[Array, Array]):
 
       ffw_layer = ResBlock(
           rngs, hidden_size, hidden_size * ffw_multiplier,
-          activation=activation_fn)
+          activation=activation_fn, layer_norm=layer_norm)
       layers.append(FFWWrapper(ffw_layer, output_size=hidden_size))
 
     if remat:
@@ -773,6 +780,7 @@ class EmbedModule(abc.ABC, tp.Generic[Action]):
 class Embeddings(tp.NamedTuple, tp.Generic[Action]):
   config: embed_lib.EmbedConfig[Action]
   num_names: int
+  frame_skip: int
   embed_game: embed_lib.Embedding[Game, Game]
   embed_action: embed_lib.Embedding[Controller, Action]
   embed_state_action: embed_lib.Embedding[StateAction[tp.Any, Controller], StateAction[tp.Any, Action]]
@@ -784,6 +792,7 @@ class Embeddings(tp.NamedTuple, tp.Generic[Action]):
     num_names: int,
     rngs: nnx.Rngs | None = None,
     embed_action: tp.Optional[embed_lib.Embedding[Controller, Action]] = None,
+    frame_skip: int = 1,
   ) -> tp.Self:
     embed_game = config.make_game_embedding(rngs=rngs)
     embed_action = config.make_controller_embedding() if embed_action is None else embed_action
@@ -791,10 +800,12 @@ class Embeddings(tp.NamedTuple, tp.Generic[Action]):
         embed_game=embed_game,
         embed_action=embed_action,
         num_names=num_names,
+        frame_skip=frame_skip,
     )
     return cls(
         config=config,
         num_names=num_names,
+        frame_skip=frame_skip,
         embed_game=embed_game,
         embed_action=embed_action,
         embed_state_action=embed_state_action,
@@ -840,6 +851,8 @@ def _collect_embedding_modules(embedding: embed_lib.Embedding) -> list[nnx.Modul
   if isinstance(embedding, embed_lib.StructEmbedding):
     for _, child in embedding.embedding:
       modules.extend(_collect_embedding_modules(child))
+  elif isinstance(embedding, embed_lib.ListEmbedding):
+    modules.extend(_collect_embedding_modules(embedding.item_embedding))
   elif isinstance(embedding, embed_lib.CompoundEmbedding):
     modules.extend(_collect_embedding_modules(embedding._embed_mid))
   elif isinstance(embedding, embed_lib.MLPWrapper):
@@ -955,7 +968,10 @@ class ControllerRNN(nnx.Module, tp.Generic[Action]):
     self._cells = nnx.List(cells)
 
   def __call__(self, controller: Action) -> Array:
-    input_flat: list[Array] = list(self._embed_controller.flatten(controller))
+    return self.unroll([controller])
+
+  def unroll(self, controllers: list[Action]) -> Array:
+    input_flat: list[Array] = list(self._embed_controller.flatten(controllers[0]))
     input_shape = input_flat[0].shape + (self._embed_flat[0].size,)
 
     # TODO: pass rngs properly? maybe reuse from __init__?
@@ -963,10 +979,11 @@ class ControllerRNN(nnx.Module, tp.Generic[Action]):
     dtype = jax_utils.module_dtype(self)
     hidden_state = cast_floating_tree(hidden_state, dtype)
 
-    for cell, embed, component in zip(
-        self._cells, self._embed_flat,
-        self._embed_controller.flatten(controller)):
-      hidden_state, output = cell(hidden_state, embed(component).astype(dtype))
+    for controller in controllers:
+      for cell, embed, component in zip(
+          self._cells, self._embed_flat,
+          self._embed_controller.flatten(controller)):
+        hidden_state, output = cell(hidden_state, embed(component).astype(dtype))
 
     return output  # type: ignore
 
@@ -1146,6 +1163,7 @@ class EnhancedEmbedModule(nnx.Module, EmbedModule[Action]):
     self._embed_game = embeddings.embed_game
     self._embed_controller = embeddings.embed_action
     self._embed_state_action = embeddings.embed_state_action
+    self._frame_skip = embeddings.frame_skip
 
     # Embed all items using the same Linear layer
     self._item_embedding = embeddings.config.make_item_embedding()
@@ -1283,10 +1301,11 @@ class EnhancedEmbedModule(nnx.Module, EmbedModule[Action]):
 
     parts.append(tp.cast(Array, default_state_action_embed.name))
 
+    actions = [state_action.action] if self._frame_skip == 1 else state_action.action
     if self._use_controller_rnn:
-      parts.append(self._controller_rnn(state_action.action))
+      parts.append(self._controller_rnn.unroll(actions))
     else:
-      parts.append(self._embed_controller(state_action.action))
+      parts.extend(map(self._embed_controller, actions))
 
     return jnp.concatenate(parts, axis=-1)
 
@@ -1349,12 +1368,14 @@ def build_embed_module(
     embed_config: embed_lib.EmbedConfig[Action],
     num_names: int,
     embed_action: tp.Optional[embed_lib.Embedding[Controller, Action]] = None,
+    frame_skip: int = 1,
 ):
   embeddings = Embeddings.init(
       config=embed_config,
       num_names=num_names,
       rngs=rngs,
       embed_action=embed_action,
+      frame_skip=frame_skip,
   )
 
   name = config['name']
@@ -1381,6 +1402,7 @@ def build_embed_network(
     network_config: dict,
     opponent_pooling: tp.Optional[opponent_pooling_lib.OpponentPoolingConfig] = None,
     embed_action: tp.Optional[embed_lib.Embedding[Controller, Action]] = None,
+    frame_skip: int = 1,
 ) -> StateActionNetwork[Action]:
   """Build a SimpleEmbedNetwork from config.
 
@@ -1402,6 +1424,7 @@ def build_embed_network(
       embed_config=embed_config,
       num_names=num_names,
       embed_action=embed_action,
+      frame_skip=frame_skip,
   )
 
   input_size = embed_module.output_size

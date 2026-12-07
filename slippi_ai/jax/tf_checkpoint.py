@@ -12,7 +12,7 @@ from flax import nnx
 import tree
 
 from slippi_ai.flag_utils import dataclass_from_dict
-from slippi_ai.jax import controller_heads, embed, jax_utils, networks, policies
+from slippi_ai.jax import embed, jax_utils, networks, policies, saving
 
 
 ArrayTree = dict[str | int, tp.Any]
@@ -232,25 +232,12 @@ def policy_from_tf_config(
   embed_config = dataclass_from_dict(embed.EmbedConfig, config['embed'])
   policy_config = dataclass_from_dict(policies.PolicyConfig, config['policy'])
 
-  network = networks.build_embed_network(
-      rngs=rngs,
-      embed_config=embed_config,
-      num_names=config['max_names'],
+  return saving.policy_from_configs(
       network_config=config['network'],
-      opponent_pooling=policy_config.opponent_pooling,
-  )
-  controller_head = controller_heads.construct(
-      rngs=rngs,
-      input_size=network.output_size,
-      embed_controller=embed_config.controller.make_embedding(),
-      **config['controller_head'],
-  )
-  return policies.Policy(
-      network=network,
-      controller_head=controller_head,
-      delay=policy_config.delay,
-      win_probability=policy_config.win_probability,
-      win_probability_state=policy_config.win_probability_state,
+      controller_head_config=config['controller_head'],
+      embed_config=embed_config,
+      policy_config=policy_config,
+      max_name=config['max_names'],
       rngs=rngs,
   )
 

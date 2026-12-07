@@ -568,8 +568,11 @@ class TrajectoryManager:
       game_filter: Optional[Callable[[Game], bool]] = None,
       observation_config: Optional[observations.ObservationConfig] = None,
       require_action_targets: bool = True,
+      random_offset: int = 0,
   ):
     self.source = source
+    self.random_offset = random_offset
+    self.first_game = True
     self.require_action_targets = require_action_targets
     self.compressed = compressed
     self.unroll_length = unroll_length
@@ -629,6 +632,12 @@ class TrajectoryManager:
       break
     self.game = game
     self.frame = 0
+    if self.random_offset:
+      available = game_len(game) - self.unroll_length + 1
+      # Stagger the first chunks, then vary the decision phase once per replay.
+      choices = available if self.first_game else min(self.random_offset, available)
+      self.frame = random.randrange(choices)
+      self.first_game = False
     self.info = info
 
   def grab_chunk(self) -> Chunk:
@@ -704,6 +713,7 @@ class DataSource:
       replay_queue: Optional[queue.Queue] = None,
       observation_config: Optional[observations.ObservationConfig] = None,
       require_action_targets: bool = True,
+      random_offset: int = 0,
   ):
     self.replays = replays
     self.batch_size = batch_size
@@ -737,7 +747,8 @@ class DataSource:
             compressed=compressed,
             game_filter=self.is_allowed,
             observation_config=observation_config,
-            require_action_targets=require_action_targets)
+            require_action_targets=require_action_targets,
+            random_offset=random_offset)
         for _ in range(batch_size)]
 
     self.allowed_characters = _charset(allowed_characters)
@@ -1026,7 +1037,7 @@ def make_source(
 def build_sources(
     dataset_config, train_data_config, test_data_config, max_names,
     extra_frames, observation_config, name_map=None, name_whitelist='',
-    require_action_targets=True,
+    require_action_targets=True, random_offset=0,
 ):
   train, test = train_test_split(dataset_config)
   if not test:
@@ -1035,7 +1046,8 @@ def build_sources(
     name_map = nametags.create_name_map(
         (info.main_player_name for info in train), max_names, name_whitelist)
   kwargs = dict(name_map=name_map, extra_frames=extra_frames,
-                observation_config=observation_config, require_action_targets=require_action_targets)
+                observation_config=observation_config, require_action_targets=require_action_targets,
+                random_offset=random_offset)
   train_source = make_source(replays=train, **dataclasses.asdict(train_data_config), **kwargs)
   try:
     test_source = make_source(replays=test, **dataclasses.asdict(test_data_config), **kwargs)

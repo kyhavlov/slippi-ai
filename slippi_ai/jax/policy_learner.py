@@ -88,6 +88,9 @@ def _policy_loss_fn(
   tm_frames: Frames = jax.tree.map(swap_axes, frames)
   tm_loss, tm_metrics, final_states = policy.imitation_loss(
       tm_frames, initial_states, win_loss_weight, win_trunk_gradient_scale)
+  if policy.frame_skip > 1:
+    # Normalize by real controller targets, including partial action blocks.
+    tm_loss = tm_loss * (tm_loss.size / jnp.maximum(tm_metrics['action_valid'].sum(), 1))
   bm_loss = jnp.mean(tm_loss, axis=0)
   bm_metrics = jax.tree.map(swap_axes, tm_metrics)
   return bm_loss, bm_metrics, final_states

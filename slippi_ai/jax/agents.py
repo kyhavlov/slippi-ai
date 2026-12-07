@@ -1,4 +1,6 @@
+from collections import deque
 import enum
+import functools
 import typing as tp
 
 import jax
@@ -8,9 +10,10 @@ from flax import nnx
 
 from slippi_ai import utils, data, agents
 from slippi_ai.types import Game, S
+from slippi_ai.controller_lib import neutral_controller
 from slippi_ai.data import StateAction
 from slippi_ai.policy_types import Platform, SampleOutputs, ControllerType
-from slippi_ai.jax import policies, jax_utils
+from slippi_ai.jax import networks, policies, jax_utils
 
 class DType(enum.Enum):
   FP32 = 'float32'
@@ -58,6 +61,16 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     # to call `decode` on the action before sending it to Dolphin.
     default_controller = self._policy.controller_head.dummy_controller([batch_size])
     self._prev_controller = default_controller
+    if policy.frame_skip > 1:
+      neutral = policy.controller_head.controller_embedding.from_state(
+          neutral_controller((batch_size,)))
+      self._neutral_output = policy.controller_head.dummy_sample_outputs((batch_size,))._replace(
+          controller_state=neutral)
+      self._neutral_block = jax.tree.map(
+          lambda x: jnp.broadcast_to(x, (policy.frame_skip, *x.shape)), neutral)
+      self._prev_controller = self._neutral_block
+      self._pending_actions = deque()
+      self._pending_reset = np.zeros(batch_size, bool)
 
     if rngs is None:
       rngs = nnx.Rngs(seed)
@@ -70,7 +83,7 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
         name_code: jax.Array,
         prev_action: ControllerType,
         prev_state: policies.RecurrentState,
-    ) -> tuple[SampleOutputs[ControllerType], policies.RecurrentState]:
+    ):
       # Note: sample outputs are discretized by the controller_head.
       game, needs_reset, *forced = state_and_reset
       if len(forced) == 4:
@@ -90,6 +103,9 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
         output = output._replace(controller_state=jax.tree.map(
             lambda chosen, recorded: jnp.where(mask, recorded, chosen),
             output.controller_state, controller))
+      if policy.frame_skip > 1:
+        block = jax.tree.map(lambda *xs: jnp.stack(xs), *(x.controller_state for x in output))
+        return (output, block), hidden
       return output, hidden
 
     if isinstance(dtype, str):
@@ -99,7 +115,7 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     if dtype is not DType.FP32:
       sample = jax_utils.with_compute_dtype(sample, dtype.dtype)
 
-    self._sample = jax_utils.cached_partial(sample, policy, rngs)
+    self._sample = functools.partial(sample, policy, rngs)
 
     if functionalize:
       self._jitted_sample = jax_utils.cached_functional_jit(
@@ -200,7 +216,12 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     """Warm up the agent by running a dummy step."""
     game = self._policy.network.dummy((self._batch_size,)).state
     needs_reset = np.full([self._batch_size], False)
-    self.step(game, needs_reset)
+    if self._policy.frame_skip == 1:
+      self.step(game, needs_reset)
+      return
+    hidden = self.hidden_state()
+    jax.block_until_ready(self._policy_step(game, needs_reset))
+    self._hidden_state = hidden
 
   def dummy_sample_outputs(self, shape: tp.Sequence[int]) -> SampleOutputs[ControllerType]:
     outputs = self._policy.controller_head.dummy_sample_outputs(shape)
@@ -222,21 +243,41 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       needs_reset: agents.BoolArray,
   ) -> SampleOutputs[ControllerType]:
     """Sample an action and leave the output tree on device."""
+    if self._policy.frame_skip == 1:
+      output = self._policy_step(game, needs_reset)
+      self._prev_controller = output.controller_state
+      return output
+
+    self._pending_reset |= needs_reset
+    if not self._pending_actions:
+      if self._pending_reset.any():
+        self._prev_controller = jax.tree.map(
+            lambda neutral, previous: jax_utils.where(
+                self._pending_reset[None, :], neutral, previous),
+            self._neutral_block, self._prev_controller)
+      outputs, self._prev_controller = self._policy_step(game, self._pending_reset.copy())
+      self._pending_actions.extend(outputs)
+      self._pending_reset.fill(False)
+
+    output = self._pending_actions.popleft()
+    if self._pending_reset.any():
+      neutral = jax_utils.cast_floats_to_dtype(self._neutral_output, self._dtype.dtype)
+      output = networks.where_pytree(self._pending_reset, neutral, output)
+    return output
+
+  def _policy_step(self, game, needs_reset):
     game = self._policy.network.encode_game(game)
-    # Keep hidden state and prev_controller on device.
     sample_fn = self._jitted_sample if self._compile else self._sample
-    sample_outputs, self._hidden_state = sample_fn(
+    outputs, self._hidden_state = sample_fn(
         (game, needs_reset), self._name_code, self._prev_controller, self._hidden_state)
-
-    # Use donate_argnums?
-    self._prev_controller = sample_outputs.controller_state
-
-    return sample_outputs
+    return outputs
 
   def multi_step(
       self,
       states: list[tuple[Game, agents.BoolArray]],
   ) -> list[SampleOutputs[ControllerType]]:
+    if self._policy.frame_skip > 1:
+      return [self.step(game, reset) for game, reset in states]
     states_and_resets = [
         (self._policy.network.encode_game(game), needs_reset)
         for game, needs_reset in states
@@ -249,6 +290,8 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       states_and_resets: tuple[Game, agents.BoolArray],
       name_codes=None,
   ) -> list[SampleOutputs[ControllerType]]:
+    if self._policy.frame_skip > 1:
+      raise ValueError('Use step or multi_step for frame-skipped actions')
     if name_codes is None:
       name_codes = np.broadcast_to(self._name_code, states_and_resets[1].shape)
     if name_codes.shape != states_and_resets[1].shape:
