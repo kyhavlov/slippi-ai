@@ -1,8 +1,9 @@
 from itertools import islice
 import json
+import multiprocessing
 import sqlite3
 import unittest
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -36,6 +37,21 @@ class CorpusEpochTest(unittest.TestCase):
     self.assertNotEqual(corpus_data.reward_cache_key({'damage_ratio': .01}),
                         corpus_data.reward_cache_key({'damage_ratio': .01, 'legacy_v49': True}))
 
+  def test_shared_window_storage_owns_returned_parts(self):
+    slots = corpus_data._WindowBuffers(multiprocessing.get_context('spawn'), 2, 3, 16)
+    values = np.arange(48, dtype=np.uint16).reshape(3, 16)
+    batch = data.Batch(values, np.int64(5), np.array(['é', 'A', 'B']))
+    schema, metadata = slots.write(0, batch)
+    self.assertEqual(metadata.frames, ())
+    np.testing.assert_array_equal(metadata.meta, batch.meta)
+    slots.write(1, batch._replace(frames=values[:2]))
+    held = slots.gather([0, 1, 2, 3, 4])
+    slots.write(0, batch._replace(frames=np.zeros_like(values)))
+    np.testing.assert_array_equal(held, np.concatenate([values, values[:2]]))
+    np.testing.assert_array_equal(slots.gather([3, 4]), values[:2])
+    with self.assertRaisesRegex(ValueError, 'layout'):
+      slots.write(1, batch._replace(frames=values.astype(np.float32)))
+
   def test_prefetched_parts_preserve_batch_contents_and_resume_cursor(self):
     def requests(start_epoch=0, start_offset=0):
       for i in range(start_offset, 32):
@@ -50,6 +66,10 @@ class CorpusEpochTest(unittest.TestCase):
       loader.executor = self.enterContext(ThreadPoolExecutor(1))
       loader.batch_size = 6
       loader.workers = 1
+      loader.chunk = 3
+      loader.pending = deque()
+      loader.buffers = corpus_data._WindowBuffers(multiprocessing.get_context('spawn'), 3, 3, 1)
+      self.enterContext(mock.patch.object(corpus_data, '_buffers', loader.buffers))
       loader.draws = 32
       loader.count = 0
       loader._requests = requests
@@ -66,6 +86,11 @@ class CorpusEpochTest(unittest.TestCase):
     expected, cursor = next(loader)
     np.testing.assert_array_equal(expected.meta, [8, 9, 11, 12, 13, 14])
     self.assertEqual(cursor, 15 / 32)
+    loader.resume(8 / 32, same_schedule=True)
+    reread, reread_cursor = next(loader)
+    np.testing.assert_array_equal(reread.frames, expected.frames)
+    self.assertEqual(reread_cursor, cursor)
+    loader.executor.shutdown()
     resumed = source()
     resumed.resume(8 / 32, same_schedule=True)
     actual, resumed_cursor = next(resumed)

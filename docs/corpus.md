@@ -139,6 +139,21 @@ games use `dataset.synthetic_game_name`. The older
 `randomize_synthetic_demo_names` option includes the empty code and
 applies only to generated clips.
 
+## Loading and resuming training
+
+`data.num_workers` sets the reader process count for each of the training
+and holdout pools. Each pool reserves shared space for roughly three batches.
+At 48 workers, 1,024 windows and 108 frames, allow about 664 MiB per pool
+in addition to the prefetched batches. Workers write numeric columns into
+exclusive slots. The trainer copies the accepted rows in schedule order
+before releasing those slots, including when a read spans two batches.
+
+Changing only the worker count leaves the sampling schedule unchanged.
+Use a separate resume TOML with `resume = true` in the same experiment and
+check the startup log for `same schedule: True`. The training cursor follows
+the last consumed draw, including skips. Prefetched draws are reconstructed.
+The holdout keeps the same split and restarts its iterator.
+
 ## Preview the training mix
 
 ```sh

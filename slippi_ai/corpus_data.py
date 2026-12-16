@@ -8,6 +8,7 @@ import itertools
 import json
 import math
 import multiprocessing
+import pickle
 import sqlite3
 import threading
 from types import SimpleNamespace
@@ -229,7 +230,12 @@ class WindowReader:
 
     self.filter.reset()
     game = self.filter.filter_time(raw)
-    indices = np.minimum(np.arange(start, start + size), stop - 1) - prefix
+    # Keep full windows as views until the worker stacks them. Only a partial
+    # last window needs to materialize a repeated final frame for padding.
+    if length == self.unroll:
+      indices = slice(start - prefix, stop - prefix)
+    else:
+      indices = np.minimum(np.arange(start, start + size), stop - 1) - prefix
     game = utils.map_nt(lambda x: x[indices], game)
     action_valid = np.zeros(size, dtype=bool)
     action_valid[self.overlap:self.overlap + length] = valid
@@ -247,22 +253,78 @@ class WindowReader:
     return data.Batch(frames, 0, data.ChunkMeta(start, stop, info))
 
 
+class _WindowBuffers:
+  """Numeric columns shared by the reader processes for a bounded set of tasks.
+
+  Each task owns one slot of up to chunk rows. Only metadata, layout and the
+  accepted row indices go through the pool's single result pipe. A gather
+  returns private arrays, so prefetch cannot overwrite a training batch.
+  """
+
+  def __init__(self, context, slots, chunk, window):
+    self.slots = slots
+    self.chunk = chunk
+    # V40 uses about 1.2 KiB per frame. Reserve space for optional labels,
+    # short windows and column alignment. RawArray is released with the pool.
+    self.storage = context.RawArray('B', slots * chunk * window * 2048)
+    self.schema = None
+
+  def bind(self, schema):
+    if self.schema is not None:
+      if self.schema != schema:
+        raise ValueError('Unexpected change in corpus frame layout')
+      return
+
+    offset = 0
+
+    def column(spec):
+      nonlocal offset
+      if spec.hasobject:
+        raise TypeError('Only numeric frame data can use shared storage')
+      view = np.ndarray(self.slots * self.chunk, dtype=spec, buffer=self.storage, offset=offset)
+      offset += view.nbytes
+      return view
+
+    self.views = utils.map_nt(column, pickle.loads(schema))
+    self.schema = schema
+
+  def write(self, slot, batch):
+    # Describe only the per-window layout. Task lengths vary after filtering.
+    specs = utils.map_nt(lambda a: np.dtype((a.dtype, a.shape[1:])), batch.frames)
+    self.bind(pickle.dumps(specs, protocol=5))
+    offset = slot * self.chunk
+
+    def write_column(dst, src):
+      np.copyto(dst[offset:offset + len(src)], src, casting='no')
+
+    utils.map_nt(write_column, self.views, batch.frames)
+    return self.schema, batch._replace(frames=())
+
+  def gather(self, rows):
+    indices = np.asarray(rows, dtype=np.intp)
+    return utils.map_nt(lambda a: a[indices], self.views)
+
+
 _reader = None
+_buffers = None
 
 
-def _init_reader(*args):
-  global _reader
+def _init_reader(buffers, *args):
+  global _reader, _buffers
   _reader = WindowReader(*args)
+  _buffers = buffers
 
 
-def _read_windows(requests):
+def _read_windows(slot, requests):
   batches = []
   accepted = []
   for i, request in enumerate(requests):
     if (batch := _reader.read(*request)) is not None:
       batches.append(batch)
       accepted.append(i)
-  return (utils.batch_nest_nt(batches), accepted) if batches else (None, accepted)
+  if not batches:
+    return None, accepted
+  return _buffers.write(slot, utils.batch_nest_nt(batches)), accepted
 
 
 class CorpusSource:
@@ -294,9 +356,18 @@ class CorpusSource:
       raise ValueError(f'No {"holdout" if test else "training"} windows in the corpus')
     self.batch_size = run['data']['batch_size']
     self.workers = run['data'].get('num_workers', 1)
+    if self.workers < 1:
+      raise ValueError('The corpus loader needs at least one worker')
+    context = multiprocessing.get_context('spawn')
+    self.chunk = math.ceil(self.batch_size / self.workers)
+    # While gathering one batch, keep two more in flight.
+    slots = 3 * math.ceil(self.batch_size / self.chunk) + 2
+    window = self.plan.unroll + self.plan.frame_skip + run['policy']['delay']
+    self.buffers = _WindowBuffers(context, slots, self.chunk, window)
     self.executor = ProcessPoolExecutor(
-        self.workers, mp_context=multiprocessing.get_context('spawn'),
-        initializer=_init_reader, initargs=(catalog, run, name_map, observation_config, reward_config))
+        self.workers, mp_context=context, initializer=_init_reader,
+        initargs=(self.buffers, catalog, run, name_map, observation_config, reward_config))
+    self.pending = deque()
     self.requests = self._requests()
     self.batches = self._batches()
     self.count = 0
@@ -304,6 +375,12 @@ class CorpusSource:
     self._closed = False
 
   def resume(self, progress, same_schedule):
+    # An existing iterator may have reads in flight. Finish those writes
+    # before a new iterator can issue work for the same slots.
+    while self.pending:
+      _, future, _ = self.pending.popleft()
+      if not future.cancel():
+        future.result()
     if same_schedule:
       epoch = math.floor(progress)
       offset = round((progress - epoch) * self.draws)
@@ -339,41 +416,56 @@ class CorpusSource:
             epoch + (i + 1) / self.draws)
 
   def _read_parts(self):
-    chunk = max(1, (self.batch_size + self.workers * 2 - 1) // (self.workers * 2))
-    pending = deque()
-
-    def submit():
-      rows = list(itertools.islice(self.requests, chunk))
+    def submit(slot):
+      rows = list(itertools.islice(self.requests, self.chunk))
       if rows:
         requests, progress = zip(*rows)
-        pending.append((self.executor.submit(_read_windows, requests), progress))
+        self.pending.append((slot, self.executor.submit(_read_windows, slot, requests), progress))
 
-    for _ in range(min(self.workers * 3, 2 * self.batch_size // chunk)):
-      submit()
-    while pending:
-      future, progress = pending.popleft()
-      samples, accepted = future.result()
-      submit()
-      if accepted:
-        yield samples, [progress[i] for i in accepted]
+    for slot in range(self.buffers.slots):
+      submit(slot)
+    held, rows, parts = [], [], []
+    remaining = self.batch_size
+    while self.pending:
+      slot, future, progress = self.pending.popleft()
+      result, accepted = future.result()
+      if not accepted:
+        submit(slot)
+        continue
+      schema, samples = result
+      self.buffers.bind(schema)
+      start = 0
+      while start < len(accepted):
+        stop = min(start + remaining, len(accepted))
+        offset = slot * self.chunk
+        rows.extend(range(offset + start, offset + stop))
+        parts.append(samples if start == 0 and stop == len(accepted)
+                     else utils.map_nt(lambda x: x[start:stop], samples))
+        remaining -= stop - start
+        start = stop
+        if stop == len(accepted):
+          held.append(slot)
+        # With many rejected windows, gather a partial batch to release
+        # slots. Keep a split slot reserved until its final row is copied.
+        if not remaining or len(held) >= self.buffers.slots // 2:
+          batch = utils.concat_nest_nt(parts)._replace(frames=self.buffers.gather(rows))
+          rows.clear()
+          parts.clear()
+          for ready in held:
+            submit(ready)
+          held.clear()
+          # Only the last consumed draw counts towards the resume cursor.
+          yield batch, progress[accepted[stop - 1]], remaining == 0
+          if not remaining:
+            remaining = self.batch_size
 
   def _batches(self):
     parts = []
-    remaining = self.batch_size
-    for samples, progress in self._read_parts():
-      start = 0
-      while start < len(progress):
-        stop = min(start + remaining, len(progress))
-        part = (samples if start == 0 and stop == len(progress)
-                else utils.map_nt(lambda x: x[start:stop], samples))
-        parts.append(part)
-        remaining -= stop - start
-        if not remaining:
-          # Checkpoint the last consumed draw even when the queue has read ahead.
-          yield utils.concat_nest_nt(parts), progress[stop - 1]
-          parts.clear()
-          remaining = self.batch_size
-        start = stop
+    for batch, progress, complete in self._read_parts():
+      parts.append(batch)
+      if complete:
+        yield (parts[0] if len(parts) == 1 else utils.concat_nest_nt(parts)), progress
+        parts.clear()
 
   def __next__(self):
     batch, progress = next(self.batches)
