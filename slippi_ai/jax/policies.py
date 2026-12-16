@@ -82,6 +82,8 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
           network.output_size, rngs or nnx.Rngs(0), win_probability_state)
     self.awr_head = (hal.ValueHead(network.output_size, rngs or nnx.Rngs(0))
                      if offline_rl_config.awr else None)
+    if offline_rl_config.return_conditioning:
+      controller_head.enable_return_conditioning(rngs or nnx.Rngs(0))
 
   @property
   def delay(self) -> int:
@@ -270,7 +272,14 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     resets = frames.is_resetting[:unroll].reshape(-1, skip, batch).any(axis=1)
     outputs, final_state = self.network.unroll(inputs, resets, initial_state)
 
-    distances = self.controller_head.distance_outputs(outputs, previous, blocks(targets.start))
+    head = self.controller_head
+    target_blocks = blocks(targets.start)
+    if self.offline_rl.return_conditioning:
+      labels = frames.offline_returns
+      distances = head.distance_outputs(
+          outputs, previous, target_blocks, condition=(labels.near, labels.present))
+    else:
+      distances = head.distance_outputs(outputs, previous, target_blocks)
     distances = jax.tree.map(
         lambda *xs: jnp.stack(xs, axis=1).reshape(unroll, batch).astype(jnp.float32),
         *(output.distance for output in distances))
@@ -338,6 +347,12 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
           jax.tree.map(lambda x: x[i], state_action.action) for i in range(self.frame_skip)]
       output, final_state = self.network.step_with_reset(
           state_action._replace(action=previous_block), is_resetting, initial_state)
+      if self.offline_rl.return_conditioning:
+        # None explicitly requests the unconditioned policy.
+        desired = kwargs.pop('requested_return', self.offline_rl.inference_return)
+        present = jnp.full(output.shape[:-1], desired is not None)
+        value = jnp.full(output.shape[:-1], 0. if desired is None else desired, jnp.float32)
+        kwargs['condition'] = (value, present)
       return tuple(self.controller_head.sample(rngs, output, previous_block, **kwargs)), final_state
 
     output, final_state = self.network.step_with_reset(

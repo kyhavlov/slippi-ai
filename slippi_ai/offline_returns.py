@@ -2,18 +2,31 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
+import math
 from typing import NamedTuple
 
 import numpy as np
 from scipy.signal import lfilter
 
+HORIZON = 60
+CALIBRATION_WINDOWS = 65_536
+RETURN_DROPOUT = 0.2
+
+
 @dataclass(frozen=True)
 class Config:
   awr: bool = False
+  return_conditioning: bool = False
+  inference_return: float | None = None
+
+  def __post_init__(self):
+    if self.inference_return is not None:
+      if not self.return_conditioning or not math.isfinite(self.inference_return):
+        raise ValueError('inference_return requires return conditioning and a finite target')
 
   @property
   def enabled(self) -> bool:
-    return self.awr
+    return self.awr or self.return_conditioning
 
 
 class RewardWeights(NamedTuple):
@@ -31,6 +44,8 @@ class RewardWeights(NamedTuple):
 
 class Labels(NamedTuple):
   full: np.ndarray | tuple = ()
+  near: np.ndarray | tuple = ()
+  present: np.ndarray | tuple = ()
 
 
 def team_sides(players, port, singles):
@@ -128,6 +143,15 @@ def full_returns(rewards, discount):
   return lfilter([1.0], [1.0, -discount], rewards[::-1])[::-1].astype(np.float32)
 
 
+def near_returns(rewards, prefixes, terminal, discount):
+  """The next 60 observed rewards, with the known terminal tail zero-extended."""
+  available = (prefixes + HORIZON < len(rewards)) | terminal
+  indices = prefixes[:, None] + np.arange(1, HORIZON + 1)
+  padded = np.pad(rewards, (0, HORIZON))
+  values = padded[indices] @ (discount ** np.arange(HORIZON))
+  return np.where(available, values, np.nan).astype(np.float32)
+
+
 class ReplayLabels:
   """Extract labels from the source recording, including continuation past a clip."""
 
@@ -168,10 +192,12 @@ class ReplayLabels:
     prefixes,
     sides,
     trace,
+    keep_condition=None,
     *,
+    action_delay,
     human=False,
   ):
-    full = ()
+    full = near = present = ()
     if self.config.awr:
       if trace is None:
         full = np.full(len(prefixes), np.nan, dtype=np.float32)
@@ -179,4 +205,28 @@ class ReplayLabels:
         _, returns = trace
         finish = len(returns) - 1
         full = np.where(prefixes < finish, returns[np.minimum(prefixes + 1, finish)], 0.0)
-    return Labels(full)
+
+    if self.config.return_conditioning:
+      # Reward rows are indexed by the entering transition. The first
+      # new action lands on row prefix + action_delay + 1.
+      prefixes = np.minimum(prefixes + action_delay, record.num_rows - 1)
+      if trace is not None:
+        rewards, _ = trace
+        near = near_returns(rewards, np.minimum(prefixes, len(rewards) - 1), True, self.discount)
+      else:
+        start = prefixes[0]
+        stop = min(record.num_rows, prefixes[-1] + HORIZON + 1)
+        if stop - window_start <= window_rows.num_rows and start >= window_start:
+          rows = window_rows.slice(start - window_start, stop - start)
+        else:
+          rows = record.slice(start, stop - start)
+        events = _events(rows.column('game'), sides, human)
+        if human and start > 0 and _unseen_share(events[1], events[2]):
+          start = 0
+          events = _events(record.slice(0, stop).column('game'), sides, human)
+        rewards = self.weights.apply(reward_events(*events))
+        near = near_returns(rewards, prefixes - start, False, self.discount)
+      present = np.isfinite(near)
+      if keep_condition is not None:
+        present &= keep_condition
+    return Labels(full, near, present)

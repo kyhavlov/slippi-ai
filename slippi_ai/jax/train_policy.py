@@ -271,6 +271,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
   offline = config.policy.offline_rl
   if offline.enabled and (corpus_run is None or make_learner is None):
     raise ValueError('HAL offline objectives require the Arrow imitation trainer')
+  if offline.return_conditioning and offline.inference_return is None:
+    raise ValueError('Set policy.offline_rl.inference_return from the corpus calibration')
 
   if config.runtime.profile_server_port is not None:
     jax.profiler.start_server(config.runtime.profile_server_port)

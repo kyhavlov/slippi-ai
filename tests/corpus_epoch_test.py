@@ -24,6 +24,7 @@ class CorpusEpochTest(unittest.TestCase):
 
   def test_prefetch_and_trainer_can_close_the_same_corpus(self):
     source = CorpusSource.__new__(CorpusSource)
+    source.return_dropout = False
     source.executor = mock.Mock()
     source._close_lock = threading.Lock()
     source._closed = False
@@ -163,6 +164,7 @@ class CorpusEpochTest(unittest.TestCase):
       return range(offset, 10000)
 
     source = CorpusSource.__new__(CorpusSource)
+    source.return_dropout = False
     source.plan = SimpleNamespace(seed=17, windows=windows)
     source.draws = 10000
     source.name_dropout = .5
@@ -201,6 +203,7 @@ class CorpusEpochTest(unittest.TestCase):
       self.assertNotIn((character, 'human_singles'), choices)
 
     source = CorpusSource.__new__(CorpusSource)
+    source.return_dropout = False
     source.draws = 10000
     source.name_dropout = run['dataset']['name_dropout']
     source.synthetic_name_codes = choices

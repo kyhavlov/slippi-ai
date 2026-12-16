@@ -979,6 +979,7 @@ def build_delayed_agent(
     sample_temperature: float = 1.0,
     platform: str = 'auto',
     jax_param_dtype: str = 'float32',
+    return_target: str | float | None = None,
     teammate_name: str | list[str] = '',
     **agent_kwargs,
 ) -> tp.Union[
@@ -1050,11 +1051,21 @@ def build_delayed_agent(
   else:
     raise ValueError(f'Unknown inference platform: {platform}')
 
+  sample_kwargs = dict(temperature=sample_temperature)
+  if return_target is not None:
+    conditioned = state['config']['policy'].get('offline_rl', {}).get('return_conditioning', False)
+    if platform != 'jax' or not conditioned:
+      raise ValueError('return_target requires a JAX return-conditioned checkpoint')
+    target = None if return_target == 'absent' else float(return_target)
+    if target is not None and not np.isfinite(target):
+      raise ValueError('return_target must be finite or "absent"')
+    sample_kwargs['requested_return'] = target
+
   kwargs = dict(
       state=state,
       name_code=name_code,
       console_delay=console_delay,
-      sample_kwargs=dict(temperature=sample_temperature),
+      sample_kwargs=sample_kwargs,
       **agent_kwargs,
   )
   if platform == 'jax':

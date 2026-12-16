@@ -40,6 +40,8 @@ PORTS = (1, 2, 3, 4)
 
 player_flags = utils.map_nt(lambda x: x, eval_lib.PLAYER_FLAGS)
 player_flags['ai']['async_inference'] = ff.Boolean(True)
+player_flags['ai']['return_target'] = ff.String(
+    None, 'Override the checkpoint return target with a number or "absent".')
 
 PLAYERS = {p: ff.DEFINE_dict(f"p{p}", **player_flags) for p in PORTS}
 

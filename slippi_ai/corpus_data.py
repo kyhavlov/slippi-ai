@@ -138,7 +138,7 @@ class WindowReader:
         offline, offline_returns.RewardWeights.from_config(reward_config), self.discount,
         run['dataset'].get('offline_return_index')) if offline.enabled else None)
 
-  def read(self, window, flip, drop_name=False, synthetic_name=None):
+  def read(self, window, flip, drop_name=False, synthetic_name=None, keep_condition=None):
     _, category, _, recording, event, port, start, length = window
     row = self.db.execute('''
         SELECT key, origin, mode, shard, batch, frames, players, archive, source_id
@@ -276,7 +276,7 @@ class WindowReader:
       prefixes = np.minimum(start + np.arange(self.skip - 1, self.unroll, self.skip), count - 1)
       offline_labels = self.offline_labels.read(
           record, window_rows, prefix, prefixes, sides, trace,
-          human=origin == 'human')
+          keep_condition, action_delay=self.delay, human=origin == 'human')
     frames = data.Frames(
         data.StateAction(game, game.p0.controller, np.full(size, name_code, np.int32),
                          teammate_name=teammate_name_codes),
@@ -368,6 +368,7 @@ class CorpusSource:
       raise ValueError('dataset.name_dropout must be in [0, 1]')
     self.name_dropout = 0. if test else name_dropout
     offline = offline_returns.Config(**run['policy'].get('offline_rl', {}))
+    self.return_dropout = offline.return_conditioning and not test
     self.synthetic_name_codes = _synthetic_name_codes(run, name_map)
     with closing(sqlite3.connect(read_only(catalog), uri=True)) as db:
       self.plan = corpus_epoch.Epoch(db, run, test=test)
@@ -378,6 +379,8 @@ class CorpusSource:
     if offline.enabled:
       identity.update(repr((offline, tuple(sorted(reward_config.items())),
                             run['learner']['reward_halflife'])).encode())
+    if offline.return_conditioning:
+      identity.update(b'return horizon starts at action execution')
     if run.get('embed', {}).get('player', {}).get('with_timing'):
       identity.update(b'fighter timing and items v2')
     if self.synthetic_name_codes:
@@ -431,6 +434,7 @@ class CorpusSource:
 
   def _requests(self, start_epoch=0, start_offset=0):
     for epoch in itertools.count(start_epoch):
+      keep_condition = None
       offset = start_offset if epoch == start_epoch else 0
       for i, window in enumerate(self.plan.windows(epoch, offset), offset):
         block, j = divmod(i, 8192)
@@ -444,13 +448,19 @@ class CorpusSource:
           if self.synthetic_name_codes:
             rng = np.random.default_rng([self.plan.seed, epoch, 5, block])
             name_draw = rng.random(8192)
+          if self.return_dropout:
+            rng = np.random.default_rng([self.plan.seed, epoch, 6, block])
+            keep_condition = rng.random((8192, self.plan.unroll // self.plan.frame_skip))
+            keep_condition = keep_condition >= offline_returns.RETURN_DROPOUT
         synthetic_name = None
         if self.synthetic_name_codes:
           choices = self.synthetic_name_codes.get(window[:2])
           if choices:
             synthetic_name = choices[int(name_draw[j] * len(choices))]
-        yield (window, flip[j], drop_name is not None and drop_name[j], synthetic_name), (
-            epoch + (i + 1) / self.draws)
+        request = (window, flip[j], drop_name is not None and drop_name[j], synthetic_name)
+        if keep_condition is not None:
+          request += (keep_condition[j],)
+        yield request, epoch + (i + 1) / self.draws
 
   def _read_parts(self):
     def submit(slot):

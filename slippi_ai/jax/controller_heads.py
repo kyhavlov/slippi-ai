@@ -9,6 +9,8 @@ import jax.numpy as jnp
 import numpy as np
 from flax import nnx
 
+from slippi_ai.jax.experimental import return_conditioning
+
 from slippi_ai.policy_types import (
     SampleOutputs,
     DistanceOutputs,
@@ -314,11 +316,11 @@ class FrameSkipAutoRegressiveEncoder(nnx.Module):
   ):
     self.network = networks.construct_network(rngs, input_size, **network_config)
 
-  def __call__(self, inputs: Array) -> NetworkState:
+  def __call__(self, inputs: Array, modulation=None) -> NetworkState:
     batch_shape = inputs.shape[:-1]
     state = self.network.initial_state(batch_shape, rngs=nnx.Rngs(0))
     state = networks.cast_floating_tree(state, inputs.dtype)
-    return self.network.step(inputs, state)
+    return return_conditioning.decoder_step(self.network, inputs, state, modulation)
 
 class FrameSkipAutoRegressiveComponent(nnx.Module):
 
@@ -340,6 +342,7 @@ class FrameSkipAutoRegressiveComponent(nnx.Module):
       rng: jax.Array,
       residual: NetworkState,
       prev_raw: Array,
+      modulation=None,
       **kwargs,
   ) -> tp.Tuple[NetworkState, SampleOutputs]:
     output, state = residual
@@ -352,7 +355,7 @@ class FrameSkipAutoRegressiveComponent(nnx.Module):
     sample = self.embedder.sample(rng, logits, **kwargs)
     # Condition future components on the current sample
     sample_embedding = self.embedder(sample).astype(output.dtype)
-    residual = self.network.step(sample_embedding, state)
+    residual = return_conditioning.decoder_step(self.network, sample_embedding, state, modulation)
     return residual, SampleOutputs(controller_state=sample, logits=logits)
 
   def distance(
@@ -360,6 +363,7 @@ class FrameSkipAutoRegressiveComponent(nnx.Module):
       residual: NetworkState,
       prev_raw: Array,
       target_raw: Array,
+      modulation=None,
   ) -> tp.Tuple[NetworkState, DistanceOutputs]:
     output, state = residual
     # Directly connect from the same component at time t-1
@@ -371,7 +375,7 @@ class FrameSkipAutoRegressiveComponent(nnx.Module):
     distance = self.embedder.distance(logits, target_raw)
     # Auto-regress using the target (aka teacher forcing)
     target_embedding = self.embedder(target_raw).astype(output.dtype)
-    residual = self.network.step(target_embedding, state)
+    residual = return_conditioning.decoder_step(self.network, target_embedding, state, modulation)
     return residual, DistanceOutputs(distance=distance, logits=logits)
 
 
@@ -427,6 +431,16 @@ class FrameSkipAutoRegressive(ControllerHead[ControllerType]):
     # Store as a list for compatibility with old checkpoints.
     res_blocks = [build_res_blocks()]
     self.res_blocks = nnx.List(res_blocks)
+    self.return_conditioner = None
+
+  def enable_return_conditioning(self, rngs):
+    decoder_networks = [self.encoder.network, *(block.network for block in self.res_blocks[0])]
+    self.return_conditioner = nnx.data(return_conditioning.ReturnConditioner(decoder_networks, rngs))
+
+  def _return_modulation(self, condition):
+    if condition is None:
+      return (None,) * (1 + len(self.res_blocks[0]))
+    return self.return_conditioner(*condition)
 
   @property
   def controller_embedding(self) -> embed.Embedding[Controller, ControllerType]:
@@ -438,8 +452,10 @@ class FrameSkipAutoRegressive(ControllerHead[ControllerType]):
       inputs: Array,
       prev_controller_state: list[ControllerType],
       temperature: tp.Optional[float] = None,
+      condition=None,
   ) -> list[SampleOutputs[ControllerType]]:
-    residual = self.encoder(inputs)
+    initial_modulation, *modulations = self._return_modulation(condition)
+    residual = self.encoder(inputs, initial_modulation)
 
     def single_action_sample(
         res_blocks: tp.Iterable[FrameSkipAutoRegressiveComponent],
@@ -449,8 +465,9 @@ class FrameSkipAutoRegressive(ControllerHead[ControllerType]):
     ):
       prev_controller_flat = list(self.embed_controller.flatten(prev_controller))
       component_outputs: list[SampleOutputs] = []
-      for res_block, prev in zip(res_blocks, prev_controller_flat):
-        residual, sample = res_block.sample(rngs(), residual, prev, temperature=temperature)
+      for res_block, prev, modulation in zip(res_blocks, prev_controller_flat, modulations):
+        residual, sample = res_block.sample(
+            rngs(), residual, prev, modulation, temperature=temperature)
         component_outputs.append(sample)
 
       samples, logits = zip(*component_outputs)
@@ -482,11 +499,13 @@ class FrameSkipAutoRegressive(ControllerHead[ControllerType]):
       prev_controller_state: list[ControllerType],
       target_controller_state: list[ControllerType],
       output_fn: tp.Callable[[DistanceOutputs[ControllerType]], T],
+      condition=None,
   ) -> list[T]:
+    initial_modulation, *modulations = self._return_modulation(condition)
     if self.remat:
-      residual = jax.remat(self.encoder)(inputs)
+      residual = jax.remat(self.encoder)(inputs, initial_modulation)
     else:
-      residual = self.encoder(inputs)
+      residual = self.encoder(inputs, initial_modulation)
 
     stack = lambda *xs: jnp.stack(xs, axis=0)
     stacked_prev_controller_state = jax.tree.map(stack, *prev_controller_state)
@@ -502,9 +521,9 @@ class FrameSkipAutoRegressive(ControllerHead[ControllerType]):
       target_controller_flat = list(self.embed_controller.flatten(target_controller))
 
       component_distances: list[DistanceOutputs] = []
-      for res_block, prev, target in zip(
-          res_blocks, prev_controller_flat, target_controller_flat):
-        residual, distance = res_block.distance(residual, prev, target)
+      for res_block, prev, target, modulation in zip(
+          res_blocks, prev_controller_flat, target_controller_flat, modulations):
+        residual, distance = res_block.distance(residual, prev, target, modulation)
         component_distances.append(distance)
 
       distances, logits = zip(*component_distances)
@@ -531,8 +550,10 @@ class FrameSkipAutoRegressive(ControllerHead[ControllerType]):
       inputs: Array,
       prev_controller_state: list[ControllerType],
       target_controller_state: list[ControllerType],
+      condition=None,
   ) -> list[DistanceOutputs[ControllerType]]:
-    return self._distance_outputs(inputs, prev_controller_state, target_controller_state, lambda do: do)
+    return self._distance_outputs(
+        inputs, prev_controller_state, target_controller_state, lambda do: do, condition)
 
   def distance(
       self,
