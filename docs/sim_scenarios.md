@@ -7,6 +7,12 @@ and metrics remain distinct throughout a mixed batch.
 
 ## Configuration
 
+For a named run, source `scripts/msl_env.sh` and supply `--run=RUN.toml`
+to `python -m slippi_ai.jax.rl.run`. Each `[[config.actor.scenarios]]`
+table defines one group. The TOML reader preserves explicit dtype and
+animation options. Omitting `max_step` leaves the outer loop uncapped.
+Use `config.runtime.max_policy_updates` for a policy update limit.
+
 Pass a JSON list with `--config.actor.scenarios='[...]'`, or load a file with
 `--config.actor.scenarios=@path/to/scenarios.json`. The launcher resolves the
 file into checkpoint configuration; resumes do not depend on the original file.
@@ -56,6 +62,19 @@ owns one bank; any 2v1 entry naming it as `source` draws from that bank. An empt
 bank uses the existing fresh three-player start. Captures retain exact fighter
 state, names, controller execution, and a recorded recurrent/input warmup prefix.
 The prefix must cover the policy delay. Banks start empty on process restart.
+
+## Animation visibility
+
+To show techs, tech misses and grounded getups together while retaining
+the ledge mask, use the following RL override. Without an override the
+checkpoint's observation settings apply. The policy and its KL reference
+receive the same observation filter and the saved policy carries it forward.
+
+```toml
+[config.animation]
+mask_tech_chase = false
+mask_ledge = true
+```
 
 ## Ownership and extension points
 

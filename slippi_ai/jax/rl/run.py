@@ -8,7 +8,7 @@ if __name__ == '__main__':
   sys.stdout.reconfigure(line_buffering=True)
   sys.stderr.reconfigure(line_buffering=True)
 
-  from absl import app
+  from absl import app, flags
   import fancyflags as ff
 
   import wandb
@@ -19,6 +19,7 @@ if __name__ == '__main__':
   CONFIG = ff.DEFINE_dict(
       'config',
       **flag_utils.get_flags_from_default(run_lib.DEFAULT_CONFIG))
+  RUN = flags.DEFINE_string('run', None, 'TOML run configuration for RL.')
 
   WANDB = ff.DEFINE_dict(
       'wandb',
@@ -33,14 +34,17 @@ if __name__ == '__main__':
 
   def main(_):
     jax_cache.configure()
-    config = run_lib.config_from_dict(CONFIG.value)
+    if RUN.value:
+      settings, wandb_options = run_lib.read_run(RUN.value)
+    else:
+      settings, wandb_options = CONFIG.value, {}
+    config = run_lib.config_from_dict(settings)
 
-    wandb_kwargs = dict(WANDB.value)
-    wandb.init(
-        config=CONFIG.value,
-        **wandb_kwargs,
-    )
-    wandb.config.update(CONFIG.value, allow_val_change=True)
+    wandb_kwargs = dict(WANDB.value, **wandb_options)
+    if RUN.value and not wandb_kwargs['name']:
+      wandb_kwargs['name'] = config.runtime.tag
+    wandb.init(config=settings, **wandb_kwargs)
+    wandb.config.update(settings, allow_val_change=True)
 
     run_lib.run(config)
 

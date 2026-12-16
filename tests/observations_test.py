@@ -36,6 +36,22 @@ class ObservationsTest(unittest.TestCase):
           np.testing.assert_array_equal(filtered.p0.action, game.p0.action)
           self.assertIs(filtered.p0.controller, game.p0.controller)
 
+  def test_rl_flag_defaults_leave_optional_mask_unspecified(self):
+    from slippi_ai import flag_utils
+    from slippi_ai.jax.rl import run_lib
+    defaults = flag_utils.get_flags_from_default(run_lib.DEFAULT_CONFIG)
+    self.assertNotIn('animation', defaults)
+    self.assertIn('actor', defaults)
+
+  def test_rl_mask_override_survives_config_roundtrip(self):
+    from slippi_ai.jax.rl import run_lib
+    self.assertIsNone(run_lib.config_from_dict({}).animation)
+    config = run_lib.config_from_dict({'animation': {'mask_tech_chase': False}})
+    expected = observations.AnimationConfig(mask_tech_chase=False, mask_ledge=True)
+    self.assertEqual(config.animation, expected)
+    saved = dataclasses.asdict(config)
+    self.assertEqual(run_lib.config_from_dict(saved).animation, expected)
+
   def test_tech_and_ground_getup_share_one_switch_independent_of_ledge(self):
     legacy = {'observation': {'version': 1, 'animation': {'mask': True}}}
     old = observations.config_from_checkpoint(legacy)

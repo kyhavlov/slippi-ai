@@ -89,7 +89,11 @@ def get_flags_from_default(default) -> tp.Optional[tree.Structure[ff.Item]]:
         if flag is not None:
           result[field.name] = flag
       else:
-        result[field.name] = get_flags_from_default(getattr(default, field.name))
+        # An absent optional group inherits its checkpoint settings. Registering
+        # nested defaults would silently apply an override on every launch.
+        nested = getattr(default, field.name)
+        if nested is not None:
+          result[field.name] = get_flags_from_default(nested)
     return result
 
   field_type = type(default)

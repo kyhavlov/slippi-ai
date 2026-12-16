@@ -17,6 +17,48 @@ from tests import damage_anneal_test
 
 
 class ScenarioTest(unittest.TestCase):
+  def test_rl_toml_preserves_timing_masks_and_precision(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      path = Path(tmp) / 'run.toml'
+      path.write_text("""
+[config.runtime]
+max_policy_updates = 10000
+[config.actor]
+rollout_length = 84
+num_envs = 2
+inner_batch_size = 1
+[[config.actor.scenarios]]
+type = "2v2"
+[config.agent.jax]
+dtype = "float16"
+[config.learner]
+policy_dtype = "float16"
+teacher_dtype = "float16"
+value_dtype = "float16"
+[config.animation]
+mask_tech_chase = false
+mask_ledge = true
+[config.opponent]
+type = "self"
+train = true
+[wandb]
+mode = "disabled"
+""")
+      settings, wandb = run_lib.read_run(path)
+    cfg = run_lib.config_from_dict(settings)
+    self.assertEqual(wandb, dict(mode='disabled'))
+    self.assertIsNone(cfg.runtime.max_step)
+    self.assertEqual(cfg.runtime.max_policy_updates, 10000)
+    self.assertEqual(cfg.actor.rollout_length, 84)
+    self.assertFalse(cfg.animation.mask_tech_chase)
+    self.assertTrue(cfg.animation.mask_ledge)
+    self.assertIs(cfg.opponent.type, run_lib.OpponentType.SELF)
+    for dtype in (cfg.agent.jax.dtype, cfg.learner.policy_dtype, cfg.learner.teacher_dtype,
+                  cfg.learner.value_dtype):
+      self.assertIs(dtype, run_lib.DType('float16'))
+    layout = cfg.actor.build_layout(train_opponent=True)
+    self.assertEqual(len(layout.agent_indices['main']), 8)
+
   def test_same_format_groups_keep_identity_and_policy_ownership(self):
     layout = Layout.allocate([
         Scenario(name='singles', weight=2, policies=('main','main')),

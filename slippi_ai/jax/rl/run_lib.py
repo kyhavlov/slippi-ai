@@ -5,6 +5,7 @@ import copy
 import itertools
 import json
 import time
+import tomllib
 import logging
 import os
 import pickle
@@ -183,11 +184,38 @@ class Config:
   value_function: tp.Optional[str] = None
 
   override_delay: tp.Optional[int] = None
+  # Without an explicit override, honor the teacher or resumed checkpoint.
+  animation: tp.Optional[observations.AnimationConfig] = None
+
+
+def read_run(path):
+  """Read RL TOML without initializing the flag parser, W&B or the actor."""
+  with open(path, 'rb') as stream:
+    run = tomllib.load(stream)
+  settings = run['config']
+  settings.setdefault('runtime', {}).setdefault('max_step', None)
+  actor = settings.get('actor', {})
+  if isinstance(actor.get('scenarios'), list):
+    actor['scenarios'] = json.dumps(actor['scenarios'])
+  learner = settings.get('learner', {})
+  for key in ('policy_dtype', 'teacher_dtype', 'value_dtype'):
+    if key in learner:
+      learner[key] = DType(learner[key])
+  opponent = settings.get('opponent', {})
+  if 'type' in opponent:
+    opponent['type'] = OpponentType(opponent['type'])
+  for agent in (settings.get('agent', {}), opponent.get('other', {})):
+    options = agent.get('jax', {})
+    if 'dtype' in options:
+      options['dtype'] = DType(options['dtype'])
+  return settings, run.get('wandb', {})
 
 
 def config_from_dict(values):
   values = copy.deepcopy(values)
   values['actor'] = scenario_lib.migrate_actor(values.get('actor', {}))
+  if isinstance(values.get('animation'), dict):
+    values['animation'] = observations.AnimationConfig(**values['animation'])
   learner = values.setdefault('learner', {})
   rewards = learner.setdefault('reward', {})
   for old, new in (('stock_reward_scale', 'stock_scale'), ('win_reward', 'win_reward')):
@@ -548,6 +576,18 @@ def run(config: Config):
   if config.override_delay is not None:
     for state in [rl_state, teacher_state]:
       state['config']['policy']['delay'] = config.override_delay
+
+  # PPO and its frozen teacher score the same observed states. A resumed
+  # policy carries its filter even when the original IL checkpoint differs.
+  animation = config.animation
+  if animation is None and restore_path:
+    animation = previous_config.animation
+    config.animation = animation
+  if animation is not None:
+    for state in [rl_state, teacher_state]:
+      current = observations.config_from_checkpoint(state['config'])
+      state['config']['observation'] = dataclasses.asdict(
+          dataclasses.replace(current, animation=animation))
 
   if (observations.config_from_checkpoint(teacher_state['config']) !=
       observations.config_from_checkpoint(rl_state['config'])):

@@ -43,6 +43,7 @@ class LearnerConfig:
   learning_rate: float = 1e-4
   value_learning_rate: tp.Optional[float] = None
   optimizer: str = 'adam'
+  adam_beta1: float = 0.9
   policy_gradient_weight: float = 1
   kl_teacher_weight: float = 1e-1
   character_kl_multipliers: dict = field(lambda: dict.fromkeys(
@@ -87,6 +88,8 @@ class LearnerConfig:
         raise ValueError('Character KL multipliers require known characters and finite nonnegative values')
     if self.optimizer not in ('adam', 'muon'):
       raise ValueError('optimizer must be adam or muon')
+    if not 0 <= self.adam_beta1 < 1:
+      raise ValueError('adam_beta1 must be in [0, 1)')
     if self.damage_final_ratio is None:
       if self.damage_anneal_start_update != 1 or self.damage_anneal_end_update is not None:
         raise ValueError('Damage annealing requires damage_final_ratio')
@@ -284,7 +287,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     # single epoch with learning_rate=0 to initialize the optimizer state.
 
     optimizer = (matrix_optimizers.rl_muon if config.optimizer == 'muon' else
-                 optax.adam)
+                 functools.partial(optax.adam, b1=config.adam_beta1))
     self.policy_schedule = warmup_schedule(
         config.optimizer_burnin_epochs, config.learning_rate)
     self.policy_optimizer = nnx.Optimizer(
