@@ -6,6 +6,8 @@ import jax
 import jax.numpy as jnp
 from flax import nnx
 
+from slippi_ai.jax import offline_rl as hal
+
 from slippi_ai.jax.controller_heads import (
     FrameSkipAutoRegressive,
     ControllerHead,
@@ -60,6 +62,7 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
       rngs: nnx.Rngs | None = None,
       win_probability_state: bool = False,
       frame_skip: int = 1,
+      offline_rl_config: hal.Config = hal.Config(),
   ):
     if frame_skip < 1 or delay < 0 or delay % frame_skip:
       raise ValueError('delay must be a nonnegative multiple of positive frame_skip')
@@ -71,9 +74,14 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
 
     self._delay = delay
     self._frame_skip = frame_skip
+    self.offline_rl = offline_rl_config
+    if offline_rl_config.enabled and frame_skip != 6:
+      raise ValueError('HAL offline objectives require six-frame action chunks')
     if win_probability:
       self.win_head = win_lib.make_head(
           network.output_size, rngs or nnx.Rngs(0), win_probability_state)
+    self.awr_head = (hal.ValueHead(network.output_size, rngs or nnx.Rngs(0))
+                     if offline_rl_config.awr else None)
 
   @property
   def delay(self) -> int:
@@ -174,6 +182,8 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
       initial_state: RecurrentState,
       win_loss_weight: float = 1.0,
       win_trunk_gradient_scale: float = 0.0,
+      awr_active=False,
+      batch_axis=None,
   ) -> tp.Tuple[Array, RecurrentState, dict]:
     # Let's say that delay is D and total unroll-length is U + D + 1 (overlap
     # is D + 1). Then the first trajectory has game states [0, U + D] and the
@@ -184,7 +194,7 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     # will use game state U to bootstrap the value function.
 
     if self.frame_skip > 1:
-      return self._imitation_block_loss(frames, initial_state)
+      return self._imitation_block_loss(frames, initial_state, awr_active, batch_axis)
 
     outcomes = frames.outcome
     action_valid = frames.action_valid
@@ -236,7 +246,7 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     # All metrics and loss should have shape [T, B]
     return loss, metrics, unroll_outputs.final_state
 
-  def _imitation_block_loss(self, frames, initial_state):
+  def _imitation_block_loss(self, frames, initial_state, awr_active, batch_axis):
     skip = self.frame_skip
     state, action, name, teammate_name = frames.state_action
     total, batch = frames.is_resetting.shape
@@ -268,8 +278,13 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
              else frames.action_valid[targets])
     distances = jax.tree.map(lambda x: jnp.where(valid, x, 0.), distances)
     loss = jax_utils.add_n(jax.tree.leaves(distances))
-    return loss, dict(loss=loss, controller=types.nt_to_nest(distances),
-                      action_valid=valid.astype(jnp.float32)), final_state
+    metrics = dict(loss=loss, controller=types.nt_to_nest(distances),
+                   action_valid=valid.astype(jnp.float32))
+    if self.awr_head is not None:
+      loss, metrics['awr'] = hal.awr_objective(
+          loss.reshape(-1, skip, batch), valid.reshape(-1, skip, batch),
+          self.awr_head(outputs), frames.offline_returns.full, awr_active, batch_axis)
+    return loss, metrics, final_state
 
   def unroll_with_outputs(
       self,
@@ -371,6 +386,7 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
 
 @dataclasses.dataclass
 class PolicyConfig:
+  offline_rl: hal.Config = utils.field(hal.Config)
   train_value_head: bool = True
   delay: int = 0
   frame_skip: int = 1

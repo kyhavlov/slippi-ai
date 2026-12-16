@@ -15,7 +15,7 @@ from slippi_ai.reward import RewardConfig
 from slippi_ai.jax.policies import Policy
 from slippi_ai.jax.networks import LSTM, RecurrentState
 from slippi_ai.jax import value_function as vf_lib
-from slippi_ai.jax import jax_utils, optimizers
+from slippi_ai.jax import jax_utils, offline_rl, optimizers
 from slippi_ai.jax.policy_learner import (
     LRDecayConfig, LearnerConfig as PolicyLearnerConfig,
     jit_method, Metrics, policy_loss_fn,
@@ -107,10 +107,12 @@ class Learner(nnx.Module):
       # Train and run functions using shard_map. Empirically these have better
       # performance for the frame_tx network than the above "jit_step" methods,
       # which let XLA handle sharding automatically.
+      sharded_loss = (self.policy_loss_fn if policy.awr_head is None
+                      else policy_loss_fn(config, batch_axis=jax_utils.DATA_AXIS))
       self.sharded_train_policy = jax_utils.data_parallel_train(
           module=self.policy,
           optimizer=self.policy_optimizer,
-          loss_fn=self.policy_loss_fn,
+          loss_fn=sharded_loss,
           mesh=mesh,
           explicit_pmean=config.explicit_pmean,
           smap_optimizer=config.smap_optimizer,
@@ -119,7 +121,7 @@ class Learner(nnx.Module):
 
       self.sharded_run_policy = jax_utils.shard_map_loss_fn(
           module=self.policy,
-          loss_fn=self.policy_loss_fn,
+          loss_fn=sharded_loss,
           mesh=mesh,
       )
 
@@ -150,6 +152,11 @@ class Learner(nnx.Module):
       value_state = jax_utils.cast_floats_to_dtype(value_state, jnp.bfloat16)
     return policy_state, value_state
 
+  def _awr_args(self, train):
+    if self.policy.awr_head is None:
+      return ()
+    return (train & (self.policy_optimizer.step[...] >= offline_rl.AWR_WARMUP),)
+
   def _step_policy(
       self,
       bm_frames: Frames,
@@ -157,8 +164,10 @@ class Learner(nnx.Module):
       train: bool = True,
   ) -> tuple[Array, Metrics, RecurrentState]:
     """Single training/eval step for policy only."""
+    awr_args = self._awr_args(train)
+
     def loss_fn(policy: Policy):
-      loss, metrics, final_states = self.policy_loss_fn(policy, bm_frames, initial_states)
+      loss, metrics, final_states = self.policy_loss_fn(policy, bm_frames, initial_states, *awr_args)
       return jnp.mean(loss), (metrics, final_states)
 
     if train:
@@ -220,14 +229,14 @@ class Learner(nnx.Module):
       if train:
         with jax.profiler.TraceAnnotation("sharded_train_policy"):
           policy_metrics, policy_final_states = self.sharded_train_policy(
-              bm_frames, policy_initial_states)
+              bm_frames, policy_initial_states, *self._awr_args(train))
         with jax.profiler.TraceAnnotation("sharded_train_value_function"):
           value_metrics, value_final_states = self.sharded_train_value_function(
               bm_frames, value_initial_states, discount=self.discount)
       else:
         with jax.profiler.TraceAnnotation("sharded_run_policy"):
           policy_metrics, policy_final_states = self.sharded_run_policy(
-              bm_frames, policy_initial_states)
+              bm_frames, policy_initial_states, *self._awr_args(train))
         with jax.profiler.TraceAnnotation("sharded_run_value_function"):
           value_metrics, value_final_states = self.sharded_run_value_function(
               bm_frames, value_initial_states, discount=self.discount)

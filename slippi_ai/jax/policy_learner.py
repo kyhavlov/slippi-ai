@@ -10,6 +10,8 @@ import jax.numpy as jnp
 import optax
 from flax import nnx
 
+from slippi_ai.jax import offline_rl
+
 from slippi_ai.data import Frames
 from slippi_ai.jax.policies import Policy
 from slippi_ai.jax.networks import RecurrentState
@@ -87,25 +89,50 @@ Metrics = dict[str, tp.Any]
 
 def _policy_loss_fn(
     policy: Policy, frames: Frames, initial_states: RecurrentState,
-    win_loss_weight=1.0, win_trunk_gradient_scale=0.0,
+    awr_active=False, *, win_loss_weight=1.0, win_trunk_gradient_scale=0.0,
+    batch_axis=None,
 ) -> tuple[jax_utils.Loss, Metrics, RecurrentState]:
   tm_frames: Frames = jax.tree.map(swap_axes, frames)
   tm_loss, tm_metrics, final_states = policy.imitation_loss(
-      tm_frames, initial_states, win_loss_weight, win_trunk_gradient_scale)
+      tm_frames, initial_states, win_loss_weight, win_trunk_gradient_scale,
+      awr_active, batch_axis)
   if policy.frame_skip > 1:
     # Normalize by real controller targets, including partial action blocks.
-    tm_loss = tm_loss * (tm_loss.size / jnp.maximum(tm_metrics['action_valid'].sum(), 1))
+    valid = tm_metrics['action_valid']
+    if policy.awr_head is None:
+      tm_loss = tm_loss * (tm_loss.size / jnp.maximum(valid.sum(), 1))
+    else:
+      # The action denominator and prefix weights refer to the same global batch.
+      tm_loss = tm_loss * (offline_rl.sum_batch(jnp.ones_like(valid), batch_axis)
+                           / jnp.maximum(offline_rl.sum_batch(valid, batch_axis), 1))
   bm_loss = jnp.mean(tm_loss, axis=0)
+  if policy.awr_head is not None:
+    awr = tm_metrics['awr']
+    count = offline_rl.sum_batch(awr['eligible'], batch_axis)
+    value_loss = awr['value_loss']
+    prefixes = offline_rl.sum_batch(jnp.ones_like(value_loss), batch_axis)
+    bm_loss = bm_loss + value_loss.mean(axis=0) * prefixes / jnp.maximum(count, 1)
   bm_metrics = jax.tree.map(swap_axes, tm_metrics)
   return bm_loss, bm_metrics, final_states
 
 
-def policy_loss_fn(config: LearnerConfig):
+def policy_loss_fn(config: LearnerConfig, *, batch_axis=None):
   loss_fn = functools.partial(
       _policy_loss_fn, win_loss_weight=config.win_loss_weight,
-      win_trunk_gradient_scale=config.win_trunk_gradient_scale)
+      win_trunk_gradient_scale=config.win_trunk_gradient_scale,
+      batch_axis=batch_axis)
   if config.bf16:
-    loss_fn = jax_utils.with_compute_dtype(loss_fn, jnp.bfloat16)
+    baseline = jax_utils.with_compute_dtype(loss_fn, jnp.bfloat16)
+
+    def mixed_precision(policy, *args):
+      if policy.awr_head is None:
+        return baseline(policy, *args)
+      graph, value_params, params, other = nnx.split(
+          policy, nnx.PathContains('awr_head'), nnx.Param, ...)
+      params = jax_utils.cast_floats_to_dtype(params, jnp.bfloat16)
+      return loss_fn(nnx.merge(graph, value_params, params, other), *args)
+
+    return mixed_precision
   return loss_fn
 
 

@@ -132,6 +132,7 @@ class Frames(NamedTuple, Generic[S, ActionT]):
   action_valid: Any = ()
   value_targets: Any = ()  # Recorded returns where the result is known.
   value_valid: Any = ()
+  offline_returns: Any = ()
 
 class Batch(NamedTuple, Generic[S]):
   frames: Frames

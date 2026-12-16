@@ -17,7 +17,7 @@ import melee
 import numpy as np
 from scipy.signal import lfilter
 
-from slippi_ai import data, nametags, observations, reward, types, utils
+from slippi_ai import data, nametags, observations, offline_returns, reward, types, utils
 from slippi_db import arrow_frames, corpus_epoch, fighter_timing
 from slippi_db.corpus import read_only
 
@@ -133,6 +133,10 @@ class WindowReader:
     self.reward_config = dict(reward_config)
     self.win_reward = self.reward_config.pop('win_reward')
     self.reward_key = reward_cache_key(self.reward_config)
+    offline = offline_returns.Config(**run['policy'].get('offline_rl', {}))
+    self.offline_labels = (offline_returns.ReplayLabels(
+        offline, offline_returns.RewardWeights.from_config(reward_config), self.discount,
+        run['dataset'].get('offline_return_index')) if offline.enabled else None)
 
   def read(self, window, flip, drop_name=False, synthetic_name=None):
     _, category, _, recording, event, port, start, length = window
@@ -211,13 +215,27 @@ class WindowReader:
       else:
         finish = last_alive + 1
 
+    trace = None
+    if self.offline_labels is not None:
+      sides = offline_returns.team_sides(players, port, singles)
+      if winner is not None and stockout:
+        trace = self.offline_labels.complete((shard, batch), sides, finish, human=origin == 'human')
+
     # Keep the real continuation for the critic even if the policy window is short.
     value_targets = np.full(size - 1, np.nan, dtype=np.float32)
     value_length = min(self.unroll, stop - start - 1, max(0, finish - start))
     rewards = np.zeros(size - 1, dtype=np.float32)
     if winner is None:
       info = info._replace(outcome=-1.)
-    if winner is not None and start < finish:
+    if self.offline_labels is not None:
+      if trace is None:
+        value_length = 0
+      else:
+        dense, returns = trace
+        value_targets[:value_length] = returns[start + 1:start + 1 + value_length]
+        dense = dense[start + 1:start + size]
+        rewards[:len(dense)] = dense
+    elif winner is not None and start < finish:
       dense = record.rewards(self.reward_key, port, flip, start, finish)
       if dense is None:
         remainder = record.slice(start, finish - start + 1).column('game')
@@ -253,11 +271,18 @@ class WindowReader:
                        if origin == 'human' and not singles and team is not None
                        else nametags.NAME_UNKNOWN)
       teammate_name_codes = np.full(size, self.encode_name(teammate_name), np.int32)
+    offline_labels = ()
+    if self.offline_labels is not None:
+      prefixes = np.minimum(start + np.arange(self.skip - 1, self.unroll, self.skip), count - 1)
+      offline_labels = self.offline_labels.read(
+          record, window_rows, prefix, prefixes, sides, trace,
+          human=origin == 'human')
     frames = data.Frames(
         data.StateAction(game, game.p0.controller, np.full(size, name_code, np.int32),
                          teammate_name=teammate_name_codes),
         np.arange(size) == 0, rewards, action_valid=action_valid,
-        value_targets=value_targets, value_valid=np.arange(size - 1) < value_length)
+        value_targets=value_targets, value_valid=np.arange(size - 1) < value_length,
+        offline_returns=offline_labels)
     return data.Batch(frames, 0, data.ChunkMeta(start, stop, info))
 
 
@@ -342,6 +367,7 @@ class CorpusSource:
     if not 0 <= name_dropout <= 1:
       raise ValueError('dataset.name_dropout must be in [0, 1]')
     self.name_dropout = 0. if test else name_dropout
+    offline = offline_returns.Config(**run['policy'].get('offline_rl', {}))
     self.synthetic_name_codes = _synthetic_name_codes(run, name_map)
     with closing(sqlite3.connect(read_only(catalog), uri=True)) as db:
       self.plan = corpus_epoch.Epoch(db, run, test=test)
@@ -349,6 +375,9 @@ class CorpusSource:
     identity = blake2b(digest_size=16)
     identity.update(repr((self.plan.seed, self.plan.unroll, self.plan.frame_skip,
                           run['policy']['delay'], run['dataset']['swap'], self.name_dropout)).encode())
+    if offline.enabled:
+      identity.update(repr((offline, tuple(sorted(reward_config.items())),
+                            run['learner']['reward_halflife'])).encode())
     if run.get('embed', {}).get('player', {}).get('with_timing'):
       identity.update(b'fighter timing and items v2')
     if self.synthetic_name_codes:

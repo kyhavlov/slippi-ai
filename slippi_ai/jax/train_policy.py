@@ -268,6 +268,9 @@ def train(config: Config):
 
 
 def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, corpus_run=None):
+  offline = config.policy.offline_rl
+  if offline.enabled and (corpus_run is None or make_learner is None):
+    raise ValueError('HAL offline objectives require the Arrow imitation trainer')
 
   if config.runtime.profile_server_port is not None:
     jax.profiler.start_server(config.runtime.profile_server_port)
@@ -332,6 +335,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
     keys = ['network', 'controller_head', 'embed', 'max_names']
     if hasattr(config, 'value_function'):
       keys.append('value_function')
+    if config.policy.offline_rl != restore_config.policy.offline_rl:
+      raise ValueError('Offline objectives and inference target must match the restored checkpoint')
     if (config.policy.frame_skip != restore_config.policy.frame_skip or
         config.policy.win_probability != restore_config.policy.win_probability or
         config.policy.win_probability_state != restore_config.policy.win_probability_state or
@@ -575,6 +580,18 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
             _action_slot_totals(stats['policy'], policy.frame_skip))
       if 'value' in stats:
         reduced[label]['value']['loss'] = _mean_loss(stats['value'], 'valid')
+      if 'awr' in stats['policy']:
+        awr = stats['policy']['awr']
+        report = reduced[label]['policy']['awr']
+        eligible = np.asarray(awr['eligible'], dtype=bool)
+        if eligible.any():
+          weights = np.asarray(awr['weight'])[eligible]
+          report.update(
+              value_loss=np.asarray(awr['value_loss'])[eligible].mean(),
+              weight=weights.mean(), weight_max=weights.max(),
+              effective_sample_fraction=weights.mean() ** 2 / np.square(weights).mean(),
+              capped=np.asarray(awr['capped'])[eligible].mean(),
+              advantage=np.asarray(awr['advantage'])[eligible].mean())
     log_stats(reduced, total_steps, take_mean=False)
 
     print(f'step={total_steps} epoch={epoch:.3f}')
@@ -683,6 +700,10 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
 
     eval_loss = _mean_loss(eval_stats['policy'], 'action_valid')
     to_log['eval']['policy']['loss'] = eval_loss
+    if 'awr' in eval_stats['policy']:
+      awr = eval_stats['policy']['awr']
+      to_log['eval']['policy']['awr']['value_loss'] = (
+          _mean_loss(dict(loss=awr['value_loss'], eligible=awr['eligible']), 'eligible'))
     if policy.frame_skip > 1:
       to_log['eval']['policy']['action_loss'] = _action_slot_losses(action_slot_totals)
     if 'value' in eval_stats:
