@@ -616,6 +616,7 @@ class JaxDelayedAgent:
     self.warmup = self._agent.warmup
     self._policy = policy
     self.embed_controller = policy.controller_head.controller_embedding
+    self.mask_reset_logits = True
     if policy.frame_skip > 1:
       if batch_steps:
         raise ValueError('Frame-skipped checkpoints currently use unbatched delayed inference')
@@ -691,25 +692,49 @@ class JaxDelayedAgent:
     self._output_queue: utils.PeekableQueue[SampleOutputs] = utils.PeekableQueue()
     for _ in range(self.delay):
       self._output_queue.put(self.dummy_sample_outputs)
-    self.pop = self._output_queue.get
-    self.peek_n = self._output_queue.peek_n
+    if self.policy.frame_skip > 1:
+      self._queue_head = 0
+      self._reset_before = np.zeros(len(self.name_code), np.int64)
+      self.pop = self._pop_chunk_action
+      self.peek_n = self._peek_chunk_actions
+    else:
+      self.pop = self._output_queue.get
+      self.peek_n = self._output_queue.peek_n
 
-  def push(self, game: embed.Game, needs_reset: np.ndarray, forced=None):
+  def _mask_chunk_action(self, index, action):
+    reset = index < self._reset_before
+    if not np.any(reset):
+      return action
+    def mask(neutral, previous):
+      return np.where(
+          reset.reshape(reset.shape + (1,) * (previous.ndim - reset.ndim)),
+          neutral, previous)
+
+    if self.mask_reset_logits:
+      return self._map_fn(mask, self.dummy_sample_outputs, action)
+    return action._replace(controller_state=self._map_fn(
+        mask, self.dummy_sample_outputs.controller_state, action.controller_state))
+
+  def _pop_chunk_action(self):
+    action = self._output_queue.get()
+    output = self._mask_chunk_action(self._queue_head, action)
+    self._queue_head += 1
+    return output
+
+  def _peek_chunk_actions(self, n):
+    return [self._mask_chunk_action(i, action) for i, action in enumerate(
+        self._output_queue.peek_n(n), self._queue_head)]
+
+  def push(self, game: embed.Game, needs_reset: np.ndarray, forced=None, startup=None, replay_block=None):
     if forced is not None and self._batch_steps == 0:
       raise ValueError("Forced replay inputs require batched JAX inference")
     game = self.observation_filter.filter(game, needs_reset)
-    if self.policy.frame_skip > 1 and np.any(needs_reset):
-      # A reset can affect just one lane; preserve other lanes' committed actions.
-      queued = [self._output_queue.get() for _ in range(self._output_queue.qsize())]
-      for action in queued:
-        self._output_queue.put(self._map_fn(
-            lambda neutral, previous: np.where(
-                needs_reset.reshape(needs_reset.shape + (1,) * (previous.ndim - needs_reset.ndim)),
-                neutral, previous),
-            self.dummy_sample_outputs, action))
     if self._batch_steps == 0:
       with self.step_profiler:
-        sampled_controller = self._agent.step(game, needs_reset)
+        sampled_controller = self._agent.step(game, needs_reset, startup=startup, replay_block=replay_block)
+      if self.policy.frame_skip > 1 and np.any(needs_reset):
+        # A reset only invalidates older outputs for that lane.
+        self._reset_before[needs_reset] = self._queue_head + self._output_queue.qsize()
       self._output_queue.put(sampled_controller)
       return game
 

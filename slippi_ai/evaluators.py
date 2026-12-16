@@ -29,6 +29,11 @@ class LossWeights(tp.NamedTuple):
   value: np.ndarray   # [T+1, B], observation times
 
 
+class PolicyChunkContext(tp.NamedTuple):
+  previous_actions: tp.Any  # [decisions, B, frame_skip]
+  is_resetting: np.ndarray  # [decisions, B], includes resets between decisions
+
+
 class GameOutcome(tp.NamedTuple):
   result: np.ndarray  # [T+1, B], 1 for a team win, 0 for a loss
   terminal: np.ndarray  # Actual resolved game ending at this observation
@@ -56,6 +61,7 @@ class Trajectory(tp.NamedTuple):
   combo_rewards: np.ndarray | tuple = ()  # [T, B], extra reward for the current combo attempt
 
   teammate_name: np.ndarray | tuple = ()  # [T+1, B]
+  policy_chunks: PolicyChunkContext | tuple = ()
 
   @classmethod
   def batch(cls, trajectories: list['Trajectory']) -> 'Trajectory':
@@ -83,6 +89,7 @@ class Trajectory(tp.NamedTuple):
         scenario_id=1,
         combo_rewards=1,
         teammate_name=1,
+        policy_chunks=1,
     )
 
 

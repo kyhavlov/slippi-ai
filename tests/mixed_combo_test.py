@@ -5,7 +5,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import jax
 import jax.numpy as jnp
 import melee
 import numpy as np
@@ -19,6 +18,7 @@ from slippi_ai.sim_env.practice import CHARACTERS, verify_trace
 from slippi_ai.sim_env.jax_rollout import JaxSimRolloutWorker
 from slippi_ai.sim_env.layout import Layout
 from slippi_ai.sim_env.matchmaking import Matchmaking
+from tests.frameskip_test import frameskip_config
 from tests.imitation_jax_test import tiny_config, make_policy
 
 NAMES = ('Master Player', 'Cody', 'Ralph', 'Dragunov', 'Darkatma', 'Tempo', 'Amsa')
@@ -120,11 +120,19 @@ class MixedComboTest(unittest.TestCase):
     trajectories, _ = manager.step(10)
     self.assertEqual(trajectories, [main])
     manager.actor.update_variables.assert_called_once_with({1: variables})
-    self.assertEqual(manager._learner.ppo.call_args.args[0], [main])
+    manager._learner.ppo.assert_called_once_with(
+        [main], manager._hidden_state, step=10, synchronized=True)
 
   def test_mixed_rollout_masks_names_boundaries_and_likelihoods(self):
     config = tiny_config()
     config.policy.delay = 21
+    self._check_mixed_rollout(config, 80)
+
+  def test_mixed_frameskip_rollout(self):
+    self._check_mixed_rollout(frameskip_config(), 84)
+
+  def _check_mixed_rollout(self, config, length):
+    chunks = config.policy.frame_skip > 1
     config.policy.win_probability = False
     config.max_names = len(NAMES)
     policy = make_policy(config)
@@ -147,25 +155,28 @@ class MixedComboTest(unittest.TestCase):
     seen_modes, defender_policies = set(), set()
     with tempfile.TemporaryDirectory() as directory:
       worker = JaxSimRolloutWorker(
-          agent_kwargs={key: dict(state=state, name='Master Player', batch_steps=8) for key in (1, 2)},
+          agent_kwargs={key: dict(state=state, name='Master Player', batch_steps=0 if chunks else 8)
+                        for key in (1, 2)},
           agent_indices={1: learning, 2: frozen},
           dolphin_kwargs=[dict(players=p, stage=melee.Stage.RANDOM_STAGE, infinite_time=False)
                           for p in players],
-          num_envs=8, rollout_length=80, async_envs=True, inner_batch_size=2,
+          num_envs=8, rollout_length=length, async_envs=True, inner_batch_size=2,
+          collect_policy_chunks=chunks,
           layout=layout,
           matchmaking=matchmaking, scenario_log_dir=directory, max_game_frames=180)
       self.assertIn(melee.Stage.FOUNTAIN_OF_DREAMS, worker._env_kwargs['stage'][:2])
       self.assertNotIn(melee.Stage.FOUNTAIN_OF_DREAMS, worker._env_kwargs['stage'][2:])
       for ports in worker._env_kwargs['controller_nerfs']:
         self.assertTrue(all(c.enabled for c in ports.values()))
+      teacher_state = checker.initial_state(len(learning)).teacher
       with worker.run():
         for _ in range(5):
-          trajectories, stats = worker.rollout(80)
+          trajectories, stats = worker.rollout(length)
           self.assertTrue(trajectories[1].reward_data.flags.c_contiguous)
           self.assertTrue(trajectories[1].is_resetting.flags.c_contiguous)
           trajectory = learner.update_rewards(trajectories[1], checker._config.reward)
-          self.assertEqual(trajectory.is_resetting.shape, (81, 22))
-          self.assertEqual(trajectories[2].is_resetting.shape, (81, 2))
+          self.assertEqual(trajectory.is_resetting.shape, (length + 1, 22))
+          self.assertEqual(trajectories[2].is_resetting.shape, (length + 1, 2))
           for group in worker.layout.groups:
             columns = np.flatnonzero((learning >= group.player_slice.start) &
                                      (learning < group.player_slice.stop))
@@ -189,10 +200,10 @@ class MixedComboTest(unittest.TestCase):
               defender_policies.add(row['defender_policy'])
             else:
               self.assertIn(row['env_id'], (0, 1, 6, 7))
-          teacher_logits, _ = checker.unroll_teacher(
-              trajectory, jax.tree.map(jnp.copy, trajectory.initial_state))
-          _, losses = checker.ppo_loss(checker.policy, jnp.ones((80, 22)), teacher_logits, trajectory)
+          teacher_logits, teacher_state = checker.unroll_teacher(trajectory, teacher_state)
+          _, losses = checker.ppo_loss(checker.policy, jnp.ones((length, 22)), teacher_logits, trajectory)
           self.assertLess(float(np.max(np.abs(losses['actor_kl']))), 1e-6)
+          self.assertLess(float(np.max(np.abs(losses['teacher_kl']))), 1e-6)
           self.assertTrue(np.isfinite(losses['total_loss']).all())
       self.assertEqual(seen_modes, {'combo_practice', '1v1', '2v2'})
       self.assertEqual(defender_policies, {'imitation', 'learning'})

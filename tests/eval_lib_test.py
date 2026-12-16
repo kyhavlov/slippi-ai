@@ -1,3 +1,4 @@
+import contextlib
 import unittest
 from unittest import mock
 
@@ -93,6 +94,52 @@ class EvalLibTest(unittest.TestCase):
   def test_get_name_from_rl_state_filters_blank_entries(self):
     state = dict(rl_config=dict(agent=dict(name=['', '  ', 'Master Player'])))
     self.assertEqual(eval_lib.get_name_from_rl_state(state), ['Master Player'])
+
+  def test_frameskip_delay_queue_masks_reset_lanes_in_pop_and_peek(self):
+    def sample(i):
+      return eval_lib.SampleOutputs(
+          np.full(3, i, np.int16), np.full((3, 4), -i, np.float32))
+
+    rng = np.random.default_rng(5)
+    neutral = sample(0)
+    for delay in (0, 1, 18):
+      for mask_logits in (False, True):
+        with self.subTest(delay=delay, mask_logits=mask_logits):
+          agent = object.__new__(eval_lib.JaxDelayedAgent)
+          agent._policy = mock.Mock(frame_skip=6)
+          agent._agent = mock.Mock(name_code=np.zeros(3))
+          agent.observation_filter = mock.Mock()
+          agent.dummy_sample_outputs = neutral
+          agent.step_profiler = contextlib.nullcontext()
+          agent._map_fn = eval_lib.utils.map_nt
+          agent.mask_reset_logits = mask_logits
+          agent._batch_steps = 0
+          agent.delay = delay
+          agent._reset_delay_queue()
+          expected = [neutral] * delay
+          for tick in range(1, 60):
+            reset = rng.random(3) < .35
+            output = sample(tick)
+            agent._agent.step.return_value = output
+            agent.push(None, reset)
+            expected = [eval_lib.SampleOutputs(
+                np.where(reset, neutral.controller_state, queued.controller_state),
+                np.where(reset[:, None], neutral.logits, queued.logits)
+                if mask_logits else queued.logits)
+                for queued in expected]
+            expected.append(output)
+            for actual, target in zip(agent.peek_n(len(expected)), expected, strict=True):
+              np.testing.assert_array_equal(actual.controller_state, target.controller_state)
+              np.testing.assert_array_equal(actual.logits, target.logits)
+              if not mask_logits:
+                self.assertIs(actual.logits, target.logits)
+            if tick % 4:
+              target = expected.pop(0)
+              actual = agent.pop()
+              np.testing.assert_array_equal(actual.controller_state, target.controller_state)
+              np.testing.assert_array_equal(actual.logits, target.logits)
+              if not mask_logits:
+                self.assertIs(actual.logits, target.logits)
 
   def _threaded_agent(self, worker_agent, delay):
     agent = object.__new__(eval_lib.ThreadedDelayedAgent)

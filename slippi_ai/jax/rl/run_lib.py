@@ -352,8 +352,11 @@ class LearnerManager:
 
     with self.learner_profiler:
 
+      # The native main actor was refreshed immediately before collecting
+      # every batch above. No learner update occurs during collection.
       self._hidden_state, metrics = self._learner.ppo(
-          trajectories, self._hidden_state, step=step)
+          trajectories, self._hidden_state, step=step,
+          synchronized=self._config.actor.use_sim_envs)
       if self.return_calibration is not None:
         predictions = metrics.pop('_return_predictions')
         rewards = metrics.pop('_return_rewards')
@@ -599,6 +602,20 @@ def run(config: Config):
       raise ValueError('Win-probability training requires real native simulator outcomes')
     rl_state['config']['policy']['win_probability'] = True
   policy = jax_saving.load_policy_from_state(rl_state)
+  if policy.frame_skip != teacher.frame_skip or policy.delay != teacher.delay:
+    raise ValueError('Actor and teacher policy timing must match')
+  if policy.frame_skip > 1:
+    if not config.actor.use_sim_envs:
+      raise ValueError('Frameskip RL requires native matches')
+    if config.agent.batch_steps:
+      raise ValueError('Frameskip RL requires agent.batch_steps=0')
+    if config.agent.jax.dtype is not config.learner.policy_dtype:
+      raise ValueError('Frameskip actor and learner must use the same policy dtype')
+    length = config.actor.rollout_length
+    if length <= policy.delay or length % policy.frame_skip:
+      raise ValueError('Frameskip rollout length must be divisible by frame_skip and exceed delay')
+    if policy.offline_rl.return_conditioning or teacher.offline_rl.return_conditioning:
+      raise ValueError('Frameskip RL does not support return-conditioned checkpoints')
 
   learner = learner_lib.Learner(
       config=config.learner,
@@ -801,7 +818,8 @@ def run(config: Config):
           keep_agent_outputs_on_device=True, seed=config.actor.seed,
           matchmaking=matchmaking,
           scenario_log_dir=os.path.join(expt_dir, 'scenarios'),
-          max_game_frames=config.actor.sim_max_game_frames)
+          max_game_frames=config.actor.sim_max_game_frames,
+          collect_policy_chunks=policy.frame_skip > 1)
 
   learner_manager = LearnerManager(
       config=config,

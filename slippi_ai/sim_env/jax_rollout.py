@@ -28,7 +28,7 @@ from slippi_ai.sim_env import team_holds
 from slippi_ai.sim_env.practice import Metrics as PracticeMetrics
 from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE
 from slippi_ai.controller_heads import SampleOutputs
-from slippi_ai.evaluators import GameOutcome, Port, Timings, Trajectory
+from slippi_ai.evaluators import GameOutcome, PolicyChunkContext, Port, Timings, Trajectory
 from slippi_ai.jax.jax_utils import fast_map, slice_map, jit
 from slippi_ai.policies import Platform
 
@@ -82,6 +82,7 @@ class JaxSimRolloutWorker:
       collect_combat_stats: bool = False,
       matchmaking=None,
       scenario_log_dir=None,
+      collect_policy_chunks: bool = False,
   ):
     self._num_envs = num_envs
     initial_kwargs = dolphin_kwargs if isinstance(dolphin_kwargs, dict) else dolphin_kwargs[0]
@@ -92,6 +93,9 @@ class JaxSimRolloutWorker:
     self._per_agent_outputs = per_agent_outputs
     self._copy_data = copy_data
     self._keep_agent_outputs_on_device = keep_agent_outputs_on_device
+    self._collect_policy_chunks = collect_policy_chunks
+    if collect_policy_chunks and not per_agent_outputs:
+      raise ValueError('Policy chunk collection requires per-agent rollouts')
 
     if isinstance(dolphin_kwargs, dict):
       dolphin_kwargs = [dolphin_kwargs.copy() for _ in range(self._num_envs)]
@@ -171,9 +175,14 @@ class JaxSimRolloutWorker:
           batch_size=(len(agent_indices[ports[0]]) if self._flat_actions
                     else len(ports) * self._num_envs),
           **kwargs)
+      if collect_policy_chunks and isinstance(agent, eval_lib.JaxDelayedAgent):
+        # The learner masks discarded logits by slot on device.
+        agent.mask_reset_logits = False
       self._port_to_agent[ports[0]] = agent
       if rollout_length % agent.batch_steps != 0:
         raise ValueError(f'agent batch steps ({agent.batch_steps}) must divide rollout length ({rollout_length})')
+      if collect_policy_chunks and rollout_length % getattr(agent.policy, 'frame_skip', 1):
+        raise ValueError('frame_skip must divide rollout_length when collecting policy chunks')
 
       if all(b == a + 1 for a, b in zip(ports, ports[1:])):
         env_slice = slice((ports[0] - 1) * num_envs, ports[-1] * num_envs)
@@ -265,7 +274,9 @@ class JaxSimRolloutWorker:
 
     if max_env_runahead < 0:
       raise ValueError('Policy delay cannot accommodate the inference batch_steps.')
-    self._env_runahead = min(max_env_runahead, target_env_runahead)
+    # Observe resets before submitting the next input so the chunk agent can
+    # clear its delay queue before any old-episode input reaches the new game.
+    self._env_runahead = 0 if collect_policy_chunks else min(max_env_runahead, target_env_runahead)
     logging.info("env_runahead=%d", self._env_runahead)
 
     self._async_envs = async_envs
@@ -310,7 +321,11 @@ class JaxSimRolloutWorker:
     if self.layout.uses_replay:
       if not async_envs or use_fake_envs or not per_agent_outputs:
         raise ValueError('Fresh practice and endgame replay require real async sim envs and per-agent outputs')
-      if any(info.agent._batch_steps == 0 for info in self._agents):
+      if collect_policy_chunks and any(
+          g.scenario.source or g.scenario.capture for g in self.layout.groups):
+        raise ValueError('Frameskip RL does not support captured replay inputs')
+      if any(info.agent._batch_steps == 0 and (
+          not collect_policy_chunks or info.agent.policy.frame_skip == 1) for info in self._agents):
         raise ValueError('Endgame replay requires batched JAX inference')
       delays = {info.agent.delay for info in self._agents}
       if len(delays) != 1:
@@ -458,7 +473,7 @@ class JaxSimRolloutWorker:
         elapsed = time.perf_counter() - pop_start
         elapsed_per_port = elapsed / len(agent_info.ports)
         for port in agent_info.ports:
-          timings[f'agent_pop'][port] += elapsed_per_port
+          timings['agent_pop'][port] += elapsed_per_port
 
     self._prev_agent_outputs.append(agent_outputs)
 
@@ -487,6 +502,11 @@ class JaxSimRolloutWorker:
         [] for _ in self._agents
     ]
 
+    chunk_buffers = [[] for _ in self._agents]
+    chunk_widths = [
+        getattr(info.agent.policy, 'frame_skip', 1) if self._collect_policy_chunks else 1
+        for info in self._agents
+    ]
     initial_states = [
         agent_info.agent.hidden_state
         for agent_info in self._agents
@@ -562,6 +582,17 @@ class JaxSimRolloutWorker:
           agent.set_teammate_name_code(self._teammate_names[t, agent_info.env_slice])
         if self._replay_history is None:
           filtered_game = agent.push(agent_inputs.game, agent_inputs.needs_reset)
+        elif chunk_widths[agent_index] > 1:
+          startup = None
+          if t % chunk_widths[agent_index] == 0 and agent.delay:
+            from slippi_ai.sim_env.endgames import encode_selected
+            inputs = self._env.replay_inputs
+            mask = inputs.previous_forced[agent_info.env_slice]
+            if mask.any():
+              previous = slice_map(agent_info.env_slice, inputs.previous)
+              startup = (encode_selected(agent.embed_controller, previous, mask), mask)
+          filtered_game = agent.push(agent_inputs.game, agent_inputs.needs_reset,
+                                     startup=startup)
         else:
           replay = slice_map(agent_info.env_slice, self._env.replay_inputs)
           from slippi_ai.sim_env.endgames import encode_selected
@@ -571,6 +602,10 @@ class JaxSimRolloutWorker:
                                   self._seed_buffers[agent_index])
           filtered_game = agent.push(agent_inputs.game, agent_inputs.needs_reset,
                      forced=(recorded, replay.forced, seed, replay.seed_forced))
+
+        skip = chunk_widths[agent_index]
+        if skip > 1 and t % skip == 0:
+          chunk_buffers[agent_index].append(agent.chunk_context)
 
         if agent.observation_filter.config.animation.mask:
           observations.copy_filtered_actions(
@@ -631,8 +666,15 @@ class JaxSimRolloutWorker:
         else:
           slice_trajectory = lambda x: x[:, env_slice]
         states = fast_map(slice_trajectory, state_buffer.time_major)
+        policy_chunks = ()
+        if chunk_buffers[i]:
+          previous, resets = zip(*chunk_buffers[i])
+          policy_chunks = PolicyChunkContext(
+              jax.tree.map(lambda x: jnp.swapaxes(x, 1, 2), jax_stack(list(previous))),
+              np.stack(resets))
         trajectory = Trajectory(
             states=encode_game(states.game),
+            policy_chunks=policy_chunks,
             name=slice_trajectory(self._names),
             teammate_name=(slice_trajectory(self._teammate_names)
                            if getattr(agent.policy, 'teammate_name_conditioning', False) else ()),

@@ -94,7 +94,8 @@ class DynamicPolicyScaleTest(unittest.TestCase):
 
   def test_microbatched_fp16_overflow_backs_off_and_next_batch_updates(self):
     class OverflowLearner(learner.Learner):
-      def ppo_loss(self, policy, advantages, teacher_logits, trajectory, win_targets=()):
+      def ppo_loss(self, policy, advantages, teacher_logits, trajectory, win_targets=(),
+                   *, on_policy=False):
         kernel = next(x for x in jax.tree.leaves(nnx.state(policy, nnx.Param)) if x.ndim == 2)
         features = jnp.ones((128, kernel.shape[0]), kernel.dtype)
         anchor = (features @ kernel).astype(jnp.float32).sum() / 128

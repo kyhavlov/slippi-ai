@@ -7,7 +7,6 @@ import jax
 import jax.numpy as jnp
 import melee
 import numpy as np
-import optax
 from flax import nnx
 
 from slippi_ai import data, flag_utils, reward
@@ -308,6 +307,24 @@ class JaxRlLearnerTest(unittest.TestCase):
           for t in range(len(resets) - delay - 1)])
       np.testing.assert_array_equal(
           learner.valid_policy_step_mask(resets, delay), expected)
+
+  def test_chunk_policy_keeps_terminal_prefix_at_every_phase(self):
+    length, delay, skip = 42, 18, 6
+    resets = np.zeros((length + 1, skip), bool)
+    resets[delay + 1 + np.arange(skip), np.arange(skip)] = True
+    trajectory = Trajectory(states=(), name=(), actions=(), rewards=(),
+        is_resetting=resets, initial_state=(), delayed_actions=[])
+    slots, _ = learner.chunk_policy_weights(trajectory, delay, skip)
+    np.testing.assert_array_equal(slots[0], np.arange(skip)[:, None] < np.arange(skip))
+
+    weights = np.ones((length + 1, skip), np.float32)
+    weights[delay + 2, :] = 0
+    trajectory = trajectory._replace(
+        is_resetting=np.zeros_like(resets), loss_weights=LossWeights(weights, weights))
+    slots, chunk_weights = learner.chunk_policy_weights(trajectory, delay, skip)
+    self.assertFalse(np.any(slots[0]))
+    self.assertFalse(np.any(chunk_weights[0]))
+    self.assertTrue(np.all(slots[1:]))
 
   def test_recorded_actions_cannot_overflow_masked_ppo_gradients(self):
     config = embed.EmbedConfig()

@@ -15,6 +15,10 @@ from slippi_ai.data import StateAction
 from slippi_ai.policy_types import Platform, SampleOutputs, ControllerType
 from slippi_ai.jax import networks, policies, jax_utils
 
+# Resetting one lane otherwise dispatches a separate kernel per action leaf.
+_mask_reset = jax.jit(networks.where_pytree)
+
+
 class DType(enum.Enum):
   FP32 = 'float32'
   FP16 = 'float16'
@@ -72,7 +76,8 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
           lambda x: jnp.broadcast_to(x, (policy.frame_skip, *x.shape)), neutral)
       self._prev_controller = self._neutral_block
       self._pending_actions = deque()
-      self._pending_reset = np.zeros(batch_size, bool)
+      self._reset_slots = np.zeros(batch_size, np.int32)
+      self.chunk_context = None
 
     if rngs is None:
       rngs = nnx.Rngs(seed)
@@ -114,6 +119,9 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     if isinstance(dtype, str):
       dtype = DType(dtype)
     self._dtype = dtype
+    if policy.frame_skip > 1:
+      self._neutral_output = jax.device_put(
+          jax_utils.cast_floats_to_dtype(self._neutral_output, dtype.dtype))
 
     if dtype is not DType.FP32:
       sample = jax_utils.with_compute_dtype(sample, dtype.dtype)
@@ -242,9 +250,11 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       self,
       game: Game,
       needs_reset: agents.BoolArray,
+      startup=None,
+      replay_block=None,
   ) -> SampleOutputs[ControllerType]:
     """Doesn't take into account delay."""
-    sample_outputs = self.step_device(game, needs_reset)
+    sample_outputs = self.step_device(game, needs_reset, startup, replay_block)
     jax.copy_to_host_async(sample_outputs.controller_state)
     return sample_outputs
 
@@ -252,6 +262,8 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       self,
       game: Game,
       needs_reset: agents.BoolArray,
+      startup=None,
+      replay_block=None,
   ) -> SampleOutputs[ControllerType]:
     """Sample an action and leave the output tree on device."""
     if self._policy.frame_skip == 1:
@@ -259,21 +271,31 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       self._prev_controller = output.controller_state
       return output
 
-    self._pending_reset |= needs_reset
+    # On a mid-block reset, the new episode receives neutral inputs until
+    # the next decision. Only the preceding slots belong to practice startup.
+    skip = self._policy.frame_skip
+    self._reset_slots[needs_reset] = skip - len(self._pending_actions)
+    reset = self._reset_slots > 0
     if not self._pending_actions:
-      if self._pending_reset.any():
-        self._prev_controller = jax.tree.map(
-            lambda neutral, previous: jax_utils.where(
-                self._pending_reset[None, :], neutral, previous),
-            self._neutral_block, self._prev_controller)
-      outputs, self._prev_controller = self._policy_step(game, self._pending_reset.copy())
+      if reset.any():
+        block = self._neutral_block
+        if startup is not None:
+          controller, forced = startup
+          scripted = (np.arange(skip)[:, None] < self._reset_slots) & forced
+          block = _mask_reset(scripted, controller, block)
+        self._prev_controller = _mask_reset(reset[None, :], block, self._prev_controller)
+      if replay_block is not None:
+        controller, selected = replay_block
+        self._prev_controller = _mask_reset(selected, controller, self._prev_controller)
+      self.chunk_context = (self._prev_controller, reset)
+      outputs, self._prev_controller = self._policy_step(game, reset)
       self._pending_actions.extend(outputs)
-      self._pending_reset.fill(False)
+      self._reset_slots.fill(0)
+      return self._pending_actions.popleft()
 
     output = self._pending_actions.popleft()
-    if self._pending_reset.any():
-      neutral = jax_utils.cast_floats_to_dtype(self._neutral_output, self._dtype.dtype)
-      output = networks.where_pytree(self._pending_reset, neutral, output)
+    if reset.any():
+      output = _mask_reset(reset, self._neutral_output, output)
     return output
 
   def _policy_step(self, game, needs_reset):

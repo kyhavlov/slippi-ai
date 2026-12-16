@@ -143,6 +143,27 @@ class FrameskipTest(unittest.TestCase):
     np.testing.assert_array_equal(np.asarray(outputs)[18:, 1], expected)
     np.testing.assert_array_equal(np.asarray(outputs)[20:, 0], np.full(22, neutral[0]))
 
+  def test_practice_startup_history_at_each_reset_phase(self):
+    config = frameskip_config()
+    policy = make_policy(config)
+    actor = eval_lib.build_delayed_agent(
+        state=dict(config=dataclasses.asdict(config), state=dict(policy=policy.get_state()),
+                   name_map={'Cody': 0}),
+        name='', console_delay=0, batch_size=6, compile=False)
+    game = policy.network.dummy((6,)).state
+    neutral = actor.dummy_sample_outputs.controller_state
+    held = neutral._replace(buttons=neutral.buttons._replace(A=np.ones(6, dtype=bool)))
+    # Lane j resets on frame j (1..6). The next decision at 6 predicts
+    # actions for 24..29. Its previous block 18..23 has j held inputs.
+    phases = np.arange(1, 7)
+    for t in range(7):
+      reset = phases == t
+      actor.push(game, reset, startup=(held, phases <= t))
+      actor.pop()
+    previous, reset = actor.chunk_context
+    np.testing.assert_array_equal(reset, np.ones(6, dtype=bool))
+    np.testing.assert_array_equal(previous.buttons.A, np.arange(6)[:, None] < phases)
+
   def test_arrow_window_pads_partial_action_block(self):
     rows = np.arange(50)
     ports = np.asarray((rows >= 24) * 2, dtype=np.uint8)
