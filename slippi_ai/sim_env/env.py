@@ -253,7 +253,7 @@ class SimBatchedEnvironment:
     self.team_pass_frames = np.zeros(num_envs, np.uint8)
     self.team_hold_counts = np.zeros((num_envs, *team_holds.SHAPE), np.uint32)
     self._team_holds = (team_holds.Tracker(num_envs, TEAM_IDS[self._num_players])
-                        if collect_team_holds and self._num_players > 2 else None)
+                        if collect_team_holds and self._num_players > 2 and not self.scenario.bank else None)
     self._hold_windows = np.empty((num_envs, 4), punish.WINDOW_DTYPE)
 
     # Previous-controller observations are policy-visible, so they live beside
@@ -329,7 +329,10 @@ class SimBatchedEnvironment:
     self._scenario.mark_reward_frames(output, env_slice)
 
   def stop(self):
-    self._env.close()
+    try:
+      self._scenario.close()
+    finally:
+      self._env.close()
 
   def write_outcomes(self, output, needs_reset, env_slice=None):
     if env_slice is None:

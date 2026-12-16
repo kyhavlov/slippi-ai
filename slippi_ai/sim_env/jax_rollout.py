@@ -318,6 +318,13 @@ class JaxSimRolloutWorker:
         self._scenario_metrics[group.name] = metrics
 
     self._replay_history = None
+    self._recorded_blocks = None
+    if any(g.scenario.bank for g in self.layout.groups):
+      from slippi_ai.sim_env.replay_bank import RecordedBlock
+      if not collect_policy_chunks or any(
+          (info.agent.policy.frame_skip, info.agent.delay) != (6, 18) for info in self._agents):
+        raise ValueError('Replay practice requires chunk recording and 18/6 timing')
+      self._recorded_blocks = [RecordedBlock(len(info.agent.name_code)) for info in self._agents]
     if self.layout.uses_replay:
       if not async_envs or use_fake_envs or not per_agent_outputs:
         raise ValueError('Fresh practice and endgame replay require real async sim envs and per-agent outputs')
@@ -591,8 +598,12 @@ class JaxSimRolloutWorker:
             if mask.any():
               previous = slice_map(agent_info.env_slice, inputs.previous)
               startup = (encode_selected(agent.embed_controller, previous, mask), mask)
+          block = None
+          if self._recorded_blocks is not None:
+            block = self._recorded_blocks[agent_index].step(
+                self._env.replay_frame[agent_info.env_slice], agent_inputs.needs_reset, agent)
           filtered_game = agent.push(agent_inputs.game, agent_inputs.needs_reset,
-                                     startup=startup)
+                                     startup=startup, replay_block=block)
         else:
           replay = slice_map(agent_info.env_slice, self._env.replay_inputs)
           from slippi_ai.sim_env.endgames import encode_selected

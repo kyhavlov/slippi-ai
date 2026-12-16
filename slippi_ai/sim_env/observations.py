@@ -196,6 +196,32 @@ def copy_controller_slice(dst: Controller, src: Controller, target: slice):
     getattr(dst.buttons, name)[target] = getattr(src.buttons, name)
 
 
+def reorder_replay_players(frame, slots, sources):
+  """Reorder a private frame buffer in place, including references to fighters.
+
+  For each lane and role, slots indexes native observation storage, while
+  sources indexes controllers and item owners. They can differ by viewpoint.
+  """
+  n = sources.shape[1]
+  for field in ('slots', 'followers'):
+    if field not in frame.dtype.fields:
+      continue
+    players = frame[field]
+    dst = players[:, :n]
+    dst[:] = np.take_along_axis(players, slots, axis=1)
+    dst['source_player'] = np.arange(n)
+    dst['team_id'] = TEAM_IDS[n]
+
+  items = frame['items']
+  exists = items['exists'] != 0
+  if exists.any():
+    # Read every match from the original IDs so cyclic swaps cannot alias.
+    # Keep unowned (-1) and inactive items unchanged.
+    original = items['owner'].copy()
+    for role in range(n):
+      items['owner'][exists & (original == sources[:, role, None])] = role
+
+
 def _slots_by_source(slots: SlotsView, num_players: int = 2) -> dict[int, PlayerSlotView]:
   result = {}
   for i in range(slots.shape[1]):

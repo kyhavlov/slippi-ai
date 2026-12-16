@@ -9,6 +9,7 @@ import numpy as np
 from slippi_ai import controller_nerfs as execution_lib
 from slippi_ai import utils
 from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE
+from slippi_ai.sim_env.observations import reorder_replay_players
 from slippi_ai.types import BoolArray, Buttons, Controller, Stick
 
 
@@ -272,11 +273,8 @@ class Receiver:
     np.copyto(self.output.view(np.uint8), frame.view(np.uint8))
     warming = np.flatnonzero(self.warmup)
     self.output[warming] = self.frames[self.age[warming], warming]
-    ordered = np.take_along_axis(self.output['slots'], self.slot_order, axis=1)
-    np.copyto(self.output['slots'].view(np.uint8), ordered.view(np.uint8))
-    self.output['slots']['source_player'] = np.arange(4)
-    if self.num_players == 3:
-      self.output['slots']['team_id'] = (0, 1, 1, 0)
+    # The fourth player can still be present in the recorded 2v1 lead-in.
+    reorder_replay_players(self.output, self.slot_order, self.sources)
     override = np.flatnonzero(self.age <= self.bank.prefix)
     for port in range(1, 5):
       if override.size:

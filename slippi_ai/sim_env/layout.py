@@ -68,10 +68,12 @@ class Layout:
 
   @classmethod
   def allocate(cls, scenarios, num_envs, worker_size=1):
-    """Allocate whole workers by largest remainder, keeping declared order."""
+    """Largest remainder in workers, or individual lanes for rare replay tasks."""
+    scenarios = tuple(s for s in scenarios if s.weight > 0)
+    if any(s.bank for s in scenarios):
+      worker_size = 1
     if num_envs < 1 or worker_size < 1 or num_envs % worker_size:
       raise ValueError('num_envs must be positive and divisible by inner_batch_size')
-    scenarios = tuple(s for s in scenarios if s.weight > 0)
     if not scenarios:
       raise ValueError('At least one scenario must have positive weight')
     weights = np.asarray([s.weight for s in scenarios], np.float64)

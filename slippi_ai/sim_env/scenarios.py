@@ -14,10 +14,10 @@ from slippi_ai.sim_env.observations import TEAM_IDS
 # Team that earns the terminal reward when the objective is met.
 NATIVE_OBJECTIVE_TEAMS = {
     'armada_shine': 1, 'tech_chase': 1, 'rest_punish': 1, 'rest_wake': 0}
-OBJECTIVE_TEAMS = NATIVE_OBJECTIVE_TEAMS
+OBJECTIVE_TEAMS = {**NATIVE_OBJECTIVE_TEAMS, 'replay_1v1': 1, 'replay_2v2': 1}
 PLAYER_COUNTS = {'1v1': 2, '2v1': 3, '2v2': 4, 'combo': 3, 'edgeguard_1v1': 2, 'edgeguard_2v1': 3,
                  'team_save': 4, 'armada_shine': 2, 'tech_chase': 2, 'rest_punish': 2,
-                 'rest_wake': 4}
+                 'rest_wake': 4, 'replay_1v1': 2, 'replay_2v2': 4}
 CHARACTERS = (1, 22, 7, 18, 2, 9, 15, 14)
 POLICIES = ('main', 'opponent', 'teacher')
 
@@ -111,10 +111,19 @@ class Scenario:
   combo: Combo | None = None
   edgeguard: Edgeguard | None = None
   team_save: TeamSave | None = None
+  bank: str = ''
+  tasks: tuple[str, ...] = ()
+  balance_demonstrations: bool = False
 
   def __post_init__(self):
     if self.type not in PLAYER_COUNTS:
       raise ValueError(f'Unknown scenario type: {self.type}')
+    if self.type.startswith('replay_'):
+      from slippi_ai.sim_env.replay_scores import SINGLES, DOUBLES
+      if not self.bank or not set(self.tasks) <= set(SINGLES if self.num_players == 2 else DOUBLES):
+        raise ValueError('Replay practice requires a bank and compatible tasks')
+    elif self.bank or self.tasks or self.balance_demonstrations:
+      raise ValueError('Only replay scenarios accept bank or tasks')
     if not self.name:
       object.__setattr__(self, 'name', self.type)
     if not self.name or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' for c in self.name):
@@ -186,6 +195,9 @@ class Scenario:
     return self.is_practice or bool(self.source) or self.capture is not None
 
   def make_runtime(self, owner, bank, action_delay, trace_directory):
+    if self.bank:
+      from slippi_ai.sim_env.replay_runtime import ReplayPractice
+      return ReplayPractice(owner, self, bank, action_delay, trace_directory)
     from slippi_ai.sim_env.scenario_runtime import Match, Endgame, Practice
     runtime = Practice if self.is_practice else Endgame if self.type == '2v1' else Match
     return runtime(owner, self, bank, action_delay, trace_directory)
@@ -227,6 +239,8 @@ def from_dict(values):
     values['team_save'] = TeamSave(**team_save)
   if values.get('capture') is not None:
     values['capture'] = Capture(**values['capture'])
+  if 'tasks' in values:
+    values['tasks'] = tuple(values['tasks'])
   if 'policies' in values:
     values['policies'] = tuple(values['policies'])
   if 'characters' in values:

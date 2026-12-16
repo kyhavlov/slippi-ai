@@ -744,7 +744,7 @@ def run(config: Config):
   if config.actor.use_sim_envs:
     if config.opponent.type == OpponentType.CPU:
       raise ValueError('Sim env only supports AI-vs-AI opponents.')
-    if config.actor.async_envs:
+    if config.actor.async_envs and not any(g.scenario.bank for g in sim_layout.groups):
       if config.actor.num_envs % config.actor.inner_batch_size:
         raise ValueError(
             f'num_envs={config.actor.num_envs} must be divisible by '
@@ -785,7 +785,7 @@ def run(config: Config):
       if any(c not in sim_env.SUPPORTED_CHARACTERS or (allowed is not None and c not in allowed)
              for c in characters):
         raise ValueError(f'{spec.name}: character pool is outside the simulator or policy domain')
-      if spec.type in scenario_lib.OBJECTIVE_TEAMS:
+      if spec.type in scenario_lib.OBJECTIVE_TEAMS and not spec.bank:
         required = {'armada_shine': {1, 22}, 'tech_chase': {1, 7, 22}}.get(
             spec.type, {15, *(spec.characters or scenario_lib.CHARACTERS)})
         if not required <= {c.value for c in characters}:

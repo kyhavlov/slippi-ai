@@ -1,7 +1,8 @@
 # Native simulator scenarios
 
 All native training environments are explicit scenarios: full-game `1v1` and
-`2v2`, fresh or captured `2v1` endgames, and `combo`, `edgeguard_1v1` and `edgeguard_2v1` practice, plus `team_save` drills. Different scenarios
+`2v2`, fresh or captured `2v1` endgames, and `combo`, `edgeguard_1v1` and `edgeguard_2v1` practice,
+plus `team_save`, [replay practice](#replay-practice) and the [conversion drills](#conversion-drills). Different scenarios
 may use the same format. Their names, allocations, setup, policy roles, rewards,
 and metrics remain distinct throughout a mixed batch.
 
@@ -22,9 +23,9 @@ Each entry accepts:
 
 | Field | Meaning |
 | --- | --- |
-| `type` | `1v1`, `2v2`, `2v1`, `combo`, `edgeguard_1v1`, `edgeguard_2v1`, or `team_save`; determines the team arrangement. |
+| `type` | `1v1`, `2v2`, `2v1`, `combo`, `edgeguard_1v1`, `edgeguard_2v1`, `team_save`, `replay_1v1`, `replay_2v2`, or a [conversion drill](#conversion-drills). |
 | `name` | Unique identifier for layout, metrics, and capture links; defaults to type. |
-| `weight` | Relative environment allocation, rounded to whole workers. |
+| `weight` | Relative environment allocation, rounded to individual environments for mixes containing a replay bank and whole workers otherwise. |
 | `stocks` | Starting stocks; defaults to four for full games/edgeguards and one for 2v1/combos. |
 | `max_frames` | Native frame-ID limit; omitted inherits the launcher, `-1` disables it. |
 | `policies` | Physical-player order: `main`, `opponent`, or frozen imitation `teacher`. |
@@ -33,6 +34,7 @@ Each entry accepts:
 | `reward` | Overrides for shared `learner.reward` coefficients. |
 | `adjudicate_timeouts` | Omitted follows whether this scenario uses terminal win rewards. |
 | `capture` | Doubles-only bank settings: `capacity` and `warmup`. |
+| `bank`, `tasks` | Replay bank path and optional list of task names. |
 | `source` | A captured 2v1's doubles source scenario; omitted means fresh starts only. |
 | `combo` | Combo-only sampling and defender-controller settings. |
 | `edgeguard` | Edgeguard character pools, start family and defender-controller settings. |
@@ -47,7 +49,7 @@ frozen and contributes no training rows. For example,
 The resolved roles are saved in the scenario list.
 
 Counts use largest-remainder allocation in declared order. Positive entries
-that receive no workers are rejected. Microbatch sizes must divide the actual
+that receive no environments are rejected. Microbatch sizes must divide the actual
 trained-player count, excluding frozen players. Mixed scenarios require async
 environments. Current training policy excludes Fountain of Dreams from every scenario, including singles.
 
@@ -62,6 +64,67 @@ owns one bank; any 2v1 entry naming it as `source` draws from that bank. An empt
 bank uses the existing fresh three-player start. Captures retain exact fighter
 state, names, controller execution, and a recorded recurrent/input warmup prefix.
 The prefix must cover the policy delay. Banks start empty on process restart.
+
+## Replay practice
+
+A bank contains compressed simulator saves, recent observations and controller
+history. Build it from the canonical catalog and one or more roots containing
+the regenerated archives. Use the same simulator build for extraction and
+playback, including stored fighter fields and contact attribution. Native
+saves contain callback offsets. The loader checks the SHA-256 of the loaded
+binary before restoring a state. Rebuild the bank from the original replay
+sources if the fingerprint is absent or different. Use the
+corpus split seed and test fraction from the imitation config.
+
+| Task | Handoff and technique diagnostic |
+| --- | --- |
+| `dair`, `up_b` | After the previous hit. Marth must hit again and KO before recovery. The human finisher only determines the pool. |
+| `marth_gimp` | After the launch, before interception. Finish the stock with a new hit before the spacie recovers. |
+| `armada_shine` | After the launch. The defender follows the recorded approach until the interception, then aims toward stage and attempts a wall tech after a shine. Give the defender the teacher slot. |
+| `fox_shine_gimp` | After the setup. Count a live hit and KO before recovery. The separate `shine_ko` diagnostic requires an offstage shine as the last hit within 90 frames of the KO. |
+| `rest`, `shield_break` | Wake the disabled partner with friendly contact, see them recover and keep both partners alive for 120 frames after contact. |
+| `teammate_save_candidate` | Hit the helpless offstage partner and get them back to safety within 180 frames. This does not establish certain death without help. |
+| `grab_break_ko` | Begin in a hold. The helper must break the grip without also hitting the captive. Require a KO within 300 frames without another hit or recovery. |
+| `throw_body_candidate` | Begin in a hold. Detect the thrown player's collision with the other opponent by damage source, throw timing, hitlag, combo or move change and proximity. This is a proxy. |
+
+An example entry for an existing RL config follows. In singles use
+`type = "replay_1v1"` and `policies = ["teacher", "main"]`. Use one scenario
+per task to control shares separately. A list of tasks samples uniformly
+over eligible starts in the combined pool. Set `balance_demonstrations = true`
+to draw equal shares of demonstrated and opportunity starts from a bank
+containing both. This changes practice sampling only.
+
+Replay groups inherit ordinary combat rewards. Strict technique detection
+stops independently of live play. For example, a throw ends the grab-break
+attempt in the diagnostic while the policy continues playing for up to
+360 frames after release and can earn a KO by any means. Held-out wakeup comparisons retain the full 120-frame check. When
+practice cuts earlier, count a wake after both partners survive the full
+60-frame recovery tail. The six shine,
+grab and rescue drills retain 60 frames after target death or safety
+(except that returning to safety does not end a grab punish). A subsequent
+death takes precedence. A real match result ends immediately. An artificial
+cut uses the critic at the final live observation. `frames` covers live
+play, `live_frames` covers the technique diagnostic, and `target_death`
+records a stock loss even after the diagnostic ends.
+
+```toml
+[[config.actor.scenarios]]
+name = "wake"
+type = "replay_2v2"
+bank = "bank.zip"
+tasks = ["rest"]
+weight = 0.001
+policies = ["teacher", "main", "main", "teacher"]
+```
+
+Role order is opponent, initiator, partner, opponent. The grabber initiates
+a grab break and the helper initiates a wake or save. Both teams use live policies from handoff in doubles. The 18/6 actor sees 54–59 frames of recorded
+history, including the preceding action chunk at each decision. The first
+live input uses the observation 18 frames earlier. A grab can already be in
+effect when the initial decision still sees its approach. Replay history
+contributes no policy or value targets. Training samples the practice
+partition and evaluation enumerates the evaluation partition. The evaluation
+CLI uses 18/6 policies, a shared name allowlist and SDI limits only.
 
 ## Animation visibility
 
@@ -92,7 +155,8 @@ the setup while the simulator supplies their inputs.
 
 The Rest drills sample the other roles from the eight practice characters
 unless `characters` limits that pool. The native Armada drill generates
-starts. Policies trained with stored
+starts. Use the verified replay-practice bank above for human starts.
+Policies trained with stored
 fighter state require MSL bindings that expose `MslObservationPlayer.stored`.
 
 ## Ownership and extension points

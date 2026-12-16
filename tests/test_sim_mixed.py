@@ -164,6 +164,16 @@ class MixedLayoutTest(unittest.TestCase):
       self.assertTrue(np.isfinite(weight).all())
       self.assertFalse(weight.any())
 
+  def test_rare_replay_scenario_uses_fractional_worker(self):
+    layout = Layout.allocate([Scenario(type='2v2', weight=999),
+                              Scenario(type='replay_2v2', bank='bank.zip',
+                                       tasks=('grab_break_ko',), weight=1)], 2880, 72)
+    self.assertEqual([g.num_envs for g in layout.groups], [2877, 3])
+    self.assertEqual(layout.groups[1].scenario.policies,
+                     ('opponent', 'main', 'main', 'opponent'))
+    with self.assertRaises(ValueError):
+      Scenario(type='replay_1v1', bank='bank.zip', tasks=('rest',))
+
   def test_worker_allocation_and_player_layout(self):
     layout = Layout.allocate([Scenario(type=t, weight=w) for t,w in
                               [('1v1',2), ('2v1',1), ('2v2',2)]], 1280, 64)

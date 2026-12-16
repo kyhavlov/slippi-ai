@@ -23,6 +23,9 @@ class Match:
     self.recorder = None
     self.requested = self.recorded = None
 
+  def close(self):
+    """Release resources owned by the scenario."""
+
   def initialize(self):
     o = self.owner
     if self.spec.capture is not None:
