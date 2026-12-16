@@ -139,6 +139,11 @@ games use `dataset.synthetic_game_name`. The older
 `randomize_synthetic_demo_names` option includes the empty code and
 applies only to generated clips.
 
+Set `policy.teammate_name_conditioning = true` to give the JAX policy a
+separate teammate tag from the same name map. The loader resolves it from
+the teammate's replay port in human doubles. Singles, generated examples
+and teammates outside the name map use the empty code.
+
 ## Loading and resuming training
 
 `data.num_workers` sets the reader process count for each of the training

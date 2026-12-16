@@ -118,6 +118,7 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
   if not ai_ports:
     raise ValueError('No AI ports were provided for fused inference.')
 
+  teammate_ports = dict(zip(PORTS, reversed(PORTS)))
   agent_groups = []
   for group_ports in _group_ai_ports(ai_ports):
     agent_config = dict(PLAYERS[group_ports[0]].value['ai'])
@@ -148,6 +149,10 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
         batch_size=len(group_ports),
         console_delay=DOLPHIN.value['online_delay'],
         name=names,
+        teammate_name=[
+            PLAYERS[teammate_ports[port]].value['ai']['name'] or ''
+            if teammate_ports[port] in ai_ports else '' for port in group_ports
+        ],
         async_inference=False,
         threaded_inference=threaded_inference,
         **agent_config,
@@ -175,7 +180,6 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
       **dolphin_lib.DolphinConfig.kwargs_from_flags(DOLPHIN.value),
   )
 
-  teammate_ports = dict(zip(PORTS, reversed(PORTS)))
   player_orders = {
       port: _doubles_player_order(port, teammate_ports[port])
       for port in ai_ports
@@ -262,12 +266,17 @@ def _run_unfused_loop(players: dict[int, dolphin_lib.Player]):
   for port, teammate_port in zip(PORTS, reversed(PORTS)):
     player = players[port]
     if isinstance(player, dolphin_lib.AI):
-      '''if port == 1 or port == 4:'''
+      teammate_name = ''
+      if isinstance(players[teammate_port], dolphin_lib.AI):
+        teammate_config = PLAYERS[teammate_port].value['ai']
+        if teammate_config['name_change_mode'] == eval_lib.NameChangeMode.FIXED:
+          teammate_name = teammate_config['name'] or ''
       agent = eval_lib.build_agent(
           port=port,
           teammate_port=teammate_port,
           opponent_port=2 if port == 1 or port == 4 else 1,
           console_delay=DOLPHIN.value['online_delay'],
+          teammate_name=teammate_name,
           **PLAYERS[port].value['ai'],
       )
       agent.start()

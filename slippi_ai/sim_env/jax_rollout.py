@@ -20,7 +20,7 @@ from slippi_ai import data
 from slippi_ai import sim_env
 from slippi_ai import utils
 from slippi_ai.sim_env.observations import (
-    OUTCOME_DTYPE, build_trajectory_buffer, trajectory_buffer_from_struct,
+    OUTCOME_DTYPE, TEAM_IDS, build_trajectory_buffer, trajectory_buffer_from_struct,
     validate_checkpoint_observations,
 )
 from slippi_ai.sim_env.layout import Layout, loss_weights
@@ -43,7 +43,7 @@ class AgentInfo(tp.NamedTuple):
   env_to_port_slices: tuple[slice, ...]
   agent_to_port_slices: tuple[slice, ...]
   name_lookup: np.ndarray | None = None
-  # buffer: _TrajectoryStateBuffer
+  teammate_lookup: np.ndarray | None = None
 
 @jit
 def jax_stack(list_of_trees: list[T]) -> T:
@@ -143,6 +143,7 @@ class JaxSimRolloutWorker:
         raise ValueError('agent_indices must partition the complete player batch')
 
     self._agents: list[AgentInfo] = []
+    name_maps = []
     execution_configs = [{} for _ in range(num_envs)]
     execution_ports = np.concatenate([np.repeat(np.arange(1, g.num_players + 1), g.num_envs)
                                        for g in self.layout.groups])
@@ -217,6 +218,7 @@ class JaxSimRolloutWorker:
             allowed = self.matchmaking[group.name].for_port(int(port) - 1, group.num_players)
             if any(name_lookup[n] < 0 for names in allowed for n in names):
               raise ValueError('Character/name allowlist references a name absent from the checkpoint')
+      name_maps.append(kwargs['state'].get('name_map', {}))
       self._agents.append(AgentInfo(
           agent=agent,
           ports=ports,
@@ -228,6 +230,8 @@ class JaxSimRolloutWorker:
 
     if not self._flat_actions and given_ports != set(self.ports):
       raise ValueError(f'Got agent kwargs for ports {given_ports}, expected {self.ports}')
+
+    self._teammate_names = self._setup_teammate_names(name_maps)
 
     # Initialize prev_agent_outputs queues with a single dummy action
     self._prev_agent_outputs = collections.deque[list[SampleOutputs]]()
@@ -342,6 +346,49 @@ class JaxSimRolloutWorker:
     # Start env runahead
     for _ in range(self._env_runahead):
       self._push_actions()
+
+  def _setup_teammate_names(self, name_maps) -> np.ndarray | None:
+    enabled = [getattr(info.agent.policy, 'teammate_name_conditioning', False)
+               for info in self._agents]
+    if not any(enabled):
+      return None
+
+    # Each layout group is port-major. An unpaired port indexes the final,
+    # unknown-name entry in the static names or dynamic lookup table.
+    rows = np.full(self._num_players, -1, dtype=np.intp)
+    for group in self.layout.groups:
+      teams = TEAM_IDS[group.num_players]
+      ports = np.arange(group.player_slice.start, group.player_slice.stop).reshape(
+          group.num_players, group.num_envs)
+      for port, team in enumerate(teams):
+        teammates = [p for p, other in enumerate(teams) if other == team and p != port]
+        if teammates:
+          rows[ports[port]] = ports[teammates[0]]
+
+    self._teammate_rows = rows
+    codes = np.zeros((self._rollout_length + 1, self._num_players), dtype=data.NAME_DTYPE)
+    if not self.matchmaking:
+      profiles = np.full(self._num_players + 1, '', dtype=object)
+      for info, name_map in zip(self._agents, name_maps):
+        names_by_code = {}
+        for name, code in name_map.items():
+          names_by_code.setdefault(code, name)
+        assigned = np.broadcast_to(info.agent.name_code, profiles[info.env_slice].shape)
+        profiles[info.env_slice] = [names_by_code.get(int(code), '') for code in assigned]
+
+    for index, (info, name_map) in enumerate(zip(self._agents, name_maps)):
+      if not enabled[index]:
+        continue
+      if self.matchmaking:
+        lookup = np.array([eval_lib.teammate_name_code(name_map, name)
+                           for name in (*self._name_catalog, '')], dtype=data.NAME_DTYPE)
+        self._agents[index] = info._replace(teammate_lookup=lookup)
+      else:
+        teammate_codes = np.array([eval_lib.teammate_name_code(name_map, name)
+                                   for name in profiles[rows[info.env_slice]]], dtype=data.NAME_DTYPE)
+        codes[:, info.env_slice] = teammate_codes
+        info.agent.set_teammate_name_code(teammate_codes)
+    return codes
 
   def start(self):
     pass
@@ -475,6 +522,12 @@ class JaxSimRolloutWorker:
           if np.any(names < 0):
             raise RuntimeError('Simulator assigned a name missing from this player checkpoint')
         self._names[t, info.env_slice] = names
+      if self._teammate_names is not None and self.matchmaking:
+        for info in self._agents:
+          if info.teammate_lookup is not None:
+            rows = self._teammate_rows[info.env_slice]
+            ids = np.where(rows >= 0, self._assignments[t]['name'][rows], -1)
+            self._teammate_names[t, info.env_slice] = info.teammate_lookup[ids]
       if self._replay_history is not None:
         np.copyto(self._replay_raw[t].view(np.uint8), self._env.replay_frame.view(np.uint8))
 
@@ -505,6 +558,8 @@ class JaxSimRolloutWorker:
         push_start = time.perf_counter()
         if agent_info.name_lookup is not None:
           agent.set_name_code(self._names[t, agent_info.env_slice])
+        if agent_info.teammate_lookup is not None:
+          agent.set_teammate_name_code(self._teammate_names[t, agent_info.env_slice])
         if self._replay_history is None:
           filtered_game = agent.push(agent_inputs.game, agent_inputs.needs_reset)
         else:
@@ -579,6 +634,8 @@ class JaxSimRolloutWorker:
         trajectory = Trajectory(
             states=encode_game(states.game),
             name=slice_trajectory(self._names),
+            teammate_name=(slice_trajectory(self._teammate_names)
+                           if getattr(agent.policy, 'teammate_name_conditioning', False) else ()),
             actions=actions,
             rewards=(),
             is_resetting=states.needs_reset,
@@ -619,6 +676,8 @@ class JaxSimRolloutWorker:
           trajectories[port] = Trajectory(
               states=encode_game(states.game),
               name=slice_trajectory(self._names),
+              teammate_name=(slice_trajectory(self._teammate_names)
+                             if getattr(agent.policy, 'teammate_name_conditioning', False) else ()),
               actions=slice_map((slice(None), agent_to_port_slice), actions),
               rewards=(),
               is_resetting=states.needs_reset,

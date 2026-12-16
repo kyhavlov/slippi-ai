@@ -718,12 +718,11 @@ def get_state_action_embedding(
   embed_action: Embedding[Action, Any],
   num_names: int,
 ) -> StructEmbedding[StateAction]:
-  embedding = StateAction(
-      state=embed_game,
-      action=embed_action,
-      name=OneHotEmbedding('name', num_names, dtype=NAME_DTYPE),
-  )
-  return struct_embedding_from_nt("state_action", embedding)
+  return ordered_struct_embedding("state_action", [
+      ('state', embed_game),
+      ('action', embed_action),
+      ('name', OneHotEmbedding('name', num_names, dtype=NAME_DTYPE)),
+  ], StateAction)
 
 def _stick_to_str(stick):
   return f'({stick[0].item():.2f}, {stick[1].item():.2f})'

@@ -55,6 +55,7 @@ def policy_from_configs(
       network_config=network_config,
       opponent_pooling=policy_config.opponent_pooling,
       frame_skip=policy_config.frame_skip,
+      teammate_name_conditioning=policy_config.teammate_name_conditioning,
   )
 
   controller_head = controller_heads.construct(

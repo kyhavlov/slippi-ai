@@ -564,6 +564,7 @@ class JaxDelayedAgent:
       pack_args: bool = True,
       jit_compile: bool = False,
       jax_param_dtype: str = 'float32',
+      teammate_name_code: int | tp.Sequence[int] = -1,
       seed: int = 0,
       fake: bool = False,
       async_inference: bool = False,
@@ -605,6 +606,7 @@ class JaxDelayedAgent:
         policy=policy,
         batch_size=batch_size,
         name_code=name_code,
+        teammate_name_code=teammate_name_code,
         seed=seed,
         sample_kwargs=sample_kwargs,
         compile=compile,
@@ -661,6 +663,13 @@ class JaxDelayedAgent:
   def set_name_code(self, name_code: tp.Union[int, tp.Sequence[int]]):
     self._agent.set_name_code(name_code)
 
+  def set_teammate_name_code(self, name_code: int | tp.Sequence[int]):
+    self._agent.set_teammate_name_code(name_code)
+
+  @property
+  def chunk_context(self):
+    return self._agent.chunk_context
+
   def step(
       self,
       game: embed.Game,
@@ -706,7 +715,8 @@ class JaxDelayedAgent:
 
     # Names are observation-time inputs: a buffered inference chunk can span
     # several games with different conditioning in the same batch lane.
-    inputs = (self._policy.network.encode_game(game), needs_reset, self.name_code)
+    inputs = (self._policy.network.encode_game(game), needs_reset,
+              self.name_code, self._agent.teammate_name_code)
     if self._input_buffers is None:
       self._input_buffers = self._map_fn(
           lambda x: np.empty((self._batch_steps, *x.shape), x.dtype), inputs)
@@ -736,7 +746,8 @@ class JaxDelayedAgent:
         self._forced_compiled = True
       with self.step_profiler:
         sample_outputs = self._agent.multi_step_encoded(
-            inputs, name_codes=self._input_buffers[2])
+            inputs, name_codes=self._input_buffers[2],
+            teammate_name_codes=self._input_buffers[3])
       for output in sample_outputs:
         self._output_queue.put(output)
       self._input_index = 0
@@ -927,6 +938,10 @@ def get_name_code(state: dict, name: str) -> int:
 
   raise ValueError(f'Nametag must be one of {name_map.keys()}.')
 
+def teammate_name_code(name_map: dict[str, int], name: str) -> int:
+  return name_map.get(name, name_map.get(
+      nametags.normalize_name(name), nametags.max_name_code(name_map)))
+
 def get_name_from_rl_state(state: dict) -> Optional[list[str]]:
   # For RL, we know the name that was used during training.
   # TODO: unify self-train and train-two
@@ -964,6 +979,7 @@ def build_delayed_agent(
     sample_temperature: float = 1.0,
     platform: str = 'auto',
     jax_param_dtype: str = 'float32',
+    teammate_name: str | list[str] = '',
     **agent_kwargs,
 ) -> tp.Union[
     DelayedAgent,
@@ -1043,6 +1059,11 @@ def build_delayed_agent(
   )
   if platform == 'jax':
     kwargs['jax_param_dtype'] = jax_param_dtype
+    if state['config']['policy'].get('teammate_name_conditioning', False):
+      name_map = state.get('name_map', {})
+      kwargs['teammate_name_code'] = (
+          teammate_name_code(name_map, teammate_name) if isinstance(teammate_name, str)
+          else [teammate_name_code(name_map, name) for name in teammate_name])
   return agent_class(**kwargs)
 
 class NameChangeMode(enum.Enum):

@@ -39,6 +39,14 @@ class PolicyBatch(nnx.Module):
   def delay(self):
     return self.template.delay
 
+  @property
+  def frame_skip(self):
+    return self.template.frame_skip
+
+  @property
+  def teammate_name_conditioning(self):
+    return self.template.teammate_name_conditioning
+
   def initial_state(self, batch_size, rngs=None):
     if batch_size % self.count:
       raise ValueError('Player batch must divide evenly across checkpoint blocks')

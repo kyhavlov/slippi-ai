@@ -121,6 +121,7 @@ class StateAction(NamedTuple, Generic[S, ActionT]):
 
   # Encoded name
   name: int
+  teammate_name: int | tuple = ()
 
 class Frames(NamedTuple, Generic[S, ActionT]):
   state_action: StateAction[S, ActionT]

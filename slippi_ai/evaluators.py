@@ -4,7 +4,6 @@ import collections
 import contextlib
 import dataclasses
 import typing as tp
-import cProfile
 
 import numpy as np
 import ray
@@ -56,6 +55,8 @@ class Trajectory(tp.NamedTuple):
   scenario_id: np.ndarray | tuple = ()  # [T+1, B], indexes the compiled scenario list
   combo_rewards: np.ndarray | tuple = ()  # [T, B], extra reward for the current combo attempt
 
+  teammate_name: np.ndarray | tuple = ()  # [T+1, B]
+
   @classmethod
   def batch(cls, trajectories: list['Trajectory']) -> 'Trajectory':
     # TODO: test?
@@ -81,6 +82,7 @@ class Trajectory(tp.NamedTuple):
         policy_seed_mask=1,
         scenario_id=1,
         combo_rewards=1,
+        teammate_name=1,
     )
 
 

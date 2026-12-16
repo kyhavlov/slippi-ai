@@ -1,6 +1,5 @@
 import abc
 import copy
-import functools
 import logging
 import math
 from typing import Any, Callable, Optional, Tuple
@@ -800,6 +799,7 @@ class Embeddings(tp.NamedTuple, tp.Generic[Action]):
     rngs: nnx.Rngs | None = None,
     embed_action: tp.Optional[embed_lib.Embedding[Controller, Action]] = None,
     frame_skip: int = 1,
+    teammate_name_conditioning: bool = False,
   ) -> tp.Self:
     embed_game = config.make_game_embedding(rngs=rngs)
     embed_action = config.make_controller_embedding() if embed_action is None else embed_action
@@ -808,6 +808,7 @@ class Embeddings(tp.NamedTuple, tp.Generic[Action]):
         embed_action=embed_action,
         num_names=num_names,
         frame_skip=frame_skip,
+        teammate_name_conditioning=teammate_name_conditioning,
     )
     return cls(
         config=config,
@@ -875,8 +876,10 @@ class SimpleEmbedNetwork(StateActionNetwork[Action]):
       input_preprocessor: tp.Optional[opponent_pooling_lib.OpponentPoolingPreprocessor],
       network: Network[Array, Array],
       remat: bool = False,
+      teammate_name_conditioning: bool = False,
   ):
     self._embed_module = embed_module
+    self.teammate_name_conditioning = teammate_name_conditioning
     self._input_preprocessor = input_preprocessor
     self._network = network
     self._remat = remat
@@ -892,13 +895,19 @@ class SimpleEmbedNetwork(StateActionNetwork[Action]):
     state = self._network.initial_state(batch_size, rngs)
     return cast_floating_tree(state, jax_utils.module_dtype(self))
 
+  def _fill_teammate_name(self, state_action):
+    if self.teammate_name_conditioning and isinstance(state_action.teammate_name, tuple):
+      return state_action._replace(teammate_name=jnp.full_like(state_action.name, -1))
+    return state_action
+
   def encode(self, state_action: StateAction[S, Controller]) -> StateAction[S, Action]:
-    return self._embed_module.encode(state_action)
+    return self._embed_module.encode(self._fill_teammate_name(state_action))
 
   def encode_game(self, game: Game[S]) -> Game[S]:
     return self._embed_module.encode_game(game)
 
   def _embed(self, state_action: StateAction[S, Action]) -> Array:
+    state_action = self._fill_teammate_name(state_action)
     if self._remat:
       embedded = nnx.remat(apply)(self._embed_module, state_action)
     else:
@@ -1307,6 +1316,8 @@ class EnhancedEmbedModule(nnx.Module, EmbedModule[Action]):
       parts.append(items_embed)
 
     parts.append(tp.cast(Array, default_state_action_embed.name))
+    if not isinstance(default_state_action_embed.teammate_name, tuple):
+      parts.append(tp.cast(Array, default_state_action_embed.teammate_name))
 
     actions = [state_action.action] if self._frame_skip == 1 else state_action.action
     if self._use_controller_rnn:
@@ -1376,6 +1387,7 @@ def build_embed_module(
     num_names: int,
     embed_action: tp.Optional[embed_lib.Embedding[Controller, Action]] = None,
     frame_skip: int = 1,
+    teammate_name_conditioning: bool = False,
 ):
   embeddings = Embeddings.init(
       config=embed_config,
@@ -1383,6 +1395,7 @@ def build_embed_module(
       rngs=rngs,
       embed_action=embed_action,
       frame_skip=frame_skip,
+      teammate_name_conditioning=teammate_name_conditioning,
   )
 
   name = config['name']
@@ -1410,6 +1423,7 @@ def build_embed_network(
     opponent_pooling: tp.Optional[opponent_pooling_lib.OpponentPoolingConfig] = None,
     embed_action: tp.Optional[embed_lib.Embedding[Controller, Action]] = None,
     frame_skip: int = 1,
+    teammate_name_conditioning: bool = False,
 ) -> StateActionNetwork[Action]:
   """Build a SimpleEmbedNetwork from config.
 
@@ -1432,6 +1446,7 @@ def build_embed_network(
       num_names=num_names,
       embed_action=embed_action,
       frame_skip=frame_skip,
+      teammate_name_conditioning=teammate_name_conditioning,
   )
 
   input_size = embed_module.output_size
@@ -1455,4 +1470,5 @@ def build_embed_network(
       embed_module=embed_module,
       input_preprocessor=input_preprocessor,
       network=network,
+      teammate_name_conditioning=teammate_name_conditioning,
   )

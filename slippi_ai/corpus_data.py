@@ -120,6 +120,7 @@ class WindowReader:
         for source, path in self.db.execute("SELECT id,path FROM sources WHERE kind='human'")
     }
     self.encode_name = nametags.name_encoder(name_map)
+    self.teammate_name_conditioning = run['policy'].get('teammate_name_conditioning', False)
     self.filter = observations.ObservationFilter(
         observation_config, require_timing=self.with_timing,
         require_status=run.get('embed', {}).get('player', {}).get('with_status', False))
@@ -246,8 +247,15 @@ class WindowReader:
       if origin == 'human' and name == nametags.DEFAULT_NAME:
         name = self.ranked_master_name
       name_code = self.encode_name(nametags.NAME_UNKNOWN if drop_name else name)
+    teammate_name_codes = ()
+    if self.teammate_name_conditioning:
+      teammate_name = (names.get(teammate, nametags.NAME_UNKNOWN)
+                       if origin == 'human' and not singles and team is not None
+                       else nametags.NAME_UNKNOWN)
+      teammate_name_codes = np.full(size, self.encode_name(teammate_name), np.int32)
     frames = data.Frames(
-        data.StateAction(game, game.p0.controller, np.full(size, name_code, np.int32)),
+        data.StateAction(game, game.p0.controller, np.full(size, name_code, np.int32),
+                         teammate_name=teammate_name_codes),
         np.arange(size) == 0, rewards, action_valid=action_valid,
         value_targets=value_targets, value_valid=np.arange(size - 1) < value_length)
     return data.Batch(frames, 0, data.ChunkMeta(start, stop, info))

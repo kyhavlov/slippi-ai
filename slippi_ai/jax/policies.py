@@ -84,6 +84,10 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     return self._frame_skip
 
   @property
+  def teammate_name_conditioning(self) -> bool:
+    return getattr(self.network, 'teammate_name_conditioning', False)
+
+  @property
   def controller_head(self) -> ControllerHead[ControllerType]:
     return self._controller_head
 
@@ -195,6 +199,7 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
             action=jax.tree.map(
                 lambda t: t[self._delay:], state_action.action),
             name=state_action.name[self._delay:],
+            teammate_name=jax.tree.map(lambda t: t[:unroll_length], state_action.teammate_name),
         ),
         is_resetting=frames.is_resetting[:unroll_length],
         # Only use rewards that follow actions.
@@ -233,7 +238,7 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
 
   def _imitation_block_loss(self, frames, initial_state):
     skip = self.frame_skip
-    state, action, name = frames.state_action
+    state, action, name, teammate_name = frames.state_action
     total, batch = frames.is_resetting.shape
     unroll = total - self.delay - skip
     if unroll <= 0 or unroll % skip:
@@ -250,7 +255,8 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
 
     previous = blocks(self.delay)
     inputs = data.StateAction(
-        state=jax.tree.map(lambda x: x[observe], state), action=previous, name=name[observe])
+        state=jax.tree.map(lambda x: x[observe], state), action=previous, name=name[observe],
+        teammate_name=jax.tree.map(lambda x: x[observe], teammate_name))
     resets = frames.is_resetting[:unroll].reshape(-1, skip, batch).any(axis=1)
     outputs, final_state = self.network.unroll(inputs, resets, initial_state)
 
@@ -370,5 +376,6 @@ class PolicyConfig:
   frame_skip: int = 1
   win_probability: bool = False
   win_probability_state: bool = False
+  teammate_name_conditioning: bool = False
   opponent_pooling: opponent_pooling_lib.OpponentPoolingConfig = (
       utils.field(opponent_pooling_lib.OpponentPoolingConfig))

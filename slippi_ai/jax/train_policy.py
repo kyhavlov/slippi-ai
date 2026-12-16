@@ -335,7 +335,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
     if (config.policy.frame_skip != restore_config.policy.frame_skip or
         config.policy.win_probability != restore_config.policy.win_probability or
         config.policy.win_probability_state != restore_config.policy.win_probability_state or
-        config.policy.opponent_pooling != restore_config.policy.opponent_pooling):
+        config.policy.opponent_pooling != restore_config.policy.opponent_pooling or
+        config.policy.teammate_name_conditioning != restore_config.policy.teammate_name_conditioning):
       raise ValueError('Policy architecture must match the restored checkpoint')
     for key in keys:
       current = getattr(config, key)

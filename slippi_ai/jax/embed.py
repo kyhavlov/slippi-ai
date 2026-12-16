@@ -1136,15 +1136,17 @@ def get_state_action_embedding(
   embed_action: Embedding[Controller, Action],
   num_names: int,
   frame_skip: int = 1,
+  teammate_name_conditioning: bool = False,
 ) -> Embedding[StateAction[tp.Any, Controller], StateAction[tp.Any, Action]]:
   if frame_skip > 1:
     embed_action = ListEmbedding(embed_action, frame_skip)
-  embedding = StateAction(
-      state=embed_game,
-      action=embed_action,
-      name=OneHotEmbedding(
-          'name', num_names,
-          dtype=NAME_DTYPE,
-          one_hot_policy=OneHotPolicy.EMPTY),
-  )
-  return struct_embedding_from_nt("state_action", embedding)
+  fields = [
+      ('state', embed_game),
+      ('action', embed_action),
+      ('name', OneHotEmbedding('name', num_names, dtype=NAME_DTYPE,
+                               one_hot_policy=OneHotPolicy.EMPTY)),
+  ]
+  if teammate_name_conditioning:
+    fields.append(('teammate_name', OneHotEmbedding(
+        'teammate_name', num_names, dtype=NAME_DTYPE, one_hot_policy=OneHotPolicy.EMPTY)))
+  return ordered_struct_embedding("state_action", fields, StateAction)

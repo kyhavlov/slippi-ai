@@ -29,13 +29,15 @@ def frameskip_config():
 
 class FrameskipTest(unittest.TestCase):
   def test_imitation_alignment_and_partial_block(self):
-    policy = make_policy(frameskip_config())
+    config = frameskip_config()
+    config.policy.teammate_name_conditioning = True
+    policy = make_policy(config)
     sa = policy.network.dummy((108, 2))
     rows = np.arange(108, dtype=np.int32)[:, None]
     ticks = np.broadcast_to(rows, (108, 2))
     sa = sa._replace(
         state=sa.state._replace(stage=ticks), action=jax.tree.map(lambda _: ticks, sa.action[0]),
-        name=ticks)
+        name=ticks, teammate_name=ticks + 1)
     resets = np.zeros(ticks.shape, dtype=bool)
     resets[0] = True
     resets[10, 0] = True
@@ -47,6 +49,7 @@ class FrameskipTest(unittest.TestCase):
     def unroll(_, inputs, reset, carry):
       np.testing.assert_array_equal(inputs.state.stage, ticks[5:84:6])
       np.testing.assert_array_equal(inputs.name, ticks[5:84:6])
+      np.testing.assert_array_equal(inputs.teammate_name, (ticks + 1)[5:84:6])
       np.testing.assert_array_equal(
           np.stack([x.main_stick.x for x in inputs.action]),
           ticks[18:102].reshape(14, 6, 2).swapaxes(0, 1))
@@ -95,9 +98,12 @@ class FrameskipTest(unittest.TestCase):
 
   def test_actor_executes_six_actions_on_successive_frames_with_delay(self):
     config = frameskip_config()
+    config.policy.teammate_name_conditioning = True
     policy = make_policy(config)
     actor = eval_lib.build_delayed_agent(
-        state=dict(config=dataclasses.asdict(config), state=dict(policy=policy.get_state())),
+        state=dict(config=dataclasses.asdict(config), state=dict(policy=policy.get_state()),
+                   name_map={'Cody': 0, 'Ralph': 1}),
+        name='', teammate_name=['Cody', 'Ralph'],
         console_delay=0, batch_size=2, compile=False)
     policy = actor.policy
     game = policy.network.dummy((2,)).state
@@ -110,7 +116,8 @@ class FrameskipTest(unittest.TestCase):
     def sample(p, _rngs, inputs, carry, reset, temperature=None):
       del p, temperature
       obs = np.asarray(inputs.state.p0.x).astype(np.int32)
-      observations.append((obs.copy(), np.asarray(reset).copy()))
+      observations.append((obs.copy(), np.asarray(reset).copy(),
+                           np.asarray(inputs.teammate_name).copy()))
       template = policy.controller_head.dummy_sample_outputs((6, 2))
       controller = template.controller_state
       x = obs[None, :] * 10 + np.arange(6)[:, None]
@@ -123,10 +130,14 @@ class FrameskipTest(unittest.TestCase):
       for t in range(42):
         obs = game._replace(p0=game.p0._replace(x=np.full(2, t + 1, dtype=np.float32)))
         reset = np.array([t in (0, 20), t == 0])
+        if t == 20:
+          actor.set_teammate_name_code([1, 1])
         outputs.append(actor.step(obs, reset).controller_state.main_stick.x)
 
     np.testing.assert_array_equal([x[0][0] for x in observations], [1, 7, 13, 19, 25, 31, 37])
     self.assertTrue(observations[4][1][0])
+    np.testing.assert_array_equal(
+        [x[2] for x in observations], [[0, 1]] * 4 + [[1, 1]] * 3)
     np.testing.assert_array_equal(np.asarray(outputs)[:18], np.broadcast_to(neutral, (18, 2)))
     expected = np.concatenate([10 * (t + 1) + np.arange(6) for t in range(0, 24, 6)])
     np.testing.assert_array_equal(np.asarray(outputs)[18:, 1], expected)

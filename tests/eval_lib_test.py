@@ -20,14 +20,14 @@ class EvalLibTest(unittest.TestCase):
     for params, class_name in (({}, 'JaxDelayedAgent'), ([], 'DelayedAgent')):
       with self.subTest(class_name=class_name), mock.patch.object(eval_lib, class_name) as agent:
         result = eval_lib.build_delayed_agent(
-            state=dict(state=dict(policy=params)), console_delay=0, batch_size=1)
+            state=dict(config=dict(policy={}), state=dict(policy=params)), console_delay=0, batch_size=1)
         self.assertIs(result, agent.return_value)
         agent.assert_called_once()
 
   def test_explicit_jax_can_still_load_tensorflow_checkpoint(self):
     with mock.patch.object(eval_lib, 'JaxDelayedAgent') as agent:
       eval_lib.build_delayed_agent(
-          state=dict(state=dict(policy=[])), console_delay=0, platform='jax')
+          state=dict(config=dict(policy={}), state=dict(policy=[])), console_delay=0, platform='jax')
       agent.assert_called_once()
 
   def test_explicit_tensorflow_rejects_jax_before_config_upgrade(self):
@@ -59,7 +59,7 @@ class EvalLibTest(unittest.TestCase):
   def test_explicit_empty_name_reaches_scalar_and_batched_agents(self):
     for name_map in ({'Cody': 0}, {'Cody': 0, 'Master Player': 1}):
       for rl in (False, True):
-        state = dict(state=dict(policy={}), name_map=name_map)
+        state = dict(config=dict(policy={}), state=dict(policy={}), name_map=name_map)
         if rl:
           state['rl_config'] = dict(agent=dict(name=['Cody']))
         empty = max(name_map.values()) + 1

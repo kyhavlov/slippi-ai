@@ -47,10 +47,12 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       pack_args: bool = False,
       functionalize: bool = False,
       dtype: str | DType = DType.FP32,
+      teammate_name_code: int | tp.Sequence[int] = -1,
   ):
     self._policy = policy
     self._batch_size = batch_size
     self.set_name_code(name_code)
+    self.set_teammate_name_code(teammate_name_code)
     self._compile = compile
 
     if run_on_cpu:
@@ -80,7 +82,7 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
         /,
         rngs: nnx.Rngs,
         state_and_reset: tuple[Game, jax.Array],
-        name_code: jax.Array,
+        names: tuple[jax.Array, jax.Array | tuple],
         prev_action: ControllerType,
         prev_state: policies.RecurrentState,
     ):
@@ -94,7 +96,8 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       state_action = StateAction(
           state=game,
           action=prev_action,
-          name=name_code,
+          name=names[0],
+          teammate_name=names[1],
       )
       output, hidden = policy.sample(
           rngs, state_action, prev_state, needs_reset, **sample_kwargs)
@@ -135,7 +138,7 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
         /,
         rngs: nnx.Rngs,
         states_and_resets: tuple[Game[S], jax.Array],  # time-major
-        name_code: jax.Array,
+        names: tuple[jax.Array, jax.Array | tuple],
         prev_action: ControllerType,  # only for first step
         initial_state: policies.RecurrentState,
     ) -> tuple[list[SampleOutputs[ControllerType]], policies.RecurrentState]:
@@ -144,18 +147,18 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       def scan_fn(
           rngs: nnx.Rngs,
           state_and_reset: tuple[Game, jax.Array],
-          current_name: jax.Array,
+          current_names: tuple[jax.Array, jax.Array | tuple],
           prev_action_and_state: tuple[ControllerType, policies.RecurrentState],
       ) -> tuple[SampleOutputs[ControllerType], tuple[ControllerType, policies.RecurrentState]]:
         prev_action, prev_state = prev_action_and_state
         sample_outputs, new_state = sample(
-            policy, rngs, state_and_reset, current_name, prev_action, prev_state)
+            policy, rngs, state_and_reset, current_names, prev_action, prev_state)
         return sample_outputs, (sample_outputs.controller_state, new_state)
 
       length = states_and_resets[1].shape[0]
 
       stacked_sample_outputs, (_, final_state) = scan_fn(
-          rngs.fork(split=length), states_and_resets, name_code,
+          rngs.fork(split=length), states_and_resets, names,
           (prev_action, initial_state))
 
       sample_outputs = [
@@ -201,12 +204,20 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     # Return a copy for buffer donation.
     return jax.tree.map(jnp.copy, self._hidden_state)
 
+  def _name_array(self, codes):
+    if np.isscalar(codes):
+      return np.full(self._batch_size, codes, dtype=data.NAME_DTYPE)
+    codes = np.asarray(codes, dtype=data.NAME_DTYPE)
+    if codes.shape != (self._batch_size,):
+      raise ValueError(f'Name codes must have length batch_size={self._batch_size}')
+    return codes.copy()
+
   def set_name_code(self, name_code: tp.Union[int, tp.Sequence[int]]):
-    if isinstance(name_code, int):
-      name_code = [name_code] * self._batch_size
-    elif len(name_code) != self._batch_size:
-      raise ValueError(f'name_code list must have length batch_size={self._batch_size}')
-    self._name_code = np.array(name_code, dtype=data.NAME_DTYPE)
+    self._name_code = self._name_array(name_code)
+
+  def set_teammate_name_code(self, name_code: int | tp.Sequence[int]):
+    self.teammate_name_code = (
+        self._name_array(name_code) if self._policy.teammate_name_conditioning else ())
 
   @property
   def name_code(self) -> np.ndarray[tuple[int], np.dtype[data.NAME_DTYPE]]:
@@ -269,7 +280,8 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
     game = self._policy.network.encode_game(game)
     sample_fn = self._jitted_sample if self._compile else self._sample
     outputs, self._hidden_state = sample_fn(
-        (game, needs_reset), self._name_code, self._prev_controller, self._hidden_state)
+        (game, needs_reset), (self._name_code, self.teammate_name_code),
+        self._prev_controller, self._hidden_state)
     return outputs
 
   def multi_step(
@@ -289,21 +301,30 @@ class BasicAgent(agents.BasicAgent[ControllerType, policies.RecurrentState]):
       self,
       states_and_resets: tuple[Game, agents.BoolArray],
       name_codes=None,
+      teammate_name_codes=None,
   ) -> list[SampleOutputs[ControllerType]]:
     if self._policy.frame_skip > 1:
       raise ValueError('Use step or multi_step for frame-skipped actions')
-    if name_codes is None:
-      name_codes = np.broadcast_to(self._name_code, states_and_resets[1].shape)
-    if name_codes.shape != states_and_resets[1].shape:
-      raise ValueError('Batched name codes must have the same [time, batch] shape as resets')
-    # CPU JAX can retain host storage while the caller refills its next chunk.
-    name_codes = np.array(name_codes, copy=True)
+    shape = states_and_resets[1].shape
+
+    def time_major(codes, default):
+      if codes is None:
+        codes = np.broadcast_to(default, shape)
+      if codes.shape != shape:
+        raise ValueError('Batched name codes must have the same [time, batch] shape as resets')
+      # CPU JAX can retain host storage while the caller refills its next chunk.
+      return np.array(codes, copy=True)
+
+    name_codes = time_major(name_codes, self._name_code)
+    teammate_name_codes = (time_major(teammate_name_codes, self.teammate_name_code)
+                           if self._policy.teammate_name_conditioning else ())
     # Keep hidden state and _prev_controller on device.
     multi_sample_fn = self._jitted_multi_sample if self._compile else self._multi_sample
     if self._compile and len(states_and_resets) > 2:
       multi_sample_fn = self._jitted_recorded_sample
     sample_outputs, self._hidden_state = multi_sample_fn(
-        states_and_resets, name_codes, self._prev_controller, self._hidden_state)
+        states_and_resets, (name_codes, teammate_name_codes),
+        self._prev_controller, self._hidden_state)
 
     for output in sample_outputs:
       jax.copy_to_host_async(output.controller_state)

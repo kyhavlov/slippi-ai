@@ -151,6 +151,7 @@ def get_frames(trajectory: Trajectory) -> data.Frames:
       action=(trajectory.actions.controller_state if isinstance(trajectory.value_actions, tuple)
               and not trajectory.value_actions else trajectory.value_actions),
       name=trajectory.name,
+      teammate_name=trajectory.teammate_name,
   )
   return data.Frames(state_action, trajectory.is_resetting, trajectory.rewards)
 
@@ -174,6 +175,7 @@ def get_delayed_frames(trajectory: Trajectory) -> data.Frames:
       state=trajectory.states,
       action=actions,
       name=trajectory.name,
+      teammate_name=trajectory.teammate_name,
   )
   return data.Frames(state_action, trajectory.is_resetting, trajectory.rewards)
 
