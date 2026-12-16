@@ -12,6 +12,7 @@ import sys
 
 import ray
 
+from slippi_ai import jax_cache
 from slippi_ai.discordbot.config import load_config
 from slippi_ai.discordbot.coordinator import ServiceCoordinator
 from slippi_ai.discordbot.discord_ui.bot import DiscordServiceBot
@@ -61,6 +62,7 @@ def _configure_logging(log_dir: Path) -> QueueListener:
 def run(argv=None) -> None:
     args = _parse_args(argv)
     config = load_config(args.config)
+    jax_cache.configure()
     log_listener = _configure_logging(config.runtime.log_dir)
     os.environ.setdefault('OMP_NUM_THREADS', '1')
 

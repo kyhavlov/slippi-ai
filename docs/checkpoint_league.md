@@ -27,6 +27,18 @@ the older `v21-step1000` anchor are documented in
 has unmeasured combat statistics, represented as null in its summary and
 absent keys in the game-stat JSON; these are not zero-damage observations.
 
+## Mixed and specialist tags
+
+Include a direct tag comparison when evaluating name-conditioned policies.
+Use one checkpoint on both sides, pit two Mixed players against two specialists,
+and swap the tags at fixed ports, characters, stages and seeds. Balance characters
+first, then draw evenly among each character's trained specialists.
+
+For per-character results, mirror both teams and hold the teammate's character
+and tag fixed. Swap only the focal character's tag. Report Mixed win rate and
+paired uncertainty separately for the team and individual tests. Keep these
+games out of checkpoint ratings.
+
 ## Run a comparison
 
 Use `.linuxvenv`, the canonical simulator checkout, and a current native build:

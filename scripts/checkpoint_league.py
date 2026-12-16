@@ -135,7 +135,6 @@ def run_shard(config, shard, output):
              MSL_CORE_LIBRARY=config['library'], MSL_DATA_DIR=config['data'],
              PYTHONPATH=os.pathsep.join((str(ROOT), config['sim_root'])),
              TF_NUM_INTRAOP_THREADS='1', TF_NUM_INTEROP_THREADS='1', OMP_NUM_THREADS='1')
-  env.setdefault('JAX_COMPILATION_CACHE_DIR', str(Path.home() / '.cache/slippi-ai-jax'))
   team_args = []
   if config.get('team_pool') is not None:
     team_file = output.with_suffix('.teams.json')

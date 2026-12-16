@@ -11,7 +11,7 @@ import fancyflags as ff
 
 import wandb
 
-from slippi_ai import flag_utils
+from slippi_ai import flag_utils, jax_cache
 from slippi_ai.jax import train_lib
 
 
@@ -47,6 +47,7 @@ def train_corpus(path):
 
 
 def main(_):
+  jax_cache.configure()
   if RUN.value:
     if DRY_RUN.value:
       raise app.UsageError('Use python -m slippi_db.corpus_epoch to preview an Arrow run.')

@@ -13,7 +13,7 @@ if __name__ == '__main__':
 
   import wandb
 
-  from slippi_ai import flag_utils
+  from slippi_ai import flag_utils, jax_cache
   from slippi_ai.jax.rl import run_lib
 
   CONFIG = ff.DEFINE_dict(
@@ -32,6 +32,7 @@ if __name__ == '__main__':
   )
 
   def main(_):
+    jax_cache.configure()
     config = run_lib.config_from_dict(CONFIG.value)
 
     wandb_kwargs = dict(WANDB.value)

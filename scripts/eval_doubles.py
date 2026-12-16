@@ -31,7 +31,7 @@ import fancyflags as ff
 import melee
 import numpy as np
 
-from slippi_ai import eval_lib, flag_utils, utils
+from slippi_ai import eval_lib, flag_utils, jax_cache, utils
 from slippi_ai import dolphin as dolphin_lib
 from slippi_ai.controller_lib import ControllerSender
 from slippi_db.parse_libmelee import get_game
@@ -317,6 +317,7 @@ def _run_unfused_loop(players: dict[int, dolphin_lib.Player]):
 
 
 def main(_):
+  jax_cache.configure()
   if not USE_GPU.value:
     eval_lib.disable_gpus()
 

@@ -85,7 +85,7 @@ if __name__ == '__main__':
   from absl import app, flags
   import fancyflags as ff
 
-  from slippi_ai import eval_lib, dolphin, utils, evaluators, flag_utils
+  from slippi_ai import eval_lib, dolphin, utils, evaluators, flag_utils, jax_cache
 
   default_dolphin_config = dolphin.DolphinConfig(
       infinite_time=False,
@@ -134,6 +134,7 @@ if __name__ == '__main__':
   NUM_WORKERS = flags.DEFINE_integer('num_workers', 0, 'Number of rollout workers.')
 
   def main(_):
+    jax_cache.configure()
     if SIM_ENVS.value:
       return run_sim_evaluation()
     p1_agent_kwargs: dict = AGENT.value.copy()

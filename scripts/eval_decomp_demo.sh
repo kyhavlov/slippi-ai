@@ -1,13 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${MSL_ROOT:=$HOME/git/melee-sim-light-decomp}"
+source scripts/msl_env.sh
 : "${OUTPUT:=reports/triage/decomp_eval.json}"
-export PYTHONPATH=".:$MSL_ROOT"
-export MSL_DATA_DIR="$MSL_ROOT/data"
-export MSL_CORE_LIBRARY="$MSL_ROOT/build/melee_core/python-release/libmelee_core.so"
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
-export JAX_COMPILATION_CACHE_DIR="${JAX_COMPILATION_CACHE_DIR:-$HOME/.cache/slippi-ai-jax}"
 export TF_NUM_INTRAOP_THREADS=1 TF_NUM_INTEROP_THREADS=1 OMP_NUM_THREADS=1
 
 mkdir -p "$(dirname "$OUTPUT")"
