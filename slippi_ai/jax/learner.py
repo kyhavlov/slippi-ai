@@ -7,7 +7,6 @@ import typing as tp
 
 import jax
 import jax.numpy as jnp
-import optax
 from flax import nnx
 
 from slippi_ai.data import Frames
@@ -17,8 +16,8 @@ from slippi_ai.jax.networks import LSTM, RecurrentState
 from slippi_ai.jax import value_function as vf_lib
 from slippi_ai.jax import jax_utils, offline_rl, optimizers
 from slippi_ai.jax.policy_learner import (
-    LRDecayConfig, LearnerConfig as PolicyLearnerConfig,
-    jit_method, Metrics, policy_loss_fn,
+    LRDecayConfig as LRDecayConfig, LearnerConfig as PolicyLearnerConfig,
+    jit_method, learning_rate_schedule, make_policy_optimizer, Metrics, policy_loss_fn,
 )
 from slippi_ai.jax.vf_learner import value_loss_fn
 
@@ -57,26 +56,11 @@ class Learner(nnx.Module):
         if isinstance(module, LSTM):
           module.batch_weight_gradients = True
 
-    if config.lr_decay.steps is None:
-      schedule = config.learning_rate
-    else:
-      schedule = optax.cosine_decay_schedule(
-          init_value=config.learning_rate,
-          decay_steps=int(config.lr_decay.steps),
-          alpha=config.lr_decay.alpha,
-      )
+    schedule = learning_rate_schedule(config.lr_decay, config.learning_rate)
     self.learning_rate = schedule
 
     self.policy_optimizer = nnx.Optimizer(
-        policy,
-        optimizers.adamw(
-            schedule,
-            b1=config.adam_beta1,
-            b2=config.adam_beta2,
-            weight_decay=config.weight_decay,
-            cautious=config.cautious_weight_decay,
-            nesterov=config.nesterov_momentum),
-        wrt=nnx.Param)
+        policy, make_policy_optimizer(policy, config, schedule), wrt=nnx.Param)
 
     self.value_optimizer = nnx.Optimizer(
         self.value_function,

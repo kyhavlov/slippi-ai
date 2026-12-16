@@ -1,17 +1,21 @@
+import dataclasses
 import unittest
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
+from flax import nnx
 
-from slippi_ai.jax import optimizers, policy_learner
+from slippi_ai.jax import offline_rl, optimizers, policy_learner
+from slippi_ai.jax.experimental import matrix_optimizers
+from tests.frameskip_test import frameskip_config, make_policy
 
 
 class OptimizersTest(unittest.TestCase):
   def test_muon_vectors_use_clipped_nesterov_with_zero_lr_warmup(self):
     params = {'bias': jnp.array([2., -3.])}
-    tx = optimizers.muon(optax.join_schedules([
+    tx = matrix_optimizers.rl_muon(optax.join_schedules([
         optax.constant_schedule(0), optax.constant_schedule(.01)], [1]))
     state = tx.init(params)
     expected_momentum = np.zeros(2)
@@ -27,7 +31,7 @@ class OptimizersTest(unittest.TestCase):
   def test_muon_matrix_scaling_uses_flax_output_axis_and_zero_is_finite(self):
     rng = np.random.default_rng(12)
     kernel = jnp.asarray(rng.normal(size=(4, 12)), jnp.float32)
-    tx = optimizers.muon(.01)
+    tx = matrix_optimizers.rl_muon(.01)
     def update(g):
       return jax.jit(tx.update)({'kernel': g}, tx.init({'kernel': g}))[0]['kernel']
     wide = update(kernel)
@@ -95,6 +99,49 @@ class OptimizersTest(unittest.TestCase):
     actual_updates, _ = actual.update(grads, actual.init(params), params)
     expected_updates, _ = expected.update(grads, expected.init(params), params)
     jax.tree.map(np.testing.assert_array_equal, actual_updates, expected_updates)
+
+  def test_imitation_muon_routes_hidden_kernels_and_keeps_other_adamw_updates(self):
+    config = frameskip_config()
+    component = config.controller_head['autoregressive']['component']
+    component['name'] = 'tx_like'
+    component['tx_like'].update(hidden_size=8, num_layers=1)
+    config.policy.offline_rl = offline_rl.Config(awr=True, return_conditioning=True)
+    config.learner.weight_decay = 1e-4
+    baseline = make_policy(config)
+    candidate = make_policy(config)
+    muon_config = dataclasses.replace(
+        config.learner, policy_optimizer='muon', muon_learning_rate=1e-3)
+
+    labels = dict(nnx.to_flat_state(matrix_optimizers.hidden_kernel_labels(candidate, 'muon')))
+    trunk = ('network', '_network', '_layers')
+    decoder = ('_controller_head', 'encoder', 'network', '_layers')
+    for block in (trunk, decoder):
+      self.assertEqual(labels[block + (1, '_net', '_core', 'ii', 'kernel')], 'muon')
+      self.assertEqual(labels[block + (1, '_net', '_core', 'hi', 'kernel')], 'muon')
+      self.assertEqual(labels[block + (2, '_module', 'linear1', 'kernel')], 'muon')
+      self.assertEqual(labels[block + (0, '_module', 'kernel')], 'adamw')
+    for path in (
+        ('_controller_head', 'res_blocks', 0, 0, 'encoder', 'kernel'),
+        ('_controller_head', 'return_conditioner', 'embed', 'kernel'),
+        ('awr_head', 'up', 'kernel'),
+        ('awr_head', 'down', 'bias')):
+      self.assertEqual(labels[path], 'adamw')
+
+    baseline_learner = policy_learner.PolicyLearner(baseline, config.learner)
+    candidate_learner = policy_learner.PolicyLearner(candidate, muon_config)
+
+    @nnx.jit
+    def update(model, optimizer):
+      grads = jax.tree.map(jnp.ones_like, nnx.state(model, nnx.Param))
+      return optimizer.update(model, grads)
+
+    expected = dict(nnx.to_flat_state(update(baseline, baseline_learner.policy_optimizer)))
+    actual = dict(nnx.to_flat_state(update(candidate, candidate_learner.policy_optimizer)))
+    for path, label in labels.items():
+      if label == 'adamw':
+        np.testing.assert_array_equal(expected[path], actual[path])
+    gate = trunk + (1, '_net', '_core', 'hi', 'kernel')
+    self.assertFalse(np.allclose(expected[gate], actual[gate]))
 
   def test_invalid_decay_rejected(self):
     for value in (-1., float('inf'), float('nan')):

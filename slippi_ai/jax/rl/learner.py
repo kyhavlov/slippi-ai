@@ -16,6 +16,7 @@ from flax import nnx
 from slippi_ai import data, reward as reward_lib, utils
 from slippi_ai.evaluators import Trajectory
 from slippi_ai.jax import jax_utils, embed, optimizers, rl_lib
+from slippi_ai.jax.experimental import matrix_optimizers
 from slippi_ai.jax import value_function as vf_lib
 from slippi_ai.jax import win_probability as win_lib
 from slippi_ai.jax.policies import Policy, UnrollOutputs, ControllerType
@@ -282,7 +283,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     # Then for the next optimizer_burnin_epochs we train the policy for a
     # single epoch with learning_rate=0 to initialize the optimizer state.
 
-    optimizer = optimizers.muon if config.optimizer == 'muon' else optax.adam
+    optimizer = (matrix_optimizers.rl_muon if config.optimizer == 'muon' else
+                 optax.adam)
     self.policy_schedule = warmup_schedule(
         config.optimizer_burnin_epochs, config.learning_rate)
     self.policy_optimizer = nnx.Optimizer(

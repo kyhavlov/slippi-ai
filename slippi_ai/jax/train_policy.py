@@ -15,6 +15,7 @@ from absl import logging
 
 import jax
 import numpy as np
+import optax
 from flax import nnx
 
 import wandb
@@ -30,6 +31,7 @@ from slippi_ai import (
 )
 from slippi_ai.policies import Platform
 
+from slippi_ai.jax.experimental import matrix_optimizers
 from slippi_ai.jax import (
     networks, controller_heads,
     jax_utils, saving,
@@ -334,6 +336,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
           f'Changing delay from {restore_config.policy.delay} to {config.policy.delay}.')
       best_eval_loss = float('inf')
 
+    matrix_optimizers.validate_restore(config.learner, restore_config.learner)
+
     keys = ['network', 'controller_head', 'embed', 'max_names']
     if hasattr(config, 'value_function'):
       keys.append('value_function')
@@ -559,6 +563,14 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
         step=step_time,
     )
 
+    learning_rate = learner.learning_rate
+    if callable(learning_rate):
+      is_schedule = lambda state: isinstance(state, optax.ScaleByScheduleState)
+      schedule_state = next(
+          state for state in jax.tree.leaves(learner.policy_optimizer.opt_state, is_leaf=is_schedule)
+          if is_schedule(state))
+      learning_rate = float(learning_rate(schedule_state.count.get_value()))
+
     all_stats = dict(
         train=train_stats,
         test=test_stats,
@@ -566,8 +578,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
         num_frames=num_frames,
         total_frames=total_frames,
         train_time=train_time,
-        learning_rate=(learner.learning_rate(step) if callable(learner.learning_rate)
-                       else learner.learning_rate),
+        learning_rate=learning_rate,
     )
     if train_manager.win_metrics.sums:
       all_stats['train_win'] = train_manager.win_metrics.report()
@@ -605,7 +616,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
             f'recorded_returns={np.sum(value["recorded_return"]) / max(1, np.sum(value["valid"])):.1%}')
     print(f'timing:'
           f' data={data_time:.3f}'
-          f' step={step_time:.3f}')
+          f' step={step_time:.3f} lr={learning_rate:.6g}')
     print()
 
   allowed_characters = data_lib.chars_from_string(

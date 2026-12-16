@@ -16,6 +16,8 @@ from slippi_ai.data import Frames
 from slippi_ai.jax.policies import Policy
 from slippi_ai.jax.networks import RecurrentState
 from slippi_ai.jax import jax_utils, optimizers
+from slippi_ai.jax.experimental import matrix_optimizers
+from slippi_ai.jax import sinksgd as sinksgd_lib
 from slippi_ai.jax.jax_utils import swap_axes
 
 
@@ -36,6 +38,9 @@ class LRDecayConfig:
 @dataclasses.dataclass
 class LearnerConfig:
   learning_rate: float = 1e-4
+  policy_optimizer: str = "adamw"
+  muon_learning_rate: float | None = None
+  sinksgd: sinksgd_lib.Config = dataclasses.field(default_factory=sinksgd_lib.Config)
   lr_decay: LRDecayConfig = dataclasses.field(default_factory=LRDecayConfig)
   adam_beta1: float = 0.9
   adam_beta2: float = 0.999
@@ -52,6 +57,7 @@ class LearnerConfig:
   win_trunk_gradient_scale: float = 0.0
 
   def __post_init__(self):
+    matrix_optimizers.validate(self)
     if not (0 <= self.adam_beta1 < 1 and 0 <= self.adam_beta2 < 1):
       raise ValueError('Adam betas must be in [0, 1)')
     if not 0 <= self.weight_decay < float('inf'):
@@ -59,6 +65,24 @@ class LearnerConfig:
     for value in (self.win_loss_weight, self.win_trunk_gradient_scale):
       if not 0 <= value < float("inf"):
         raise ValueError("Win loss weight and gradient scale must be finite and nonnegative")
+
+def learning_rate_schedule(config: LRDecayConfig, rate: float):
+  if config.steps is None:
+    return rate
+  return optax.cosine_decay_schedule(rate, int(config.steps), alpha=config.alpha)
+
+
+def make_policy_optimizer(policy: Policy, config: LearnerConfig, schedule):
+  adamw = optimizers.adamw(
+      schedule, b1=config.adam_beta1, b2=config.adam_beta2,
+      weight_decay=config.weight_decay, cautious=config.cautious_weight_decay,
+      nesterov=config.nesterov_momentum)
+  if config.policy_optimizer == 'adamw':
+    return adamw
+
+  return matrix_optimizers.partition(
+      policy, config, adamw, functools.partial(learning_rate_schedule, config.lr_decay))
+
 
 # TODO: move to jax_utils
 P = tp.ParamSpec('P')
@@ -150,26 +174,11 @@ class PolicyLearner(nnx.Module):
     self.config = config
     self.loss_fn = policy_loss_fn(config)
 
-    if config.lr_decay.steps is None:
-      schedule = config.learning_rate
-    else:
-      schedule = optax.cosine_decay_schedule(
-          init_value=config.learning_rate,
-          decay_steps=int(config.lr_decay.steps),
-          alpha=config.lr_decay.alpha,
-      )
+    schedule = learning_rate_schedule(config.lr_decay, config.learning_rate)
     self.learning_rate = schedule
 
     self.policy_optimizer = nnx.Optimizer(
-        policy,
-        optimizers.adamw(
-            schedule,
-            b1=config.adam_beta1,
-            b2=config.adam_beta2,
-            weight_decay=config.weight_decay,
-            cautious=config.cautious_weight_decay,
-            nesterov=config.nesterov_momentum),
-        wrt=nnx.Param)
+        policy, make_policy_optimizer(policy, config, schedule), wrt=nnx.Param)
 
     self.jit_step = jit_method(self._step, static_argnames=('train',))
 
