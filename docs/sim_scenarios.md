@@ -76,6 +76,30 @@ binary before restoring a state. Rebuild the bank from the original replay
 sources if the fingerprint is absent or different. Use the
 corpus split seed and test fraction from the imitation config.
 
+```sh
+python scripts/replay_practice_bank.py "$catalog" source.zip "$regenerated"
+python scripts/verify_replay_practice.py source.zip checks.jsonl
+python scripts/pack_replay_practice.py source.zip checks.jsonl bank.zip \
+  --imitation-seed 53465365 --test-ratio .01
+python scripts/eval_replay_practice.py bank.zip outcomes.jsonl \
+  --model "$policy" --model "$base" --opponent "$base"
+```
+
+To grow practice without changing the benchmark, add `--exclude bank.zip`
+and optionally `--tasks rest grab_break_ko` to the first command, check the new
+source and pack to a new file with `--extend bank.zip --count 0`. The packer
+copies previous entries, rejects existing games and excludes the imitation
+test split from practice. Evaluation uses different games from practice but
+can include games seen in imitation. Keep the bank with the config for resumes.
+
+The builder records one event per game per task, varying the handoff by zero
+to five frames. Verification checks the recorded continuation and a second
+branch with the intervention player's controls neutralized. Packing rejects
+failed positive controls and outcomes already committed at handoff. Controls
+are a screen for obvious automatic conversions. Other players follow the
+recording during that screen. The Armada drill also scripts the defender's
+recovery during live play.
+
 | Task | Handoff and technique diagnostic |
 | --- | --- |
 | `dair`, `up_b` | After the previous hit. Marth must hit again and KO before recovery. The human finisher only determines the pool. |
