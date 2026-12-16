@@ -16,15 +16,16 @@
 - Currently targets the doubles extension; legacy singles code remains but may diverge.
 
 ## Systems Overview
-- **Data ingestion** – parse Slippi replays into parquet + metadata (`slippi_db/parse_local.py:1`) feeding imitation datasets in `data/`.
-- **Imitation learning** – supervised training loop driven by `slippi_ai/train_lib.py:2` and launched via `scripts/imitation_doubles.sh:1` / `scripts/train.py`.
-- **Reinforcement learning** – PPO-style self-play pipeline (`slippi_ai/rl/run_lib.py:1`, `slippi_ai/rl/train_two.py`) launched with `scripts/rl_doubles.sh:1`.
+- **Data ingestion** – Slippi recordings and curated clips live in the Arrow corpus with a SQLite catalog. See [the corpus workflow](docs/corpus.md).
+- **Imitation learning** – JAX training runs through `slippi_ai/jax/scripts/train.py`. `slippi_db/corpus_epoch.py` plans the sampling distribution.
+- **Reinforcement learning** – native MSL rollouts feed JAX PPO in `slippi_ai/jax/rl/`. See [simulator scenarios](docs/sim_scenarios.md).
 - **Evaluation & deployment** – local eval (`scripts/eval_doubles.py:1`), online netplay (`scripts/netplay_doubles.py:1`), Discord/Twitch hooks under `scripts/`.
 - **Analytics & reporting** – match summaries emitted through `slippi_ai/match_reporting.py:1` into the Flask dashboard (`dashboard/dashboard.py:1`).
 
 ## Repository Map (high-value dirs)
 - `slippi_ai/` – Core models, policies, environments, saving, match reporting, utilities.
-- `slippi_ai/rl/` – RL configs, learner loop, actor wiring; self-play logic centralized here.
+- `slippi_ai/jax/` – JAX policy, imitation and RL. Keep optional experiments isolated in their own modules under `experimental/` when possible.
+- `slippi_ai/sim_env/` – MSL observation adapters, actor workers, scenarios and replay practice.
 - `slippi_db/` – Replay parsing, preprocessing, Ray cluster configs, S3 helpers for datasets.
 - `scripts/` – Launchers for imitation, RL, evaluation, profiling, live services, sync helpers.
 - `dashboard/` – Flask app + static assets for match analytics; writes JSONL to `dashboard/melee_data/`.
@@ -33,15 +34,14 @@
 - `discordbot/`, `bot*-user.json` – Netplay and streaming integration assets; keep credentials out of version control.
 
 ## Tooling & Dependencies
-- Python environment, TensorFlow + Sonnet, ray, fancyflags/absl, wandb.
-- GPU access assumed for training; RL scripts tuned for RTX 3080Ti but configurable via CLI.
+- Current training uses JAX, Flax, Optax, fancyflags/absl and W&B. Older tools may require TensorFlow or Sonnet.
+- JAX compilation defaults to `.cache/slippi-ai-jax` under the project. Use `slippi_ai.jax_cache.configure()` in new entry points.
 - External binaries kept in repo (Slippi AppImages, `SSBM.iso`) – do not redistribute; avoid accidental commits.
 - Set `PYTHONPATH=.` when running scripts; wandb requires `WANDB_API_KEY`.
 
 ## Data & Asset Management
-- Replay pipeline expects `data/Raw`, `data/Parsed`, `data/meta.json` per `slippi_db/parse_local.py:1`.
-- Singles replays can be folded into doubles training (`slippi_ai/data.py:159`); ensure metadata marks `is_singles`.
-- Large checkpoints live under `experiments/` and `models/`; prune before committing.
+- The Arrow catalog owns sampling eligibility. Preserve full recordings and clips when changing run filters. Older Parquet workflows are documented separately.
+- Keep checkpoints, generated data and machine-specific run TOMLs out of commits. Preserve the original config after launch unless explicitly resuming a run.
 - Sync scripts (`sync_to_vast.sh`, `sync_to_d2.sh`) push/pull to remote storage—verify credentials and dry-run.
 
 ## Core Workflows
@@ -50,9 +50,14 @@
   training-host, with the original install retained. Read
   [migration status and runtime setup](docs/nvme_migration.md) before selecting
   launch paths or retiring the original directory.
-- Use `/mnt/nvme0/projects/melee-sim-light` for simulator development, sharing
-  that checkout with character work instead of creating separate worktrees.
-  Its server checkout is `~/git/melee-sim-light-decomp`.
+- Use `/mnt/nvme0/projects/melee-sim-light` on `slippi-ai-rl` for all local
+  simulator edits, commits and rebases onto `origin/main`. The separate
+  `-decomp-port-dev` PR worktree belongs to the owner. Leave it untouched.
+  Build here or deploy with `SYNC_MSL=1 ./sync_to_d2.sh` to
+  `/mnt/nvme-data/slippi-ai/.msl-rl` and run `make python-release` there.
+  Server copies and archived run snapshots are build inputs only. Source
+  `scripts/msl_env.sh` from the Slippi-AI root to select the release library.
+  Rebuild replay banks with the exact library used for their rollouts.
 - Launch long-running workloads in named tmux sessions. Provide the session
   attach command and log path when reporting that a run has started.
   Stream output visibly in the attached pane while retaining the log file
@@ -101,10 +106,9 @@ sampling time. Older runs that read Parquet and their original metadata remain
 documented in [SQLite metadata](docs/sqlite_metadata.md).
 
 ### 2. Imitation Training
-1. Configure dataset + filters via CLI (`scripts/imitation_doubles.sh:1`) or `scripts/train.py`.
-   - Set `BALANCE_CHARACTERS=1` (or pass `--config.data.balance_characters=True`) when you need replay sampling to be even across characters. Leaving it unset preserves raw dataset frequency.
-2. Monitor wandb (`eval.policy.loss` plateau indicates convergence).
-3. Outputs land in `experiments/<tag>/latest.pkl`; optionally sync to S3 via `Config.save_to_s3`.
+1. Copy a prior TOML under `runs/imitation/` for a fresh experiment. Preview the plan with `python -m slippi_db.corpus_epoch RUN.toml`.
+2. The training entry point is `python -m slippi_ai.jax.scripts.train --run=RUN.toml`. Apply the workload and host rules above.
+3. Monitor W&B and checkpoint saves. Use game and scenario evaluations to judge strength.
 
 ### 3. Reinforcement Learning
 
@@ -113,12 +117,9 @@ Treat 1,000-update comparisons as early screens; higher teacher KL or early
 win rate alone does not justify raising LR. Assess retention and longer-run
 learning before rejecting slower starts or favoring more aggressive updates.
 
-1. Start from imitation checkpoint (`--config.teacher` in `scripts/rl_doubles.sh:28`).
-2. Tune env counts / rollout length according to hardware; optional singles mix via `--config.actor.enable_singles`.
-3. Self-play stats stream to wandb; checkpoints rotate under `experiments/rl/<tag>`.
-- For decomp/JAX training on training-host, use `scripts/rl_decomp_demo.sh` and
-  `scripts/eval_decomp_demo.sh`. See `docs/decomp_fp16_rl.md` for native source
-  requirements, TensorFlow conversion, measured throughput, and validation.
+1. Use a TOML under `runs/rl/`. Set the teacher checkpoint, policy roles, learner and runtime settings. Preserve timing and precision unless the experiment explicitly changes them.
+2. Source `scripts/msl_env.sh` and use `python -m slippi_ai.jax.rl.run --run=RUN.toml` under the workload rules above. The `*_decomp_demo.sh` scripts are examples with their own flags.
+3. Check [scenarios](docs/sim_scenarios.md), [rewards](docs/rewards.md) and [native RL](docs/decomp_fp16_rl.md) before changing the mix or build.
 - Use a four-second reward half-life for new RL experiments unless explicitly overridden.
 - Exclude Fountain of Dreams from every training scenario, including singles
   and practice. Use the other five stages; the training objective is doubles strength.
@@ -211,7 +212,6 @@ learning before rejecting slower starts or favoring more aggressive updates.
 - Expand automated tests for doubles RL (currently sparse beyond smoke tests).
 - Normalize script duplication (`scripts/online_doubles*.sh`) into param-driven templates.
 - Document dashboard API contract and hard-coded URL in `slippi_ai/match_reporting.py:6`.
-- Evaluate migrating from TensorFlow to JAX/PyTorch if long-term maintenance demands (requires major refactor).
 
 ## Upstream Imitation-Dev Audit (2025-09-25)
 - Items, FoD platforms, and Randall data now flow end-to-end (types, parsers, embeddings) with optional MLP processing for item slots; see upstream commits `5bf25ba`, `ecd9811`, `c728ffe`, `339380e`, `98466c5`, `fef74f8`.
