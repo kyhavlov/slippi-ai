@@ -424,9 +424,6 @@ def _base_player_embedding(
       ("action", embed_action),
       ("character", embed_char),
       ("invulnerable", embed_bool),
-      # ("action_frame", FloatEmbedding("action_frame", scale=0.02)),
-      # ("hitlag_frames_left", embedFrame),
-      # ("hitstun_frames_left", embedFrame),
       ("jumps_left", legacy_embed_jumps_left if legacy_jumps_left else embed_jumps_left),
       # ("charging_smash", embedFloat),
       ("shield_strength", FloatEmbedding("shield_size", scale=shield_scale)),
@@ -440,6 +437,45 @@ def _base_player_embedding(
     embedding.extend((name, embed_speed) for name in types.FIGHTER_SPEED_FIELDS)
 
   return embedding
+
+class TimingEmbedding(StructEmbedding):
+  """A bounded scalar and linear interpolation between neighboring frame knots."""
+  ANIMATION = (*range(-1, 13), 15, 18, 24, 30, 40, 60, 90, 120)
+  HITLAG = (*range(13), 15, 18, 24, 30, 60)
+  HITSTUN = (*range(13), 15, *range(18, 25), 30, 40, 60, 90, 120)
+
+  def __init__(self):
+    fields = types.reify_tuple_type(types.FighterTiming)
+    super().__init__('timing', [(k, FloatEmbedding(k, dtype=dtype))
+                                for k, dtype in zip(fields._fields, fields)],
+                     SplatKwargs(types.FighterTiming), getattr)
+
+  @property
+  def size(self):
+    # Two counters replace their zero knot with an explicit active bit.
+    return 3 + len(self.ANIMATION) + len(self.HITLAG) + len(self.HITSTUN)
+
+  @staticmethod
+  def _encode(frames, knots, countdown=False):
+    # Native MSL archives expose floor(cur_anim_frame), including negative values.
+    t = jnp.floor(frames.astype(jnp.float32))[..., None]
+    k = jnp.asarray(knots, jnp.float32)
+    width = jnp.diff(k)
+    steps = jnp.clip((t - k[:-1]) / width, 0., 1.)
+    basis = jnp.concatenate([1. - steps[..., :1], steps[..., :-1] - steps[..., 1:],
+                             steps[..., -1:]], axis=-1)
+    if countdown:
+      basis = jnp.concatenate([(t > 0).astype(jnp.float32), basis[..., 1:]], axis=-1)
+    return jnp.concatenate([jnp.clip(t / 50., -4., 4.), basis], axis=-1)
+
+  def __call__(self, timing, **kwargs):
+    features = jnp.concatenate([
+        self._encode(timing.animation, self.ANIMATION),
+        self._encode(timing.hitlag, self.HITLAG, True),
+        self._encode(timing.hitstun, self.HITSTUN, True),
+    ], axis=-1)
+    return jnp.where(timing.available[..., None], features, 0.)
+
 
 class StoredFighterEmbedding(StructEmbedding):
   def __init__(self):
@@ -488,17 +524,133 @@ class StoredFighterEmbedding(StructEmbedding):
     ], axis=-1)
 
 
+class FighterStatusEmbedding(StructEmbedding):
+  def __init__(self, with_items):
+    self.with_items = with_items
+    # The last flag byte and ground ID are archival only. Physical port is
+    # used to pair a fighter with an item, never as a policy input.
+    super().__init__('status', [
+        ('flags', FloatEmbedding('flags', dtype=np.uint32)),
+        ('hurtbox', FloatEmbedding('hurtbox', dtype=np.uint8)),
+        ('port', FloatEmbedding('port', dtype=np.uint8)),
+    ], SplatKwargs(types.FighterStatus, {'flags5': (), 'ground_id': ()}), getattr)
+
+  @property
+  def size(self):
+    return 7 + (5 if self.with_items else 0)
+
+  def __call__(self, status, *, visible, held_item=None):
+    # 0x2218 allow_interrupt is a script flag, not general actionability.
+    masks = jnp.array([0x80, 0x08 << 8, 0x80 << 16, 0x20 << 24], jnp.uint32)
+    flags = (status.flags[..., None] & masks) != 0
+    collision = jax.nn.one_hot(status.hurtbox, 3)
+    result = jnp.concatenate([flags, collision], axis=-1)
+    result = jnp.where(visible[..., None], result, 0.)
+    if self.with_items:
+      if held_item is None:
+        held_item = jnp.zeros_like(status.port)
+      result = jnp.concatenate([result, jax.nn.one_hot(held_item, 5)], axis=-1)
+    return jnp.where(status.port[..., None] != 0, result, 0.)
+
+
+class ItemView(tp.NamedTuple):
+  item: Item
+  relation: Array
+  held: Array
+
+
+def project_items(game):
+  """Canonicalize a single observation independently of slot and port order."""
+  items = jax.tree.map(lambda *xs: jnp.stack(xs, axis=-1), *game.items)
+  # Active spawn IDs are unique. A new item follows all surviving older items.
+  order = jnp.argsort(jnp.where(items.exists, items.motion.spawn_id, np.uint32(0xffffffff)),
+                      axis=-1)
+  items = jax.tree.map(lambda x: jnp.take_along_axis(x, order, axis=-1), items)
+  kind, state = items.type, items.state
+  owner = items.motion.owner
+  # Melee item pickup callbacks. A throw can retain ownership, and a
+  # recaught turnip can retain its old velocity and pickup position.
+  held_type = jnp.select([
+      (kind == 99) & ((state == 0) | (state == 4)),
+      (kind == 6) & ((state == 7) | (state == 8)),
+      (kind == 7) & (state == 4),
+      (kind == 12) & (state == 2),
+  ], [1, 2, 3, 4], default=0)
+  held = items.exists & (held_type != 0)
+  x, y = items.x, items.y
+  relation = jnp.zeros_like(owner)
+  carried = {}
+  for key, role in (('p0', 1), ('p1', 2), ('p2', 3), ('p3', 3)):
+    player = getattr(game, key)
+    matches = items.exists & (owner != 0) & (owner == player.status.port[..., None])
+    relation = jnp.where(matches, role, relation)
+    carrying = held & matches
+    carried[key] = jnp.max(jnp.where(carrying, held_type, 0), axis=-1)
+    x = jnp.where(carrying, player.x[..., None], x)
+    y = jnp.where(carrying, player.y[..., None], y)
+  return ItemView(items._replace(x=x, y=y), relation, held), carried
+
+
+class MotionItemEmbedding(StructEmbedding):
+  @property
+  def size(self):
+    return super().size + 2 + 4 + 1 + 8
+
+  def __call__(self, view):
+    item, relation, held = view
+    base = super().__call__(item)
+    velocity = jnp.stack([item.motion.vx, item.motion.vy], axis=-1)
+    velocity = jnp.where(held[..., None], 0., jnp.clip(velocity * 0.5, -10., 10.))
+    face = jax.nn.one_hot(item.motion.face, 8) * (item.type == 99)[..., None]
+    return jnp.concatenate([base, velocity, jax.nn.one_hot(relation, 4),
+                            held[..., None], face], axis=-1)
+
+
+class RawMotion(StructEmbedding):
+  """Motion is projected jointly with the players by MotionGameEmbedding."""
+  def __init__(self):
+    fields = types.reify_tuple_type(types.ItemMotion)
+    super().__init__('motion', [(k, FloatEmbedding(k, dtype=dtype))
+                                for k, dtype in zip(fields._fields, fields)],
+                     SplatKwargs(types.ItemMotion), getattr)
+
+  @property
+  def size(self):
+    return 0
+
+
+class MotionGameEmbedding(StructEmbedding):
+  def __call__(self, game, **kwargs):
+    view, carried = project_items(game)
+    parts = []
+    for key, op in self.embedding:
+      if key == 'items':
+        # One shared MLP across all slots. Omit bias/one-hot values on padding.
+        item_op = op.embedding[0][1]
+        values = item_op(view)
+        values = jnp.where(view.item.exists[..., None], values, 0.)
+        parts.append(values.reshape((*values.shape[:-2], op.size)))
+      elif key in carried:
+        parts.append(op(getattr(game, key), held_item=carried[key]))
+      else:
+        parts.append(op(getattr(game, key), **kwargs))
+    return jnp.concatenate(parts, axis=-1)
+
+
 class FighterEmbedding(StructEmbedding):
   def from_state(self, fighter):
-    if not isinstance(fighter.stored, types.StoredFighterState):
+    if not isinstance(fighter.stored, types.StoredFighterState) and any(
+        field == 'stored' for field, _ in self.embedding):
       fields = types.reify_tuple_type(types.StoredFighterState)
       fighter = fighter._replace(stored=types.StoredFighterState(*(
           jnp.zeros_like(fighter.character, dtype=dtype) for dtype in fields)))
     return super().from_state(fighter)
 
-  def __call__(self, fighter, **kwargs):
+  def __call__(self, fighter, *, held_item=None, **kwargs):
     return jnp.concatenate([
         op(fighter.stored, character=fighter.character) if field == 'stored'
+        else op(fighter.status, visible=fighter.timing.available, held_item=held_item)
+        if field == 'status'
         else op(getattr(fighter, field), **kwargs)
         for field, op in self.embedding if op.size
     ], axis=-1)
@@ -513,7 +665,7 @@ def _make_nana_embedding(
       if name not in ('is_dead', 'stocks_left')
   ]
   nana_embedding.append(('exists', embed_bool))
-  embedding_type = FighterEmbedding if any(name == 'stored' for name, _ in nana_embedding) else StructEmbedding
+  embedding_type = FighterEmbedding if any(name in ('stored', 'status') for name, _ in nana_embedding) else StructEmbedding
   return ordered_struct_embedding("nana", nana_embedding, types.Nana, embedding_type)
 
 @dataclasses.dataclass
@@ -529,8 +681,12 @@ class PlayerConfig:
   legacy_jumps_left: bool = True
   with_ledge_limit: bool = False
   with_stored_fighter_state: bool = False
+  with_timing: bool = False
+  with_status: bool = False
 
-  def make_embedding(self) -> StructEmbedding[Player]:
+  def make_embedding(self, *, with_items=False) -> StructEmbedding[Player]:
+    if self.with_status and not self.with_timing:
+      raise ValueError('Fighter status needs timing for startup masking')
     base_embedding = _base_player_embedding(
         xy_scale=self.xy_scale,
         shield_scale=self.shield_scale,
@@ -540,6 +696,10 @@ class PlayerConfig:
     )
     if self.with_stored_fighter_state:
       base_embedding.append(('stored', StoredFighterEmbedding()))
+    if self.with_timing:
+      base_embedding.append(('timing', TimingEmbedding()))
+    if self.with_status:
+      base_embedding.append(('status', FighterStatusEmbedding(with_items)))
     embedding = list(base_embedding)
 
     if self.with_nana:
@@ -553,7 +713,7 @@ class PlayerConfig:
     if self.with_ledge_limit:
       embedding.extend([('ledge_remaining', FloatEmbedding('ledge_remaining', lower=0., upper=1.)),
                         ('ledge_exceeded', embed_bool)])
-    embedding_type = FighterEmbedding if self.with_stored_fighter_state else StructEmbedding
+    embedding_type = FighterEmbedding if self.with_stored_fighter_state or self.with_status else StructEmbedding
     return ordered_struct_embedding("player", embedding, Player, embedding_type)
 
 default_player_config = PlayerConfig()
@@ -576,11 +736,14 @@ embed_item_state = OneHotEmbedding(
     'ItemState', size=MAX_ITEM_STATE + 1, dtype=np.uint8,
     one_hot_policy=OneHotPolicy.EMPTY)
 
-def make_item_embedding(xy_scale: float) -> StructEmbedding[Item]:
+def make_item_embedding(xy_scale: float, *, with_motion=False) -> StructEmbedding[Item]:
   embed_xy = FloatEmbedding("xy", scale=xy_scale)
   fields = [('exists', embed_bool), ('type', embed_item_type), ('state', embed_item_state),
             ('x', embed_xy), ('y', embed_xy)]
-  return ordered_struct_embedding('Item', fields, Item)
+  if with_motion:
+    fields.append(('motion', RawMotion()))
+  return ordered_struct_embedding('Item', fields, Item,
+                                  MotionItemEmbedding if with_motion else StructEmbedding)
 
 
 def _items_type(value: ItemsType | enum.Enum | str) -> ItemsType:
@@ -594,6 +757,7 @@ def _items_type(value: ItemsType | enum.Enum | str) -> ItemsType:
 class ItemsConfig:
   type: ItemsType = ItemsType.SKIP
   mlp_sizes: tuple[int, ...] = (128, 32)
+  with_motion: bool = False
 
 class MLPWrapper(nnx.Module, Embedding[In, Out]):
 
@@ -831,7 +995,7 @@ class EmbedConfig(tp.Generic[Action]):
   items: ItemsConfig = utils.field(ItemsConfig)
 
   def make_item_embedding(self):
-    return make_item_embedding(xy_scale=self.player.xy_scale)
+    return make_item_embedding(xy_scale=self.player.xy_scale, with_motion=self.items.with_motion)
 
   def make_items_embedding(self, rngs: nnx.Rngs | None = None):
     items_type = _items_type(self.items.type)
@@ -859,7 +1023,10 @@ class EmbedConfig(tp.Generic[Action]):
     if self.num_players not in (2, 4):
       raise ValueError(f'num_players must be 2 or 4, got {self.num_players}')
 
-    embed_player = self.player.make_embedding()
+    if self.items.with_motion and (not self.player.with_status or self.num_players != 4
+                                   or _items_type(self.items.type) is ItemsType.SKIP):
+      raise ValueError('Item motion requires fighter status and four perspective slots')
+    embed_player = self.player.make_embedding(with_items=self.items.with_motion)
 
     embedding_fields: list[tuple[str, Embedding]] = [
         ('p0', embed_player),
@@ -896,7 +1063,8 @@ class EmbedConfig(tp.Generic[Action]):
 
     if self.with_match_time:
       embedding_fields.append(('match_time', FloatEmbedding('match_time', lower=-1., upper=1.)))
-    return ordered_struct_embedding("game", embedding_fields, Game)
+    return ordered_struct_embedding("game", embedding_fields, Game,
+                                    MotionGameEmbedding if self.items.with_motion else StructEmbedding)
 
   def make_controller_embedding(self) -> Embedding[Controller, Action]:
     return self.controller.make_embedding()

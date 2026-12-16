@@ -4,7 +4,6 @@ import tempfile
 import unittest
 
 from flax import nnx
-import jax
 import melee
 import melee_sim
 import numpy as np
@@ -55,7 +54,7 @@ class ArrowFramesTest(unittest.TestCase):
 
     config = embed.EmbedConfig(
         player=embed.PlayerConfig(with_speeds=True, with_controller=True,
-                                  with_nana=True, with_ledge_limit=True,
+                                  with_nana=True, with_ledge_limit=True, with_timing=True,
                                   with_stored_fighter_state=True),
         with_randall_phase=True, with_randall_xy=True, with_fod=True,
         with_match_time=True)

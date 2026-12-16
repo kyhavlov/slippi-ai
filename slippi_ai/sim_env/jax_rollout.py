@@ -19,7 +19,10 @@ from slippi_ai import eval_lib
 from slippi_ai import data
 from slippi_ai import sim_env
 from slippi_ai import utils
-from slippi_ai.sim_env.observations import OUTCOME_DTYPE, build_trajectory_buffer, trajectory_buffer_from_struct
+from slippi_ai.sim_env.observations import (
+    OUTCOME_DTYPE, build_trajectory_buffer, trajectory_buffer_from_struct,
+    validate_checkpoint_observations,
+)
 from slippi_ai.sim_env.layout import Layout, loss_weights
 from slippi_ai.sim_env import team_holds
 from slippi_ai.sim_env.practice import Metrics as PracticeMetrics
@@ -160,6 +163,7 @@ class JaxSimRolloutWorker:
       if kwargs.get('async_inference', False):
         raise ValueError('Sim rollout pipelines inference directly; set async_inference=False.')
 
+      validate_checkpoint_observations(kwargs['state']['config'])
       # TODO: check that agent's character matches the env
       agent = eval_lib.build_delayed_agent(
           console_delay=0,

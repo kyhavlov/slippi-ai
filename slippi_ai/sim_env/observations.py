@@ -12,6 +12,7 @@ import jax
 
 import melee
 import melee_sim
+from melee_sim import dtypes
 import numpy as np
 
 from slippi_ai import utils
@@ -24,6 +25,25 @@ from slippi_ai.types import (
 
 
 TEAM_IDS = {2: (0, 1), 3: (0, 1, 1), 4: (0, 1, 1, 0)}
+
+
+def validate_checkpoint_observations(config):
+  """Reject a simulator that would silently omit trained fighter inputs."""
+  player = config.get('embed', {}).get('player', {})
+  if player.get('with_status') and not {'state_flags', 'ground_id', 'hurtbox_state'}.issubset(
+      dtypes.gamestate_player_dtype().fields):
+    raise ValueError('The policy requires MSL fighter status observations.')
+  if config.get('embed', {}).get('items', {}).get('with_motion') and not {
+      'owner', 'vel_x', 'vel_y', 'misc1', 'spawn_id'}.issubset(dtypes.item_dtype().fields):
+    raise ValueError('The policy requires MSL item motion observations.')
+  if player.get('with_timing') and not {'action_frame', 'hitlag', 'hitstun'}.issubset(
+      dtypes.gamestate_player_dtype().fields):
+    raise ValueError('The policy requires MSL fighter timing observations.')
+  if (player.get('with_stored_fighter_state', False)
+      and 'stored' not in dtypes.gamestate_player_dtype().fields):
+    raise ValueError(
+        'Checkpoint requires stored fighter state. Use an MSL build and Python '
+        'bindings that expose MslObservationPlayer.stored.')
 
 
 def perspective_sources(source: int, num_players: int):
@@ -414,6 +434,29 @@ class GameBatchBuffer:
     for name in FIGHTER_SPEED_FIELDS:
       getattr(dst, name)[target] = slot[name]
     self._fill_stored(dst.stored, target, slot)
+    self._fill_timing(dst.timing, target, slot)
+    self._fill_status(dst.status, target, slot)
+
+  @staticmethod
+  def _fill_status(dst, target, slot):
+    if 'state_flags' not in slot.dtype.fields:
+      return
+    present = slot['present'] != 0
+    flags = slot['state_flags']
+    packed = flags[:, 0].astype(np.uint32)
+    for i in range(1, 4):
+      packed |= flags[:, i].astype(np.uint32) << (8 * i)
+    for field, values in zip(dst, (packed, flags[:, 4], slot['ground_id'],
+                                   slot['hurtbox_state'], slot['source_player'] + 1)):
+      field[target] = np.where(present, values, 0)
+
+  @staticmethod
+  def _fill_timing(dst, target, slot):
+    present = slot['present'] != 0
+    dst.available[target] = present
+    dst.animation[target] = np.where(present, slot['action_frame'], 0)
+    dst.hitlag[target] = np.where(present, slot['hitlag'], 0)
+    dst.hitstun[target] = np.where(present, slot['hitstun'], 0)
 
   @staticmethod
   def _fill_stored(dst, target, slot):
@@ -438,6 +481,8 @@ class GameBatchBuffer:
     for name in FIGHTER_SPEED_FIELDS:
       getattr(dst, name)[target] = np.where(present, slot[name], 0)
     self._fill_stored(dst.stored, target, slot)
+    self._fill_timing(dst.timing, target, slot)
+    self._fill_status(dst.status, target, slot)
 
   def _fill_stage_like(self, frame: FrameView, target: slice):
     stage = self.game.stage[target]
@@ -463,6 +508,13 @@ class GameBatchBuffer:
       arrays.state[target] = src['state']
       arrays.x[target] = src['pos_x']
       arrays.y[target] = src['pos_y']
+      motion = arrays.motion
+      motion.vx[target] = src['vel_x']
+      motion.vy[target] = src['vel_y']
+      motion.spawn_id[target] = src['spawn_id']
+      owned = (src['exists'] != 0) & (src['owner'] >= 0) & (src['owner'] < 4)
+      motion.owner[target] = np.where(owned, src['owner'] + 1, 0)
+      motion.face[target] = np.where(src['type'] == 99, src['misc1'], 0)
 
 
 T = tp.TypeVar('T')

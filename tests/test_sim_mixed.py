@@ -1,6 +1,7 @@
 import multiprocessing as mp
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import melee
 import numpy as np
@@ -16,6 +17,18 @@ from slippi_ai.types import Game
 
 
 class MixedLayoutTest(unittest.TestCase):
+  def test_checkpoint_requires_stored_observations(self):
+    from slippi_ai.sim_env.observations import validate_checkpoint_observations
+
+    config = {'embed': {'player': {'with_stored_fighter_state': True}}}
+    with mock.patch('melee_sim.dtypes.gamestate_player_dtype') as dtype:
+      dtype.return_value = np.dtype([('present', 'u1')])
+      validate_checkpoint_observations({})
+      with self.assertRaisesRegex(ValueError, 'stored fighter state'):
+        validate_checkpoint_observations(config)
+      dtype.return_value = np.dtype([('stored', 'V8')])
+      validate_checkpoint_observations(config)
+
   def test_selected_controller_encoding_preserves_unselected_strided_values(self):
     rng = np.random.default_rng(17)
     raw = np.zeros((6, 8), REPLAY_DTYPE)[::2, ::2]

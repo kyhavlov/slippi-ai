@@ -17,7 +17,7 @@ import numpy as np
 from scipy.signal import lfilter
 
 from slippi_ai import data, nametags, observations, reward, types, utils
-from slippi_db import arrow_frames, corpus_epoch
+from slippi_db import arrow_frames, corpus_epoch, fighter_timing
 from slippi_db.corpus import read_only
 
 
@@ -106,6 +106,9 @@ class WindowReader:
     self.curated = set()
     if run['dataset'].get('randomize_demo_names', False):
       self.curated = {'edgeguard', *run['sampling']['hand_picked_scenarios']}
+    self.with_timing = run.get('embed', {}).get('player', {}).get('with_timing', False)
+    self.timing = (fighter_timing.Reader(run['dataset']['fighter_timing'])
+                   if self.with_timing and 'fighter_timing' in run['dataset'] else None)
     self.ranked_master_name = run['dataset'].get('ranked_master_name', nametags.DEFAULT_NAME)
     if ('ranked_master_name' in run['dataset']
         and nametags.normalize_name(self.ranked_master_name) not in name_map):
@@ -116,7 +119,9 @@ class WindowReader:
         for source, path in self.db.execute("SELECT id,path FROM sources WHERE kind='human'")
     }
     self.encode_name = nametags.name_encoder(name_map)
-    self.filter = observations.build_observation_filter(observation_config)
+    self.filter = observations.ObservationFilter(
+        observation_config, require_timing=self.with_timing,
+        require_status=run.get('embed', {}).get('player', {}).get('with_status', False))
     self.swap = run['dataset']['swap']
     self.unroll = run['data']['unroll_length']
     self.skip = run['policy']['frame_skip']
@@ -183,7 +188,18 @@ class WindowReader:
     ), stage=int(window_rows.column('game').field('stage')[start - prefix].as_py()),
                            slp_md5=key, is_singles=singles)
     info = data.ReplayInfo(shard, port, teammate, names[port], meta, opponents, main_result, batch)
-    raw = data.swap_players(types.game_array_to_nt(window_rows.column('game')), info)
+    game = types.game_array_to_nt(window_rows.column('game'))
+    if self.with_timing and not isinstance(game.p0.timing, types.FighterTiming):
+      if self.timing is None:
+        raise ValueError('Timing observations required on this recording')
+      game = self.timing.attach(game, recording, key, count, prefix)
+    elif not self.with_timing and isinstance(game.p0.timing, types.FighterTiming):
+      # Old runs can encounter a mixture of pre- and post-timing recordings.
+      def strip(player):
+        return player._replace(timing=(), status=(), nana=player.nana._replace(timing=(), status=()))
+      game = game._replace(items=types.Items(*(it._replace(motion=()) for it in game.items)))
+      game = game._replace(**{k: strip(getattr(game, k)) for k in ('p0', 'p1', 'p2', 'p3')})
+    raw = data.swap_players(game, info)
     if winner is not None and stockout:
       losers = [p for i, p in enumerate(ports)
                 if (i if singles else players[p]['team']) != winner]
@@ -263,6 +279,8 @@ class CorpusSource:
     identity = blake2b(digest_size=16)
     identity.update(repr((self.plan.seed, self.plan.unroll, self.plan.frame_skip,
                           run['policy']['delay'], run['dataset']['swap'], self.name_dropout)).encode())
+    if run.get('embed', {}).get('player', {}).get('with_timing'):
+      identity.update(b'fighter timing and items v2')
     if self.synthetic_name_codes:
       identity.update(repr(self.synthetic_name_codes).encode())
     if 'ranked_master_name' in run['dataset']:

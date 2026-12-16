@@ -5,6 +5,7 @@ import os
 import sys
 import enum
 import logging
+import multiprocessing as mp
 import threading, queue
 from typing import Callable, Optional, Tuple, TYPE_CHECKING
 import typing as tp
@@ -587,7 +588,9 @@ class JaxDelayedAgent:
     from slippi_ai.jax import tf_checkpoint
 
     self.observation_filter = observations.ObservationFilter(
-        observations.config_from_checkpoint(state['config']))
+        observations.config_from_checkpoint(state['config']),
+        require_timing=state['config'].get('embed', {}).get('player', {}).get('with_timing', False),
+        require_status=state['config'].get('embed', {}).get('player', {}).get('with_status', False))
     if policy is None:
       policy = tf_checkpoint.load_policy_from_tf_state(
           state, param_dtype='float32')
@@ -750,8 +753,6 @@ class JaxDelayedAgent:
   def stop(self):
     """For compatibility with the async agent."""
 
-import multiprocessing as mp
-from typing import Optional, Tuple
 
 def _run_agent_mp(
     state: dict,
@@ -1051,6 +1052,10 @@ class NameChangeMode(enum.Enum):
 
 from melee import enums
 
+def requires_item_motion(config):
+  return config.get('embed', {}).get('items', {}).get('with_motion', False)
+
+
 class Agent:
   """Wraps a Policy to interact with Dolphin."""
 
@@ -1081,7 +1086,8 @@ class Agent:
     self.players += tuple(p for p in (1, 2, 3, 4) if p not in self.players)
 
     self._is_singles = is_singles
-    self._legacy_observation_compat = legacy_observation_compat
+    self._legacy_observation_compat = (
+        legacy_observation_compat and not requires_item_motion(state['config']))
     if is_singles:
       self.players = (self._port, opponent_port)
     # print("agent players: ", self._port, self.players)

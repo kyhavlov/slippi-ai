@@ -36,6 +36,28 @@ class ObservationsTest(unittest.TestCase):
           np.testing.assert_array_equal(filtered.p0.action, game.p0.action)
           self.assertIs(filtered.p0.controller, game.p0.controller)
 
+  def test_tech_and_ground_getup_share_one_switch_independent_of_ledge(self):
+    legacy = {'observation': {'version': 1, 'animation': {'mask': True}}}
+    old = observations.config_from_checkpoint(legacy)
+    self.assertTrue(old.animation.mask_tech_chase and old.animation.mask_ledge)
+    for tech in (True, False):
+      config = observations.ObservationConfig(
+          animation=observations.AnimationConfig(mask_tech_chase=tech, mask_ledge=not tech))
+      saved = {'observation': dataclasses.asdict(config)}
+      for actions, enabled, canonical in (
+          (observations.TECH_ACTIONS, tech, Action.NEUTRAL_TECH.value),
+          (observations.GETUP_ACTIONS, tech, Action.NEUTRAL_GETUP.value),
+          (observations.LEDGE_ACTIONS, not tech, Action.EDGE_GETUP_QUICK.value)):
+        for action in actions:
+          game = game_with_actions([action] * 5)
+          f = observations.ObservationFilter(observations.config_from_checkpoint(saved))
+          filtered = f.filter_time(game)
+          expected = [canonical if enabled else action] * 4 + [action]
+          for player in (filtered.p1, filtered.p2, filtered.p3):
+            np.testing.assert_array_equal(player.action, expected)
+            np.testing.assert_array_equal(player.nana.action, expected)
+          np.testing.assert_array_equal(filtered.p0.action, game.p0.action)
+
   def test_scalar_chunked_and_batched_reset_paths_agree(self):
     actions = [200]*8 + [20] + [191]*7 + [262]*2 + [263]*6
     game = game_with_actions(actions)

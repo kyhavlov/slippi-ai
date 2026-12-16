@@ -32,6 +32,9 @@ STARTUP_FRAMES = 4
 @dataclasses.dataclass
 class AnimationConfig:
   mask: bool = True
+  # Tech and missed-tech getup options share a visibility rule.
+  mask_tech_chase: bool = True
+  mask_ledge: bool = True
 
 
 @dataclasses.dataclass
@@ -58,7 +61,9 @@ def config_from_checkpoint(config: dict) -> ObservationConfig:
 
 
 class ObservationFilter:
-  def __init__(self, config: ObservationConfig):
+  def __init__(self, config: ObservationConfig, *, require_timing=False, require_status=False):
+    self.require_status = require_status
+    self.require_timing = require_timing
     if config.version != 1:
       raise ValueError(f'Unsupported observation version: {config.version}')
     if config.frame_skip.skip > 1:
@@ -89,26 +94,47 @@ class ObservationFilter:
     indices = np.arange(len(actions)).reshape((-1,) + (1,) * (actions.ndim - 1))
     starts = np.maximum.accumulate(np.where(same, -count - 1, indices), axis=0)
     age = indices - starts
-    canonical = np.where(np.isin(actions, TECH_ACTIONS), Action.NEUTRAL_TECH.value,
-                         np.where(np.isin(actions, LEDGE_ACTIONS),
-                                  Action.EDGE_GETUP_QUICK.value, actions))
-    canonical = np.where(np.isin(actions, GETUP_ACTIONS),
-                         Action.NEUTRAL_GETUP.value, canonical)
+    canonical = actions
+    hidden = np.zeros_like(active, dtype=bool)
+    if self.config.animation.mask_tech_chase:
+      tech = np.isin(actions, TECH_ACTIONS)
+      getup = np.isin(actions, GETUP_ACTIONS)
+      hidden |= tech | getup
+      canonical = np.where(tech, Action.NEUTRAL_TECH.value, canonical)
+      canonical = np.where(getup, Action.NEUTRAL_GETUP.value, canonical)
+    if self.config.animation.mask_ledge:
+      ledge = np.isin(actions, LEDGE_ACTIONS)
+      hidden |= ledge
+      canonical = np.where(ledge, Action.EDGE_GETUP_QUICK.value, canonical)
     masked = np.where(active & (age < STARTUP_FRAMES), canonical, actions).astype(actions.dtype)
     if advance and len(actions):
       self._state[key] = (animation[-1].copy(), age[-1].copy())
-    return masked if time_major else masked[0]
+    fields = dict(action=masked if time_major else masked[0])
+    if isinstance(player.timing, types.FighterTiming):
+      # Also hide the canonical option itself, or its timing would identify it.
+      hidden &= active & (age < STARTUP_FRAMES)
+      fields['timing'] = player.timing._replace(
+          available=player.timing.available & ~(hidden if time_major else hidden[0]))
+    return fields
 
   def _filter(self, game, resets, time_major, advance):
+    if self.require_timing:
+      for player in (game.p0, game.p1, game.p2, game.p3):
+        active = ~np.asarray(player.is_dead, bool) & (np.asarray(player.stocks_left) > 0)
+        if not isinstance(player.timing, types.FighterTiming) or np.any(active & ~player.timing.available):
+          raise ValueError('Missing fighter timing on an active port. Check the data bank or live parser.')
+        if self.require_status and (not isinstance(player.status, types.FighterStatus)
+                                    or np.any(active & (player.status.port == 0))):
+          raise ValueError('Missing fighter status on an active port. Check the data bank or live parser.')
     if not self.config.animation.mask or (time_major and len(game.stage) == 0):
       return game
     players = {}
     # Keep self-state and action targets intact; all other player slots are masked.
     for slot in ('p1', 'p2', 'p3'):
       player = getattr(game, slot)
-      fields = dict(action=self._actions(player, slot, resets, time_major, advance))
+      fields = self._actions(player, slot, resets, time_major, advance)
       if isinstance(player.nana, types.Nana):
-        fields['nana'] = player.nana._replace(action=self._actions(
+        fields['nana'] = player.nana._replace(**self._actions(
             player.nana, slot + '.nana', resets, time_major, advance))
       players[slot] = player._replace(**fields)
     return game._replace(**players)
@@ -129,5 +155,9 @@ def copy_filtered_actions(destination, source, index):
   for slot in ('p1', 'p2', 'p3'):
     dst, src = getattr(destination, slot), getattr(source, slot)
     dst.action[index] = src.action
+    if isinstance(src.timing, types.FighterTiming):
+      dst.timing.available[index] = src.timing.available
     if isinstance(src.nana, types.Nana):
       dst.nana.action[index] = src.nana.action
+      if isinstance(src.nana.timing, types.FighterTiming):
+        dst.nana.timing.available[index] = src.nana.timing.available

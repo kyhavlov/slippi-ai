@@ -129,6 +129,8 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
 
     requested_async_inference = agent_config.pop('async_inference', False)
     state = eval_lib.load_state(path=path, tag=tag)
+    if eval_lib.requires_item_motion(state['config']):
+      legacy_observation_compat = False
     agent_config['platform'] = eval_lib.resolve_platform(
         state, agent_config.get('platform', 'auto'))
     threaded_inference = agent_config['platform'] == 'tf'

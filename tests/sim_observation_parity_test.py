@@ -13,6 +13,12 @@ from slippi_ai.types import FoDPlatforms, reify_tuple_type
 from slippi_db import parse_libmelee
 
 
+class WatcherPlayer(melee.PlayerState):
+  # Permit the post-frame extension in fixtures even with an older watcher.
+  raw_action_frame = None
+  in_hitstun = False
+
+
 def observation_fixture(num_players, restored_teammate=False):
   frames = np.zeros(2, dtypes.gamestate_dtype())
   frames['frame_id'] = 500
@@ -34,12 +40,23 @@ def observation_fixture(num_players, restored_teammate=False):
     slot = frames['slots'][:, slot_index]
     for name, value in dict(
         source_player=source, present=1, stocks=4-source,
+        action_frame=source-1, hitlag=source, hitstun=12 if source == 2 else 0,
         char_id=characters[source].value, action_id=melee.Action.STANDING.value,
         percent=19.75+source, pos_x=-20+source, pos_y=5+source,
         facing=source % 2, invulnerable=source == 1, jumps_left=2,
         shield_hp=47.5-source, on_ground=source % 2 == 0).items():
       slot[name] = value
-    player = melee.PlayerState()
+    player = WatcherPlayer()
+    player.raw_action_frame = source-1
+    player.state_flags = bytes([128, 8, 128, 32, 66])
+    player.ground_id = source
+    player.hurtbox_state = 2 if source == 1 else 0
+    slot['state_flags'] = [128, 8, 128, 32, 66]
+    slot['ground_id'] = source
+    slot['hurtbox_state'] = player.hurtbox_state
+    player.hitlag_left = source
+    player.in_hitstun = source == 2
+    player.hitstun_frames_left = 12
     player.character = characters[source]
     player.action = melee.Action.STANDING
     player.percent = 19.75 + source
@@ -59,7 +76,11 @@ def observation_fixture(num_players, restored_teammate=False):
     item = frames['items'][:, slot_index]
     for name, value in dict(exists=1, type=item_type, state=2, pos_x=x, pos_y=-5).items():
       item[name] = value
+    item['owner'] = 1
+    item['spawn_id'] = slot_index
+    item['vel_x'] = 3.25
     state.projectiles.append(SimpleNamespace(
+        owner=2, spawn_id=slot_index, speed=SimpleNamespace(x=3.25, y=0.),
         type=SimpleNamespace(value=item_type), subtype=2,
         position=SimpleNamespace(x=x, y=-5)))
   return frames, controllers, state

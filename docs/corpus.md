@@ -60,6 +60,45 @@ rewards if the cache key differs from the run's settings. When dense reward
 semantics change, update the cache version in
 `slippi_ai.corpus_data.reward_cache_key` before repacking.
 
+## Fighter timing and item observations
+
+New recordings store the post-frame animation cursor and remaining hitlag
+and hitstun under each fighter's `timing` field, including followers.
+The action-state word is only a hitstun counter while the damage flag is set.
+Slippi records a floating-point cursor. The policy uses its signed floor
+to match MSL, before libmelee's one-based animation adjustments. A masked
+animation also hides the timing during its masked startup.
+
+Enable `embed.player.with_timing` for both policy and critic. For recordings
+made before the timing fields were added, `dataset.fighter_timing` points to
+an indexed directory of Arrow files. Each file covers 512 catalog IDs.
+The reader checks the recording key and length, then loads the requested
+1,024-frame blocks in physical port order before switching perspectives.
+The directory belongs to its catalog. Rebuilding the catalog with different
+recording IDs requires rebuilding this index. Repacking existing recordings
+in place preserves IDs. Human clips use the timing of their parent game.
+
+The companion format also stores the five post-frame flag bytes, ground ID,
+hurtbox status and sparse item motion. The first four flag bytes are packed
+little-endian. Item entries use the original Arrow slots and each block's
+frame offsets. Reading a mismatched set of occupied slots is an error.
+New recordings include these fields inline. Recordings, human clips, and
+live observations use one-based physical ports, with zero for unowned items.
+
+Enable `embed.player.with_status` alongside timing for fastfall, script
+interrupt, shield, powershield and hurtbox information. The interrupt flag
+does not indicate general actionability. Enable `embed.items.with_motion`
+alongside status to sort by spawn ID, derive ownership relative to the
+viewpoint, and distinguish held turnips, Bob-ombs, Beam Swords and Mr. Saturn.
+Held items use the carrier position and zero independent velocity for the
+policy. The raw motion remains available. Port and spawn IDs never become
+policy features. Turnip face is meaningful only for type 99.
+`embed.with_fod` supplies the two moving platform heights.
+
+Live play requires the updated libmelee parser with raw action frame,
+hitstun flag, state flags, hurtbox state, ground ID and turnip face.
+Missing active-player timing or required status is an error.
+
 ## Filter full human games
 
 Set shared lists in `[dataset.whitelist]` and `[dataset.blacklist]`. Add

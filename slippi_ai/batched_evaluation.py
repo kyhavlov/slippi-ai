@@ -14,7 +14,7 @@ from slippi_ai import controller_nerfs, dolphin, eval_lib
 from slippi_ai.jax import tf_checkpoint
 from slippi_ai.jax.policy_batch import ActivePolicyBatch
 from slippi_ai.sim_env import multiprocess_env
-from slippi_ai.sim_env.observations import TEAM_IDS
+from slippi_ai.sim_env.observations import TEAM_IDS, validate_checkpoint_observations
 
 
 def schedule(config, shard, states):
@@ -57,6 +57,8 @@ def evaluate(configs, states, *, seed=53000, progress=None, max_steps=None,
     raise ValueError('Simulation batch size and frame limit must be positive')
   if any(not 0 <= c.get("tail_fraction", 0) < 1 for c in configs):
     raise ValueError("tail_fraction must be in [0, 1)")
+  for state in states.values():
+    validate_checkpoint_observations(state['config'])
   paths = list(states)
   first = states[paths[0]]
   if device_groups is None:
@@ -129,7 +131,8 @@ def evaluate(configs, states, *, seed=53000, progress=None, max_steps=None,
       slot['seen'].add(lane)
       n = len(slot['sides'])
       active_players[slot['start'] + lane + np.arange(4)*n] = False
-      side = int(slot['sides'][lane]);winner = game['winner_team']
+      side = int(slot['sides'][lane])
+      winner = game['winner_team']
       record = dict(game, round=side, model_a_team=side,
           names=slot['names'][lane].tolist(),
           winner_model='tie' if winner is None else 'model_a' if winner == side else 'model_b')
