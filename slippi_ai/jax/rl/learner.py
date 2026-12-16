@@ -264,7 +264,8 @@ def update_rewards(
   rollout = {}
   if stalling_grace_frames:
     rollout.update(stalling_grace_frames=stalling_grace_frames, stall_streaks=stall_streaks)
-  if trajectory.loss_weights and stalling_grace_frames:
+  if trajectory.loss_weights and (stalling_grace_frames or reward_config.coordination_per_second
+                                  or any(r.get('coordination_per_second') for r in scenario_rewards)):
     # Transition t -> t+1 first belongs to the policy at the live handoff.
     rollout['live_weights'] = trajectory.loss_weights.value[:-1]
   result = reward_lib.native_reward.compute(

@@ -37,6 +37,27 @@ belongs only to the helper and is not zero-sum.
 - Transitions into reset observations yield zero; the preceding terminal
   transition retains its reward.
 
+## Doubles coordination
+
+`config.learner.reward.coordination_per_second` defaults to zero. Set it to
+`0.1` for a maximum of 0.1 reward per second before doubles scaling. A
+scenario may override the coefficient. The same rule applies in practice
+and in full games. MSL reports this component as `coordination`.
+
+On each live post-action frame, a pair scores 75% from teammate proximity
+and 25% from proximity to a shared opponent. For each active opponent,
+take the distance to their farther attacker and use the smaller of these
+radii. Both distances are Euclidean, with full credit through 20 units
+and linear falloff to zero at 200. Each teammate earns the pair score
+minus the opposing pair score, times the coefficient divided by 60.
+There is no extra division by team size or by the six-frame action chunk.
+
+Both teams must have two players with stocks. Death, sleep and revival
+coordinates are ignored. During a temporary 2v1 only the live pair scores,
+against the lone fighter. Fewer than three active fighters, elimination,
+recorded lead-ins and resets yield zero. This changes MSL’s native reward layout. Rebuild
+the native library and create practice banks with the exact deployment binary.
+
 ## Native JAX damage annealing
 
 Set `config.learner.damage_final_ratio`, `damage_anneal_start_update`, and

@@ -162,10 +162,11 @@ class RewardConfig:
   win_reward: float = 0
   # Paid +/- by team when practice player zero escapes (e.g. a teammate saved).
   escape_reward: float = 0
+  coordination_per_second: float = 0  # Maximum zero-sum positioning reward in doubles.
 
   def __post_init__(self):
     if not all(np.isfinite(x) and x >= 0 for x in (
-        self.stock_scale, self.win_reward, self.escape_reward)):
+        self.stock_scale, self.win_reward, self.escape_reward, self.coordination_per_second)):
       raise ValueError('Reward weights must be finite and nonnegative')
 
 
@@ -207,6 +208,7 @@ def compute_rewards(
     stock_scale: float = 1,
     win_reward: float = 0,
     escape_reward: float = 0,
+    coordination_per_second: float = 0,
     results=None,
     terminal=None,
     is_resetting=None,
@@ -227,6 +229,7 @@ def compute_rewards(
       singles_scale=singles_scale, doubles_scale=doubles_scale,
       handoff_damage_ratio=handoff_damage_ratio, teammate_hit_discount=teammate_hit_discount,
       stock_scale=stock_scale, win_reward=win_reward, escape_reward=escape_reward,
+      coordination_per_second=coordination_per_second,
       results=results, terminal=terminal,
       components=components)
 
