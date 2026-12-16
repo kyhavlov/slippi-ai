@@ -473,6 +473,9 @@ class SimBatchedEnvironment:
       self._env.step(step_mask)
       is_resetting = np.zeros(self._num_envs, dtype=bool)
       terminal = self._env.terminal_view[self._env.t - 1].copy()
+      # Held lanes keep the terminal snapshot. Score a practice ending once,
+      # before finish_step can publish it to the completed-games queue.
+      terminal['done'] &= self._evaluation_active
     else:
       self._prepare_matchups(np.flatnonzero(self._last_step_info.terminal['done']))
       is_resetting, terminal = self._env.step_and_reset(step_mask)
@@ -484,7 +487,6 @@ class SimBatchedEnvironment:
     self._last_step_info = SimStepInfo(terminal=terminal, step_t=self._env.t - 1)
     self._refresh_observation()
     if self._stop_after_game:
-      terminal['done'] &= self._evaluation_active
       if self._inactivity_limit:
         slots = [_slot_for_source(self._observation_frame['slots'], p) for p in range(self._num_players)]
         percent = np.stack([p['percent'] for p in slots], axis=1)

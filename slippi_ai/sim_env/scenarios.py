@@ -11,8 +11,13 @@ from slippi_ai import reward
 from slippi_ai.sim_env.observations import TEAM_IDS
 
 
+# Team that earns the terminal reward when the objective is met.
+NATIVE_OBJECTIVE_TEAMS = {
+    'armada_shine': 1, 'tech_chase': 1, 'rest_punish': 1, 'rest_wake': 0}
+OBJECTIVE_TEAMS = NATIVE_OBJECTIVE_TEAMS
 PLAYER_COUNTS = {'1v1': 2, '2v1': 3, '2v2': 4, 'combo': 3, 'edgeguard_1v1': 2, 'edgeguard_2v1': 3,
-                 'team_save': 4}
+                 'team_save': 4, 'armada_shine': 2, 'tech_chase': 2, 'rest_punish': 2,
+                 'rest_wake': 4}
 CHARACTERS = (1, 22, 7, 18, 2, 9, 15, 14)
 POLICIES = ('main', 'opponent', 'teacher')
 
@@ -117,16 +122,15 @@ class Scenario:
     if not math.isfinite(self.weight) or self.weight < 0:
       raise ValueError('Scenario weight must be finite and nonnegative')
     if self.stocks == 0:
-      object.__setattr__(self, 'stocks', 1 if self.type in ('2v1', 'combo', 'edgeguard_2v1') else 4)
+      object.__setattr__(self, 'stocks', 1 if self.type in ('2v1', 'combo', 'edgeguard_2v1', 'armada_shine') else 4)
     if type(self.stocks) is not int or not 1 <= self.stocks <= 255:
       raise ValueError('Scenario stocks must be an integer in 1..255')
     if self.max_frames is not None and (type(self.max_frames) is not int or self.max_frames < -1):
       raise ValueError('Scenario max_frames must be -1 or a nonnegative frame limit')
     if not self.policies:
-      # Practice trains the attacking team. Team saves are full self-play:
-      # only the hogger's (and recoverer's) scripted inputs are excluded.
+      # Save and wake drills train both teams. Scripted inputs are excluded.
       main_team = int(self.is_practice)
-      object.__setattr__(self, 'policies', ('main',) * 4 if self.type == 'team_save' else tuple(
+      object.__setattr__(self, 'policies', ('main',) * 4 if self.type in ('team_save', 'rest_wake') else tuple(
           'main' if team == main_team else 'opponent' for team in TEAM_IDS[self.num_players]))
     if len(self.policies) != self.num_players or not set(self.policies) <= set(POLICIES):
       raise ValueError('Scenario policies must assign main, opponent, or teacher to every player')
@@ -152,6 +156,11 @@ class Scenario:
         object.__setattr__(self, 'reward', dict(self.reward, escape_reward=.5))
     elif self.team_save is not None:
       raise ValueError('Team save setup requires a team_save scenario')
+    if self.type in ('rest_punish', 'rest_wake') and not set(self.characters) <= set(CHARACTERS):
+      raise ValueError('Rest practice requires supported practice characters')
+    if self.type in NATIVE_OBJECTIVE_TEAMS:
+      object.__setattr__(self, 'reward', {
+          'damage_ratio': 0, 'stock_scale': 0, 'win_reward': 1, **self.reward})
     if self.source and self.type != '2v1':
       raise ValueError('Captured starts require a 2v1 scenario')
     if self.capture is not None and self.type != '2v2':
@@ -169,7 +178,8 @@ class Scenario:
 
   @property
   def is_practice(self):
-    return self.type in ('combo', 'team_save') or self.type.startswith('edgeguard_')
+    return (self.type in OBJECTIVE_TEAMS or self.type in ('combo', 'team_save')
+            or self.type.startswith('edgeguard_'))
 
   @property
   def replay_inputs(self):
@@ -181,6 +191,9 @@ class Scenario:
     return runtime(owner, self, bank, action_delay, trace_directory)
 
   def make_metrics(self, directory):
+    if self.type in OBJECTIVE_TEAMS:
+      from slippi_ai.sim_env.practice import ObjectiveMetrics
+      return ObjectiveMetrics(directory)
     if self.is_practice:
       from slippi_ai.sim_env.practice import Metrics
       return Metrics(directory, edgeguard=self.edgeguard is not None)

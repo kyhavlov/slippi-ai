@@ -58,6 +58,7 @@ class LearnerConfig:
   entropy_weight: float = 0
   value_cost: float = 0.5
   reward_halflife: float = 4  # measured in seconds
+  stalling_grace_frames: int = 0  # Consecutive live transitions, across PPO rollouts.
   return_calibration: bool = False
   reward: reward_lib.RewardConfig = field(reward_lib.RewardConfig)
   damage_final_ratio: tp.Optional[float] = None
@@ -83,6 +84,8 @@ class LearnerConfig:
   value_loss_scale: tp.Optional[float] = None
 
   def __post_init__(self):
+    if type(self.stalling_grace_frames) is not int or not 0 <= self.stalling_grace_frames <= 0xffffffff:
+      raise ValueError('Invalid stalling grace period')
     for character, multiplier in self.character_kl_multipliers.items():
       if (character.upper() not in melee.Character.__members__
           or melee.Character[character.upper()].value >= embed.embed_char.size
@@ -244,6 +247,7 @@ def update_rewards(
     reward_config: reward_lib.RewardConfig,
     scenario_rewards: tp.Sequence[dict] = (),
     combo_scenarios: tp.Sequence[bool] = (),
+    *, stalling_grace_frames: int = 0, stall_streaks=None,
 ) -> Trajectory:
   frames = (trajectory.reward_data if isinstance(trajectory.reward_data, np.ndarray) else
             reward_lib.reward_frames(trajectory.states, trajectory.is_resetting))
@@ -257,13 +261,19 @@ def update_rewards(
     baseline_configs = [{} if combo else overrides
                         for combo, overrides in zip(combo_scenarios, scenario_rewards)]
   outcome = trajectory.outcome
+  rollout = {}
+  if stalling_grace_frames:
+    rollout.update(stalling_grace_frames=stalling_grace_frames, stall_streaks=stall_streaks)
+  if trajectory.loss_weights and stalling_grace_frames:
+    # Transition t -> t+1 first belongs to the policy at the live handoff.
+    rollout['live_weights'] = trajectory.loss_weights.value[:-1]
   result = reward_lib.native_reward.compute(
       frames, **dataclasses.asdict(reward_config),
       configs=scenario_rewards or None, scenario_ids=scenario_ids if scenario_rewards else None,
       is_resetting=trajectory.is_resetting,
       results=outcome.result if outcome else None,
       terminal=outcome.terminal if outcome else None,
-      baseline_configs=baseline_configs)
+      baseline_configs=baseline_configs, **rollout)
   if baseline_configs is None:
     rewards, combo_rewards = result, ()
   else:
@@ -550,8 +560,9 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       self,
       trajectory: Trajectory,
       initial_state: LearnerState,
+      *, stall_streaks=None,
   ):
-    trajectory = jax.device_put(self.prepare_rewards(trajectory))
+    trajectory = jax.device_put(self.prepare_rewards(trajectory, stall_streaks))
     _, teacher_state = self.unroll_teacher(trajectory, initial_state.teacher)
     metrics, vf_state, _ = self.unroll_vf(
         trajectory, initial_state.value_function,
@@ -1076,6 +1087,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       jit: bool = True,
       *,
       synchronized: bool = False,
+      stall_streaks=None,
   ) -> tp.Tuple[LearnerState, dict]:
     """Multi-epoch PPO update.
 
@@ -1096,7 +1108,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     # teacher, value, policy-gradient, and post-update evaluation passes.
     reward_config = self.get_reward_config()
     discount = self.current_discount()
-    trajectories = [self.prepare_rewards(t) for t in trajectories]
+    trajectories = [self.prepare_rewards(t, stall_streaks) for t in trajectories]
     trajectories = [jax.device_put(t) for t in trajectories]
 
     if step < self._config.value_burnin_epochs:
@@ -1203,9 +1215,10 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     discount = jnp.where(half == 0, 1., .5 ** (1 / (60 * jnp.maximum(half, 1e-6))))
     return jnp.where(half >= 0, discount, self.discount)
 
-  def prepare_rewards(self, trajectory):
+  def prepare_rewards(self, trajectory, stall_streaks=None):
     return update_rewards(trajectory, self.get_reward_config(), self._scenario_rewards,
-        self._combo_scenarios if getattr(self.value_function, 'combo_context', False) else ())
+        self._combo_scenarios if getattr(self.value_function, 'combo_context', False) else (),
+        stalling_grace_frames=self._config.stalling_grace_frames, stall_streaks=stall_streaks)
 
   def get_reward_config(self) -> reward_lib.RewardConfig:
     config = self._config

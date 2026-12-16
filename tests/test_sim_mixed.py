@@ -11,7 +11,7 @@ from slippi_ai.sim_env.scenarios import Scenario, Capture
 from slippi_ai import dolphin, embed, reward, sim_env, utils
 from slippi_ai.sim_env.layout import Layout, loss_weights
 from slippi_ai.sim_env.endgames import EndgameBank, REPLAY_DTYPE, ReplayInputs, copy_controller, encode_selected, replay_inputs
-from slippi_ai.sim_env.observations import build_trajectory_buffer
+from slippi_ai.sim_env.observations import GameBatch, GameBatchBuffer, build_trajectory_buffer
 from slippi_ai.sim_env.matchmaking import Matchmaking
 from slippi_ai.types import Game
 
@@ -28,6 +28,58 @@ class MixedLayoutTest(unittest.TestCase):
         validate_checkpoint_observations(config)
       dtype.return_value = np.dtype([('stored', 'V8')])
       validate_checkpoint_observations(config)
+
+  def test_native_practice_outcomes_once_per_lane(self):
+    from melee_sim.reward import FRAME_DTYPE
+    from slippi_ai.sim_env.observations import OUTCOME_DTYPE, TEAM_IDS
+    from slippi_ai.sim_env.scenarios import NATIVE_OBJECTIVE_TEAMS
+
+    n = 12
+    for kind, team in NATIVE_OBJECTIVE_TEAMS.items():
+      spec = Scenario(type=kind)
+      p = spec.num_players
+      with self.subTest(kind=kind):
+        env = sim_env.SimBatchedEnvironment(
+            n, scenario=spec, frame_buffer_length=8,
+            stage=melee.Stage.BATTLEFIELD, seed_offset=413, action_delay=18,
+            stop_after_game=True, collect_combat_stats=True,
+            players={i + 1: dolphin.AI(melee.Character.FOX) for i in range(p)})
+        self.addCleanup(env.stop)
+        controls = {i + 1: sim_env.neutral_controllers(n) for i in range(p)}
+        outcomes = np.empty(n * p, OUTCOME_DTYPE)
+        events = np.empty(n * p, FRAME_DTYPE)
+        seen = set()
+        for t in range(360):
+          reset = env.advance(controls)
+          env.write_outcomes(outcomes, reset)
+          env.write_reward_data(events, reset)
+          if t < 18:
+            self.assertTrue(events['practice_forced'].all())
+          for row in env.pop_completed_games():
+            lane = row['env_id']
+            self.assertNotIn(lane, seen)
+            seen.add(lane)
+            self.assertFalse(row['success'])
+            self.assertTrue(outcomes['terminal'][lane::n].all())
+            np.testing.assert_array_equal(outcomes['result'][lane::n],
+                                          np.asarray(TEAM_IDS[p]) != team)
+          if len(seen) == n:
+            break
+        self.assertEqual(len(seen), n)
+
+  def test_late_worker_preserves_published_player_rows(self):
+    for ports in (2, 3, 4):
+      batch = build_trajectory_buffer(GameBatch, 4 * ports, 1).slots[0]
+      GameBatchBuffer(batch, ports, env_slice=slice(0, 2))
+      first = np.tile([True, True, False, False], ports)
+      players = (batch.game.p0, batch.game.p1, batch.game.p2, batch.game.p3)
+      for player in players:
+        player.stocks_left[first] = 4
+        player.shield_strength[first] = 23
+      GameBatchBuffer(batch, ports, env_slice=slice(2, 4))
+      for player in players:
+        np.testing.assert_array_equal(player.stocks_left, np.where(first, 4, 0))
+        np.testing.assert_array_equal(player.shield_strength, np.where(first, 23, 60))
 
   def test_selected_controller_encoding_preserves_unselected_strided_values(self):
     rng = np.random.default_rng(17)

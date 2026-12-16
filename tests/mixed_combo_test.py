@@ -106,6 +106,7 @@ class MixedComboTest(unittest.TestCase):
     manager._unroll_length, manager._num_ppo_batches = 80, 1
     manager._agent_dtype = manager._learner_dtype = jnp.float32
     manager._hidden_state = object()
+    manager._stall_streaks = np.zeros((1, 4), np.uint32)
     manager.win_calibration = None
     manager.return_calibration = None
     manager.update_profiler = utils.Profiler()
@@ -121,7 +122,8 @@ class MixedComboTest(unittest.TestCase):
     self.assertEqual(trajectories, [main])
     manager.actor.update_variables.assert_called_once_with({1: variables})
     manager._learner.ppo.assert_called_once_with(
-        [main], manager._hidden_state, step=10, synchronized=True)
+        [main], manager._hidden_state, step=10, synchronized=True,
+        stall_streaks=manager._stall_streaks)
 
   def test_mixed_rollout_masks_names_boundaries_and_likelihoods(self):
     config = tiny_config()

@@ -7,6 +7,15 @@ and retains descriptive statistics. The previous NumPy formula exists only in
 
 ## Behavior
 
+For native JAX RL, `config.learner.stalling_grace_frames` defaults to 0
+(immediate). With 30, the first charge is the 31st consecutive live
+transition outside the threshold. Measure distance to the rectangle
+between the ledges at heights 0 through 60. Death, inactivity due to
+elimination, the revival platform, returning within the threshold, recorded warmup or a reset
+clears the streak. Native reward computation carries one counter per
+player in each learner perspective across rollout boundaries. The two
+critic objectives share this clock and require equal distance thresholds.
+
 Base rewards are zero-sum between the two teams. Optional teammate-hit credit
 belongs only to the helper and is not zero-sum.
 

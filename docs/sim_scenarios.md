@@ -76,6 +76,25 @@ mask_tech_chase = false
 mask_ledge = true
 ```
 
+## Conversion drills
+
+Set `type` on an actor scenario. These drills use a terminal win reward of
+one and zero damage and stock rewards by default. Scripted inputs are
+excluded from policy training. During the initial action delay players see
+the setup while the simulator supplies their inputs.
+
+| Type | Setup and objective |
+| --- | --- |
+| `tech_chase` | P2 Sheik has down-thrown P1 Fox or Falco. The defender rolls, techs in place or misses the tech, then plays freely. Sheik must regrab or put the defender in hitstun before escape and within 90 frames of release. |
+| `rest_punish` | P1 Puff has missed Rest. P2 must hit or grab before Puff wakes, then KO before escape. |
+| `rest_wake` | In doubles, P4 must wake teammate P1 Puff with an unambiguous friendly hit. Puff must regain grounded control before an opponent hits or grabs it and live at least 90 frames after the wake. |
+| `armada_shine` | P2 Fox must shine an offstage Fox or Falco charging up-B. The scripted defender tries to tech. The shine must be the last hit and kill within 90 frames. |
+
+The Rest drills sample the other roles from the eight practice characters
+unless `characters` limits that pool. The native Armada drill generates
+starts. Policies trained with stored
+fighter state require MSL bindings that expose `MslObservationPlayer.stored`.
+
 ## Ownership and extension points
 
 | Code | Responsibility |

@@ -261,6 +261,10 @@ class LearnerManager:
     else:
       batch_size = config.actor.num_envs * (2 if config.opponent.should_train() else 1)
     self._hidden_state = learner.initial_state(batch_size)
+    # Per-perspective simulator state. Only native reward computation advances
+    # these counters, once per transition and before any PPO minibatch shuffle.
+    self._stall_streaks = (np.zeros((batch_size, 4), np.uint32)
+                           if config.learner.stalling_grace_frames else None)
     self.win_calibration = (win_lib.Calibration(batch_size)
                             if config.learner.win_probability.enabled else None)
     self.return_calibration = None
@@ -293,6 +297,8 @@ class LearnerManager:
   def reset_env(self):
     with self.reset_profiler:
       self.actor.reset_env()
+      if self._stall_streaks is not None:
+        self._stall_streaks.fill(0)
       for _ in range(self._burnin_steps_after_reset):
         self.unroll()
 
@@ -319,7 +325,7 @@ class LearnerManager:
     """Advance hidden state without training (e.g. for burnin)."""
     trajectory, _ = self._rollout()
     _, self._hidden_state = self._learner.unroll(
-        trajectory, self._hidden_state)
+        trajectory, self._hidden_state, stall_streaks=self._stall_streaks)
 
   def step(
       self,
@@ -356,7 +362,7 @@ class LearnerManager:
       # every batch above. No learner update occurs during collection.
       self._hidden_state, metrics = self._learner.ppo(
           trajectories, self._hidden_state, step=step,
-          synchronized=self._config.actor.use_sim_envs)
+          synchronized=self._config.actor.use_sim_envs, stall_streaks=self._stall_streaks)
       if self.return_calibration is not None:
         predictions = metrics.pop('_return_predictions')
         rewards = metrics.pop('_return_rewards')
@@ -779,6 +785,11 @@ def run(config: Config):
       if any(c not in sim_env.SUPPORTED_CHARACTERS or (allowed is not None and c not in allowed)
              for c in characters):
         raise ValueError(f'{spec.name}: character pool is outside the simulator or policy domain')
+      if spec.type in scenario_lib.OBJECTIVE_TEAMS:
+        required = {'armada_shine': {1, 22}, 'tech_chase': {1, 7, 22}}.get(
+            spec.type, {15, *(spec.characters or scenario_lib.CHARACTERS)})
+        if not required <= {c.value for c in characters}:
+          raise ValueError(f'{spec.name}: missing practice character in policy pool')
       practice = spec.combo or spec.edgeguard
       if practice is not None or spec.team_save is not None:
         required = (set(practice.defenders) | set(practice.attackers or (1, 7)) if practice else
@@ -944,6 +955,12 @@ def run(config: Config):
                       edgeguard_practice=learner_manager.actor.edgeguard_interval(),
                       team_save_practice=learner_manager.actor.team_save_interval(),
                       team_holds=learner_manager.actor.team_hold_interval())
+      objectives = {g.name for g in sim_layout.groups
+                    if g.scenario.type in scenario_lib.OBJECTIVE_TEAMS}
+      if objectives:
+        intervals = learner_manager.actor.scenario_interval()
+        practice['objectives'] = {name: intervals[name]['all'] for name in sorted(objectives)}
+        extras['objectives'] = practice['objectives']
       with open(os.path.join(expt_dir, 'practice_metrics.jsonl'), 'a') as f:
         f.write(_json_metrics(dict(step=epoch, time=time.time(), **practice)))
       extras['team_holds'] = practice['team_holds']

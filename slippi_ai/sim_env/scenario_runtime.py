@@ -7,6 +7,7 @@ import numpy as np
 from slippi_ai import utils
 from slippi_ai.sim_env.endgames import Recorder, Receiver, copy_controller
 from slippi_ai.sim_env.observations import TEAM_IDS, write_outcomes
+from slippi_ai.sim_env.scenarios import CHARACTERS, OBJECTIVE_TEAMS
 
 
 ESCAPE_REASONS = [native_scenarios.END_REASONS.index(reason)
@@ -189,6 +190,14 @@ class Practice(Match):
   def configure(self):
     from slippi_ai.sim_env.practice import Attempts
     o = self.owner
+    if self.spec.type in OBJECTIVE_TEAMS:
+      attackers = ()
+      if self.spec.type in ('rest_punish', 'rest_wake'):
+        attackers = self.spec.characters or CHARACTERS
+      native_scenarios.configure(o._env, kind=getattr(native_scenarios, self.spec.type.upper()),
+                                 attackers=attackers, seed=o._seed_offset, input_delay=self.action_delay)
+      self.practice = Attempts(o._env, self.trace_directory, self.action_delay, objective=self.spec.type)
+      return
     if self.spec.team_save is not None:
       # The hogger is always Fox. Empty pools keep the caller's roster.
       team_save = self.spec.team_save
@@ -253,6 +262,20 @@ class Practice(Match):
 
   def record_completed(self, terminal, frame):
     pass
+
+  def write_outcomes(self, output, needs_reset, env_slice):
+    if self.spec.type not in OBJECTIVE_TEAMS:
+      super().write_outcomes(output, needs_reset, env_slice)
+      return
+    o = self.owner
+    players = self.spec.num_players
+    rows = output.reshape(players, -1)[:, env_slice]
+    rows.fill(0)
+    finished = o._last_step_info.terminal['done'].astype(bool) & ~needs_reset
+    success = self.practice.success()[finished]
+    for row, team in zip(rows, TEAM_IDS[players]):
+      row['result'][finished] = success if team == OBJECTIVE_TEAMS[self.spec.type] else ~success
+    rows['terminal'] = finished
 
   def mark_reward_frames(self, output, env_slice):
     o = self.owner

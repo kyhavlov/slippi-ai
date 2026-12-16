@@ -345,6 +345,7 @@ class GameBatchBuffer:
       num_players: int = 2,
       *,
       physical_ports: bool = False,
+      env_slice: slice | None = None,
   ):
     leaves: list[np.ndarray] = jax.tree.leaves(game_batch)
     (total_players,) = leaves[0].shape
@@ -369,9 +370,18 @@ class GameBatchBuffer:
     if remainder:
       raise ValueError('Game batch size must be divisible by num_players')
     self._players = (self.game.p0, self.game.p1, self.game.p2, self.game.p3)
-    empty = _empty_player(total_players)
-    for player in self._players:
-      utils.map_nt(np.copyto, player, empty)
+    # Workers attach independently. A sibling may already have published
+    # its initial observation in the same shared buffer.
+    owned = env_slice if env_slice is not None else slice(0, self.num_envs)
+    empty = _empty_player(owned.stop - owned.start)
+    for view in range(len(self._perspectives)):
+      target = self._target(view, owned)
+      for player in self._players:
+        utils.map_nt(lambda dst, src: np.copyto(dst[target], src), player, empty)
+
+  def _target(self, view: int, env_slice: slice) -> slice:
+    offset = view * self.num_envs
+    return slice(offset + env_slice.start, offset + env_slice.stop)
 
   def fill(
       self,
@@ -397,8 +407,7 @@ class GameBatchBuffer:
           followers[int(source[0])] = frame['followers'][:, index]
     items = _canonical_items(frame['items'])
     for view, sources in enumerate(self._perspectives):
-      target = slice(view * self.num_envs + env_slice.start,
-                     view * self.num_envs + env_slice.stop)
+      target = self._target(view, env_slice)
       self.needs_reset[target] = needs_reset
       for player, observed_source in zip(self._players, sources):
         if observed_source is None:

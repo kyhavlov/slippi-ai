@@ -206,11 +206,8 @@ class MultiprocessSimEnvironment:
       raise ValueError('Controller execution must describe every environment')
     execution_enabled = any(c.enabled for configs in controller_nerfs for c in configs.values())
     self._inner_batch_size = inner_batch_size
-    if self._num_envs % self._inner_batch_size:
-      raise ValueError(
-          f'num_envs={self._num_envs} must be divisible by '
-          f'inner_batch_size={self._inner_batch_size}.')
-    self._num_workers = self._num_envs // self._inner_batch_size
+    if inner_batch_size < 1:
+      raise ValueError('inner_batch_size must be positive')
     self._closed = False
     self._stage_by_env = np.asarray(stage, dtype=object)
 
@@ -223,8 +220,12 @@ class MultiprocessSimEnvironment:
     self.layout.validate_players(players)
     if self.layout.num_envs != num_envs:
       raise ValueError('Layout must describe every environment')
-    if any(g.num_envs % inner_batch_size for g in self.layout.groups):
-      raise ValueError('Each scenario must contain whole workers')
+    # A rare replay exercise can occupy only a few lanes. Workers still own
+    # one homogeneous group and share the same contiguous policy buffers.
+    shards = [(group, start, min(group.stop, start+inner_batch_size))
+              for group in self.layout.groups
+              for start in range(group.start, group.stop, inner_batch_size)]
+    self._num_workers = len(shards)
     self._ports = tuple(sorted(players[0]))
     num_players = self.layout.num_players
     self._player_slices = {
@@ -290,10 +291,7 @@ class MultiprocessSimEnvironment:
 
     # Each worker gets a contiguous env range. The policy-facing action buffer
     # remains global: [all port-1 perspectives, all port-2 perspectives].
-    for worker_id in range(self._num_workers):
-      start = worker_id * self._inner_batch_size
-      stop = start + self._inner_batch_size
-      group = next(g for g in self.layout.groups if g.start <= start < g.stop)
+    for worker_id, (group, start, stop) in enumerate(shards):
 
       obs_events = [event[worker_id] for event in self._obs_written_events]
       action_events = [event[worker_id] for event in self._action_written_events]
@@ -305,7 +303,7 @@ class MultiprocessSimEnvironment:
               worker_id=worker_id,
               offset=start,
               seed_offset=seed_offset + start,
-              batch_size=self._inner_batch_size,
+              batch_size=stop-start,
               total_envs=self._num_envs,
               group=group,
               endgame_bank=self.endgame_banks.get(group.scenario.source or group.name),
@@ -542,8 +540,10 @@ def _worker_main(
     assert len(obs_buffer) == env_runahead
     assert len(obs_written_events) == env_runahead
 
+    group_slice = slice(offset - group.start, offset - group.start + batch_size)
     game_batch_buffers = [
-        GameBatchBuffer(slice_map(group.player_slice, game_batch), group.num_players)
+        GameBatchBuffer(slice_map(group.player_slice, game_batch), group.num_players,
+                        env_slice=group_slice)
         for game_batch in obs_buffer.slots]
 
     action_buffer = trajectory_buffer_from_struct(action_alloc.arrays)
@@ -610,22 +610,22 @@ def _worker_main(
       env.write_current_game(
           game_batch_buffers[index],
           local_reset,
-          env_slice=slice(offset - group.start, offset - group.start + batch_size),
+          env_slice=group_slice,
       )
       env.write_reward_data(
           reward_slots[index, group.player_slice], local_reset,
-          slice(offset - group.start, offset - group.start + batch_size))
+          group_slice)
       env.write_outcomes(
           outcome_slots[index, group.player_slice], local_reset,
-          slice(offset - group.start, offset - group.start + batch_size))
+          group_slice)
       env.write_assignments(assignment_slots[index, group.player_slice],
-                            slice(offset - group.start, offset - group.start + batch_size))
+                            group_slice)
       team_pass_slots[index, env_slice, 0] = env.team_passes
       team_pass_slots[index, env_slice, 1] = env.team_pass_frames
       team_hold_slots[index, env_slice] = env.team_hold_counts
       if replay_slots is not None:
         env.write_replay_inputs(replay_slots[index],
-                                slice(offset - group.start, offset - group.start + batch_size))
+                                group_slice)
       # Notify the parent env that obs have been written
       obs_written_events[index].set()
 
