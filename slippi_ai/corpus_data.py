@@ -72,12 +72,16 @@ def _synthetic_name_codes(run, name_map):
     for category in ('synthetic_singles', 'synthetic_doubles'):
       codes.update({(character, category): (code,) for character in roster})
 
-  if dataset.get('randomize_synthetic_demo_names', False):
+  curated = dataset.get('randomize_demo_names', False)
+  if curated or dataset.get('randomize_synthetic_demo_names', False):
+    categories = ['team_combo_ko', 'team_combo_edgeguard', 'pure_edgeguard']
+    if curated:
+      categories.extend(['edgeguard', *run['sampling']['hand_picked_scenarios']])
     whitelist = run['name_whitelist']
     if not isinstance(whitelist, dict):
       raise ValueError('Randomized synthetic demo names require a name_whitelist table')
     valid_characters = {name.lower() for name in melee.Character.__members__}
-    names = {character: [nametags.max_name_code(name_map)] for character in roster}
+    names = {character: [] if curated else [nametags.max_name_code(name_map)] for character in roster}
     for name, characters in whitelist.items():
       if not isinstance(characters, list) or not characters or any(
           character != 'all' and character not in valid_characters for character in characters):
@@ -90,13 +94,22 @@ def _synthetic_name_codes(run, name_map):
           names[character].append(code)
     for character, eligible in names.items():
       choices = tuple(dict.fromkeys(eligible))
-      for category in ('team_combo_ko', 'team_combo_edgeguard', 'pure_edgeguard'):
+      if not choices:
+        raise ValueError(f'No eligible demonstration profiles for {character}')
+      for category in categories:
         codes[character, category] = choices
   return codes
 
 
 class WindowReader:
   def __init__(self, catalog, run, name_map, observation_config, reward_config):
+    self.curated = set()
+    if run['dataset'].get('randomize_demo_names', False):
+      self.curated = {'edgeguard', *run['sampling']['hand_picked_scenarios']}
+    self.ranked_master_name = run['dataset'].get('ranked_master_name', nametags.DEFAULT_NAME)
+    if ('ranked_master_name' in run['dataset']
+        and nametags.normalize_name(self.ranked_master_name) not in name_map):
+      raise ValueError('dataset.ranked_master_name must be in name_whitelist')
     self.db = sqlite3.connect(read_only(catalog), uri=True)
     self.ledgers = {
         source: sqlite3.connect(read_only(path), uri=True)
@@ -204,10 +217,13 @@ class WindowReader:
     game = utils.map_nt(lambda x: x[indices], game)
     action_valid = np.zeros(size, dtype=bool)
     action_valid[self.overlap:self.overlap + length] = valid
-    if origin == 'generated' and synthetic_name is not None and not drop_name:
+    if (origin == 'generated' or category in self.curated) and synthetic_name is not None and not drop_name:
       name_code = synthetic_name
     else:
-      name_code = self.encode_name(nametags.NAME_UNKNOWN if drop_name else names[port])
+      name = names[port]
+      if origin == 'human' and name == nametags.DEFAULT_NAME:
+        name = self.ranked_master_name
+      name_code = self.encode_name(nametags.NAME_UNKNOWN if drop_name else name)
     frames = data.Frames(
         data.StateAction(game, game.p0.controller, np.full(size, name_code, np.int32)),
         np.arange(size) == 0, rewards, action_valid=action_valid,
@@ -249,6 +265,8 @@ class CorpusSource:
                           run['policy']['delay'], run['dataset']['swap'], self.name_dropout)).encode())
     if self.synthetic_name_codes:
       identity.update(repr(self.synthetic_name_codes).encode())
+    if 'ranked_master_name' in run['dataset']:
+      identity.update(repr(run['dataset']['ranked_master_name']).encode())
     for key, groups in self.plan.pools.items():
       for group, pool in groups.items():
         identity.update(repr((key, group, pool.count, pool.situation, len(pool.rows))).encode())

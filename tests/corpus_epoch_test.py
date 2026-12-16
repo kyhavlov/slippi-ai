@@ -95,10 +95,11 @@ class CorpusEpochTest(unittest.TestCase):
       db.execute("INSERT INTO sources VALUES (1, ?, 'human')", (str(ledger),))
       db.executemany("INSERT INTO recordings VALUES (?, ?, ?, 'singles', ?, ?, ?, ?, NULL, ?)", [
           (rid, str(rid), origin, str(root / loc.shard), loc.batch, frames,
-           json.dumps([dict(player, **metadata)]), rid)
+           json.dumps([dict(player, **metadata)]), 1 if origin == 'human' else rid)
           for rid, origin, metadata in (
               (1, 'human', {'name': 'Cody'}),
-              (2, 'generated', {'generator_conditioning_name': 'Cody'}))])
+              (2, 'generated', {'generator_conditioning_name': 'Cody'}),
+              (3, 'human', {'netplay': {'name': 'Master Player', 'code': ''}}))])
     run = dict(dataset=dict(swap=False), data=dict(unroll_length=6),
                policy=dict(frame_skip=6, delay=18), learner=dict(reward_halflife=8))
     reader = corpus_data.WindowReader(
@@ -116,6 +117,21 @@ class CorpusEpochTest(unittest.TestCase):
       np.testing.assert_array_equal(batch.frames.state_action.name, code)
       self.assertEqual(batch.meta.info.main_player_name, 'Cody' if window == human else '')
       self.assertEqual(int(batch.frames.action_valid.sum()), 6)
+
+    mixed_reader = corpus_data.WindowReader(
+        catalog, dict(run, dataset=dict(run['dataset'], ranked_master_name='Mixed')),
+        {'Cody': 0, 'Mixed': 1}, observations.NULL_OBSERVATION_CONFIG, {'win_reward': 5})
+    self.addCleanup(mixed_reader.db.close)
+    self.addCleanup(mixed_reader.ledgers[1].close)
+    for category in ('human_singles', 'edgeguard'):
+      ranked = ('fox', category, 3, 3, 0, 0, 0, 6)
+      legacy = reader.read(ranked, False)
+      np.testing.assert_array_equal(legacy.frames.state_action.name, 0)
+      batch = mixed_reader.read(ranked, False)
+      np.testing.assert_array_equal(batch.frames.state_action.name, 1)
+      self.assertEqual(batch.meta.info.main_player_name, 'Master Player')
+      dropped = mixed_reader.read(ranked, False, drop_name=True)
+      np.testing.assert_array_equal(dropped.frames.state_action.name, 2)
 
   def test_name_dropout_preserves_window_order_and_resume(self):
     def windows(epoch, offset):
@@ -199,6 +215,83 @@ class CorpusEpochTest(unittest.TestCase):
         self.assertEqual(len({r for r, _ in indices[:2]}), 2)
       self.assertEqual(max(indices.count(key) for key in indices), 2)
 
+  def test_ranked_master_singles_uses_only_configured_characters_and_respects_cap(self):
+    db = self.enterContext(closing(sqlite3.connect(':memory:')))
+    db.executescript('''
+      CREATE TABLE categories(name);
+      INSERT INTO categories VALUES ('full_game');
+      CREATE TABLE recordings(id, archive);
+      CREATE TABLE examples(game_id, recording_id, event_id, category, mode, origin,
+                            start, stop, players, ports, defender_policy, start_percent, evidence);
+    ''')
+    for game, mode, char, name, code, stop in (
+        (1, 'singles', melee.Character.FOX, 'Selected', '', 20),
+        (2, 'singles', melee.Character.FOX, 'Master Player', '', 60),
+        (3, 'singles', melee.Character.MARTH, 'Master Player', '', 60),
+        (4, 'singles', melee.Character.FOX, 'Master Player', 'OTHER#0', 60),
+        (5, 'doubles', melee.Character.FOX, 'Master Player', '', 60),
+    ):
+      player = dict(port=0, character=char.value, netplay=dict(name=name, code=code))
+      db.execute('INSERT INTO recordings VALUES (?,NULL)', (game,))
+      db.execute("INSERT INTO examples VALUES (?, ?, NULL, 'full_game', ?, 'human', "
+                 "0, ?, ?, NULL, NULL, NULL, '{}')",
+                 (game, game, mode, stop, json.dumps([player])))
+    run = dict(dataset=dict(allowed_characters=['fox', 'marth'], seed=0, test_ratio=0,
+                            whitelist=['Selected']),
+               data=dict(unroll_length=10), policy=dict(delay=0),
+               sampling=dict(windows_per_character=10, shares={'human_singles': 80, 'human_doubles': 20},
+                             max_repeats={'human_singles': 1},
+                             character_shares={'fox': {'human_singles': 60, 'human_doubles': 40}},
+                             human_singles_sources={'fox': {'hand-picked': .5, 'ranked-master': .5}}))
+    epoch = corpus_epoch.Epoch(db, run)
+    report = epoch.report()
+    fox = report['characters']['fox']['human_singles']
+    self.assertEqual((fox['configured_share'], fox['target_windows']), (60, 6))
+    marth = report['characters']['marth']['human_singles']
+    self.assertEqual((marth['configured_share'], marth['target_windows']), (80, 8))
+    self.assertEqual(fox['sources'], {
+        'hand-picked': {'available_windows': 2, 'drawn_windows': 2},
+        'ranked-master': {'available_windows': 6, 'drawn_windows': 2},
+    })
+    self.assertEqual({row[2] for row in epoch.windows()}, {1, 2})
+    self.assertEqual(report['unfilled_windows'], {'fox': 6, 'marth': 10})
+    self.assertIn('| fox | ranked-master | 50.0% | 6 | 2 | 50.0% | 0.33× |',
+                  corpus_epoch.summarize(report, run))
+    run['dataset']['singles'] = {'blacklist': ['Master Player']}
+    filtered = corpus_epoch.Epoch(db, run).report()
+    self.assertEqual(filtered['characters']['fox']['human_singles']['sources']['ranked-master'],
+                     {'available_windows': 0, 'drawn_windows': 0})
+
+  def test_synthetic_singles_profile_whitelist_respects_checkpoint_pair_and_supervised_ports(self):
+    db = self.enterContext(closing(sqlite3.connect(':memory:')))
+    db.executescript('''
+      CREATE TABLE recordings(id, archive);
+      CREATE TABLE examples(game_id, recording_id, event_id, category, mode, origin,
+                            start, stop, players, ports, defender_policy, start_percent, evidence);
+    ''')
+    fox = dict(port=0, character=melee.Character.FOX.value, model='fox-checkpoint',
+               generator_conditioning_name='Cody')
+    marth = dict(port=1, character=melee.Character.MARTH.value, model='marth-checkpoint',
+                 generator_conditioning_name='Zain')
+    for game, mode, ports, player, opponent in (
+        (1, 'singles', '[0, 1]', fox, marth),
+        (2, 'singles', '[0]', fox, marth),
+        (3, 'singles', '[0, 1]', fox, dict(marth, model='other-marth-checkpoint')),
+        (4, 'doubles', '[0, 1]', fox, marth),
+        (5, 'singles', '[0, 1]', dict(fox, generator_conditioning_name='Hax'), marth),
+    ):
+      db.execute('INSERT INTO recordings VALUES (?,NULL)', (game,))
+      db.execute("INSERT INTO examples VALUES (?,?,?,?,?,'generated',0,40,?,?,NULL,NULL,'{}')",
+                 (game, game, game, 'synthetic_' + mode, mode, json.dumps([player, opponent]), ports))
+    dataset = dict(allowed_characters=['fox', 'marth'], seed=0, test_ratio=0,
+                   synthetic_singles={'include_profiles': {'fox-checkpoint': {'marth-checkpoint': ['Hax']}}})
+    config = corpus_epoch.SamplingConfig(
+        windows_per_character=10, shares=dict(synthetic_singles=50, synthetic_doubles=50))
+    _, pools, _ = corpus_epoch.index_pools(db, dataset, config, 20, 0, False)
+    self.assertEqual(list(pools['fox', 'synthetic_singles'][()][::corpus_epoch.WIDTH]), [3, 5])
+    self.assertEqual(list(pools['marth', 'synthetic_singles'][()][::corpus_epoch.WIDTH]), [1, 3, 5])
+    self.assertEqual(list(pools['fox', 'synthetic_doubles'][()][::corpus_epoch.WIDTH]), [4])
+
   def test_situations_share_a_global_pool_outside_character_budgets(self):
     db = self.enterContext(closing(sqlite3.connect(':memory:')))
     db.executescript('''
@@ -280,6 +373,15 @@ class CorpusEpochTest(unittest.TestCase):
     situation = corpus_epoch.Epoch(db, run).report()['hand_picked_scenarios']['grab_break_ko']
     self.assertEqual(situation['drawn_windows'], 0)
     self.assertEqual(situation['available_windows'], 2)
+
+    run['sampling']['hand_picked_scenarios']['grab_break_ko']['repeats'] = 1
+    run['dataset']['singles'] = {'whitelist': ['Unlisted']}
+    filtered = corpus_epoch.Epoch(db, run).report()
+    for pools in filtered['characters'].values():
+      self.assertEqual(pools['human_singles']['available_windows'], 0)
+      self.assertEqual(pools['human_doubles']['available_windows'], 1)
+    self.assertEqual(
+        filtered['hand_picked_scenarios']['grab_break_ko']['available_windows'], 2)
 
 
 if __name__ == '__main__':

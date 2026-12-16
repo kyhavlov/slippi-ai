@@ -93,14 +93,44 @@ class DatasetReportTest(unittest.TestCase):
     fox, peach = melee.Character.FOX, melee.Character.PEACH
     replay = row(1, [player('', fox, name='Diamond Player'),
                      player('', peach, name='Diamond Player')])
-    rules = nametags.load_singles_blacklist(
+    rules = nametags.load_blacklist(
         {'default': ['Platinum Player'], 'fox': ['Diamond Player']})
-    self.assertEqual(nametags.selected_main_player_indices(
-        replay, singles_blacklist=rules, doubles_whitelist=None), [1])
+    self.assertEqual(nametags.selected_main_player_indices(replay, blacklist=rules), [1])
     for p in replay['players']:
       p['netplay']['name'] = 'Platinum Player'
+    self.assertEqual(nametags.selected_main_player_indices(replay, blacklist=rules), [])
+
+  def test_shared_player_filters_extend_modes_and_preserve_character_overrides(self):
+    fox, bowser = melee.Character.FOX, melee.Character.BOWSER
+    replay = row(1, [player('IBDW＃0', fox), player('ROWF#148', fox),
+                     player('DRNK#468', bowser, 1), player('ATMA#372', bowser, 1)])
+    dataset = dict(
+        whitelist={'default': ['Cody', 'Drunk'], 'bowser': ['Darkatma']},
+        blacklist={'default': ['Ralph']},
+        singles={'whitelist': ['Ralph'], 'blacklist': {'fox': ['IBDW#734']}},
+        doubles={'whitelist': {'bowser': ['DRNK＃468']}})
     self.assertEqual(nametags.selected_main_player_indices(
-        replay, singles_blacklist=rules, doubles_whitelist=None), [])
+        replay, **nametags.player_filters(dataset, 'singles')), [3])
+    self.assertEqual(nametags.selected_main_player_indices(
+        replay, **nametags.player_filters(dataset, 'doubles')), [0, 2])
+    dataset['blacklist'] = {'fox': ['Cody']}
+    dataset['singles']['blacklist'] = {'default': ['Darkatma']}
+    self.assertEqual(nametags.selected_main_player_indices(
+        replay, **nametags.player_filters(dataset, 'singles')), [1])
+    self.assertEqual(nametags.selected_main_player_indices(
+        replay, **nametags.player_filters({}, 'singles')), [0, 1, 2, 3])
+    self.assertEqual(nametags.selected_main_player_indices(
+        replay, **nametags.player_filters({'singles': {'whitelist': []}}, 'singles')), [])
+
+  def test_jahridin_aliases_share_filter_and_conditioning_identity(self):
+    luigi = melee.Character.LUIGI
+    replay = row(1, [player('JAH#516', luigi), player('', luigi, name='Jah Ridin’')])
+    filters = nametags.player_filters({'doubles_whitelist': {'luigi': ['Jah Ridin']}}, 'doubles')
+    self.assertEqual(nametags.selected_main_player_indices(replay, **filters), [0, 1])
+    names = nametags.create_name_map((), 1, 'Jah Ridin')
+    encode = nametags.name_encoder(names)
+    for alias in ('JahRidin', 'Jah Ridin', 'Jah Ridin’', 'JAH#516'):
+      self.assertEqual(encode(alias), names['JahRidin'])
 
   def test_doubles_whitelist_character_sections_replace_defaults(self):
     bowser, luigi, fox = melee.Character.BOWSER, melee.Character.LUIGI, melee.Character.FOX

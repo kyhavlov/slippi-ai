@@ -22,6 +22,8 @@ from slippi_db.corpus import read_only
 HUMAN_GAMES = ('human_singles', 'human_doubles')
 FULL_GAMES = (*HUMAN_GAMES, 'synthetic_singles', 'synthetic_doubles')
 BALANCE_FIELDS = {'matchup', 'defender_policy'}
+HAND_PICKED = 'hand-picked'
+RANKED_MASTER = 'ranked-master'
 WIDTH = 8
 
 
@@ -59,25 +61,44 @@ def allocate(total, weights, limits):
 class SamplingConfig:
   windows_per_character: int
   shares: dict
+  character_shares: dict = field(default_factory=dict)
   hand_picked_scenarios: dict = field(default_factory=dict)
   max_repeats: dict = field(default_factory=dict)
   balance_on: dict = field(default_factory=dict)
   percent_weights: dict = field(default_factory=dict)
+  human_singles_sources: dict = field(default_factory=dict)
+
+  def shares_for(self, character):
+    return self.shares | self.character_shares.get(character, {})
 
   @classmethod
   def from_dict(cls, raw, categories):
     config = cls(**raw)
     if not nonnegative_int(config.windows_per_character, 'windows_per_character'):
       raise ValueError('windows_per_character must be positive')
-    if not config.shares or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0
-                                for v in config.shares.values()):
-      raise ValueError('Pool shares must be finite nonnegative numbers')
-    if not math.isclose(sum(config.shares.values()), 100):
-      raise ValueError('Pool shares must sum to 100')
+    def validate_shares(shares):
+      if not shares or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0
+                           for v in shares.values()):
+        raise ValueError('Pool shares must be finite nonnegative numbers')
+      if not math.isclose(sum(shares.values()), 100):
+        raise ValueError('Pool shares must sum to 100')
+
+    validate_shares(config.shares)
+    for character, overrides in config.character_shares.items():
+      if not isinstance(overrides, dict) or overrides.keys() - config.shares.keys():
+        raise ValueError(f'Unknown pool in {character} share overrides')
+      validate_shares(config.shares_for(character))
     if set(config.shares) & set(config.hand_picked_scenarios):
       raise ValueError('A pool cannot have both a share and scenario repeats')
     if (set(config.shares) | set(config.hand_picked_scenarios)) - categories - set(HUMAN_GAMES):
       raise ValueError('Unknown pool in sampling config')
+    if config.human_singles_sources and 'human_singles' not in config.shares:
+      raise ValueError('Human singles source shares require a human_singles pool')
+    for char, shares in config.human_singles_sources.items():
+      if (not isinstance(shares, dict) or shares.keys() != {HAND_PICKED, RANKED_MASTER}
+          or any(type(share) not in (int, float) or not 0 <= share <= 1 for share in shares.values())
+          or not math.isclose(sum(shares.values()), 1)):
+        raise ValueError(f'{char} human singles source shares must sum to 1')
     for name, situation in config.hand_picked_scenarios.items():
       if 'repeats' not in situation or set(situation) - {'repeats', 'max_draws'}:
         raise ValueError(f'{name} requires repeats and accepts an optional max_draws')
@@ -123,8 +144,17 @@ def index_pools(db, dataset, config, unroll, delay, test, frame_skip=1):
   opponents = None if opponents == 'all' else {
       melee.Character[name.strip().upper()].value
       for name in (opponents.split(',') if isinstance(opponents, str) else opponents)}
-  singles = nametags.load_singles_blacklist(dataset['singles_blacklist'])
-  doubles = nametags.load_doubles_whitelist(dataset['doubles_whitelist'])
+  filters = {mode: nametags.player_filters(dataset, mode) for mode in ('singles', 'doubles')}
+  if config.character_shares.keys() - roster.values():
+    raise ValueError('Character share overrides must refer to characters on the roster')
+  if config.human_singles_sources.keys() - roster.values():
+    raise ValueError('Human singles source shares must refer to characters on the roster')
+  singles_blacklist = filters['singles']['blacklist']
+  synthetic_profiles = {
+      (model, opponent): set(profiles)
+      for model, opponents in dataset.get('synthetic_singles', {}).get('include_profiles', {}).items()
+      for opponent, profiles in opponents.items()
+  }
   pools = defaultdict(lambda: defaultdict(lambda: array('q')))
   weights = {}
   percent_buckets = {
@@ -156,11 +186,15 @@ def index_pools(db, dataset, config, unroll, delay, test, frame_skip=1):
     players = json.loads(players)
     if category in HUMAN_GAMES:
       indices = nametags.selected_main_player_indices(
-          dict(players=players, is_teams=mode == 'doubles', raw=archive),
-          singles_blacklist=singles, doubles_whitelist=doubles)
+          dict(players=players, raw=archive), **filters[mode])
       selected = {players[i]['port'] for i in indices}
     else:
       selected = set(json.loads(ports))
+      if category == 'synthetic_singles' and synthetic_profiles:
+        for player, opponent in zip(players, reversed(players)):
+          allowed = synthetic_profiles.get((player.get('model'), opponent.get('model')))
+          if allowed is not None and player.get('generator_conditioning_name') not in allowed:
+            selected.discard(player['port'])
     values = {'matchup': matchup, 'defender_policy': defender}
     stratum = tuple(values[field] for field in config.balance_on.get(category, ()))
     weight = 1
@@ -171,14 +205,29 @@ def index_pools(db, dataset, config, unroll, delay, test, frame_skip=1):
     for player in players:
       character_id = player['character']
       character = roster.get(character_id)
-      if character is None or player['port'] not in selected:
+      if character is None:
+        continue
+      admitted = player['port'] in selected
+      group = stratum
+      if category == 'human_singles' and config.human_singles_sources:
+        mix = config.human_singles_sources.get(character)
+        netplay = player.get('netplay') or {}
+        if not netplay.get('code') and netplay.get('name') == nametags.DEFAULT_NAME:
+          admitted = bool(mix and mix[RANKED_MASTER]) and (
+              singles_blacklist is None or nametags.DEFAULT_NAME not in
+              singles_blacklist.get(character_id, singles_blacklist[None]))
+          group = (RANKED_MASTER,)
+        elif mix:
+          admitted = admitted and bool(mix[HAND_PICKED])
+          group = (HAND_PICKED,)
+      if not admitted:
         continue
       if opponents is not None and any(
           p['character'] not in opponents for p in players if p['port'] != player['port']):
         continue
       windows = (stop - start + unroll - 1) // unroll
-      weights[category, stratum] = weight
-      pools[None if situation else character, category][stratum].extend(
+      weights[category, group] = weight
+      pools[None if situation else character, category][group].extend(
           (game, recording, event or 0, player['port'], character_id, start, stop, windows))
   return roster, pools, weights
 
@@ -248,22 +297,34 @@ class Epoch:
     self.shortfalls = {}
 
     def capacity(character, category, repeats):
-      return sum(sum(entries[WIDTH - 1::WIDTH]) for entries in pools[character, category].values()) * repeats
+      sizes = {key: sum(rows[WIDTH - 1::WIDTH]) * repeats
+               for key, rows in pools[character, category].items()}
+      mix = config.human_singles_sources.get(character) if category == 'human_singles' else None
+      if mix and mix[HAND_PICKED]:
+        picked = sizes.get((HAND_PICKED,), 0)
+        ranked_limit = math.floor(picked * mix[RANKED_MASTER] / mix[HAND_PICKED])
+        return picked + min(sizes.get((RANKED_MASTER,), 0), ranked_limit)
+      return sum(sizes.values())
 
     def set_draws(character, category, target, draws, repeats, situation):
       self.targets[character, category] = target
       shards = {key: np.frombuffer(rows, dtype=np.int64).reshape(-1, WIDTH)
                 for key, rows in pools[character, category].items()}
       shard_limits = {key: int(rows[:, -1].sum()) * repeats for key, rows in shards.items()}
-      strata = {key: weights[category, key] for key in shards}
+      mix = config.human_singles_sources.get(character) if category == 'human_singles' else None
+      if mix:
+        ranked = min(math.floor(draws * mix[RANKED_MASTER]), shard_limits.get((RANKED_MASTER,), 0))
+        counts = {(HAND_PICKED,): draws - ranked, (RANKED_MASTER,): ranked}
+      else:
+        strata = {key: weights[category, key] for key in shards}
+        counts = allocate(draws, strata, shard_limits)
       self.pools[character, category] = {
-          key: Draws(shards[key], count, situation)
-          for key, count in allocate(draws, strata, shard_limits).items()
+          key: Draws(rows, counts[key], situation) for key, rows in shards.items()
       }
 
     budget = config.windows_per_character
     for char in roster.values():
-      shares = config.shares
+      shares = config.shares_for(char)
       repeats = {name: config.max_repeats.get(name, budget) for name in shares}
       limits = {name: capacity(char, name, repeats[name]) for name in shares}
       targets = allocate(budget, shares, dict.fromkeys(shares, budget))
@@ -336,7 +397,7 @@ class Epoch:
     situations = {}
     balance_weights = defaultdict(dict)
     for (category, group), weight in self.weights.items():
-      if group:
+      if group and (category != 'human_singles' or group not in {(HAND_PICKED,), (RANKED_MASTER,)}):
         balance_weights[category][group] = weight
     for (character, category), groups in self.selections():
       target = self.targets[character, category]
@@ -363,8 +424,16 @@ class Epoch:
           available_examples=len(identity), distinct_examples=int(np.count_nonzero(used)),
           median_passes=round(float(median), 3), p95_passes=round(float(p95), 3),
           max_passes=round(float(maximum), 3))
+      source_mix = category == 'human_singles' and character in self.config.human_singles_sources
+      if source_mix:
+        scheduled = self.pools[character, category]
+        sources = section[category]['sources'] = {}
+        for source in (HAND_PICKED, RANKED_MASTER):
+          pool = scheduled.get((source,))
+          sources[source] = dict(available_windows=pool.capacity if pool else 0,
+                                 drawn_windows=pool.count if pool else 0)
       weights = balance_weights.get(category)
-      if weights and drawn:
+      if weights and drawn and not source_mix:
         fields = self.config.balance_on.get(category, [])
         if category in self.config.percent_weights:
           fields = [*fields, 'start_percent']
@@ -375,10 +444,11 @@ class Epoch:
                  drawn_windows=scheduled[group].count if group in scheduled else 0)
             for group, target in targets.items()
         ]
-    for pools in results.values():
+    for char, pools in results.items():
+      shares = self.config.shares_for(char)
       pool_draws = sum(value['drawn_windows'] for value in pools.values())
       for name, value in pools.items():
-        value['configured_share'] = self.config.shares[name]
+        value['configured_share'] = shares[name]
         value['target_share'] = 100 * value['target_windows'] / self.config.windows_per_character
         value['realized_share'] = 100 * value['drawn_windows'] / pool_draws if pool_draws else 0
     return dict(characters=results, hand_picked_scenarios=situations,
@@ -457,7 +527,7 @@ def summarize(report, run):
       'pure_edgeguard': 'Pure edgeguard',
       'edgeguard': 'Human edgeguard',
   }
-  rows = [('Config target', *(f'{share:g}%' for share in shares.values()))]
+  rows = [('Default target', *(f'{share:g}%' for share in shares.values()))]
   for char, pools in characters.items():
     draws = sum(pool['drawn_windows'] for pool in pools.values())
     rows.append((char, *(
@@ -465,6 +535,19 @@ def summarize(report, run):
         for name in shares
     )))
   table(('Character', *(labels.get(name, name) for name in shares)), rows)
+
+  source_rows = []
+  for char, mix in sampling.get('human_singles_sources', {}).items():
+    singles = characters[char]['human_singles']
+    for source, pool in singles['sources'].items():
+      available, draws = pool['available_windows'], pool['drawn_windows']
+      source_rows.append((char, source, percent(mix[source], 1), f'{available:,}', f'{draws:,}',
+                          percent(draws, singles['drawn_windows']),
+                          f'{draws / available:.2f}×' if available else '—'))
+  if source_rows:
+    lines.extend(['## Human singles sources', ''])
+    table(('Character', 'Source', 'Target share', 'Eligible windows', 'Draws / epoch',
+           'Draw share', 'Passes'), source_rows)
 
   lines.extend(['## Character pools to check', ''])
   shortfalls = {char: n for char, n in report['unfilled_windows'].items() if n}

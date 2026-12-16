@@ -60,6 +60,46 @@ rewards if the cache key differs from the run's settings. When dense reward
 semantics change, update the cache version in
 `slippi_ai.corpus_data.reward_cache_key` before repacking.
 
+## Filter full human games
+
+Set shared lists in `[dataset.whitelist]` and `[dataset.blacklist]`. Add
+mode-specific lists in `[dataset.singles.whitelist]`, `[dataset.doubles.whitelist]`,
+`[dataset.singles.blacklist]`, or `[dataset.doubles.blacklist]` as needed.
+
+Shared and mode-specific defaults combine. A character whitelist replaces the
+combined defaults for that character. If both scopes specify the character,
+the mode-specific list wins. Blacklist entries accumulate across scopes and
+take precedence. Entries may use names or connect codes from the same identity
+group in `slippi_ai/nametags.py`.
+
+A mode without a whitelist admits all players who pass its other filters.
+A mode or character whose combined whitelist is empty admits no perspectives.
+The older flat `singles_blacklist` and `doubles_whitelist` keys still work for
+existing runs.
+These lists apply to the supervised perspective in full human games.
+
+`[sampling.character_shares]` overrides individual pool shares by character.
+Each character’s shares must total 100% after applying its overrides.
+
+`[sampling.human_singles_sources]` sets window shares for hand-picked and
+ranked Master singles by character. `dataset.ranked_master_name` selects
+the conditioning name for human perspectives recorded as `Master Player`.
+Ranked Master draws are capped at their share. Hand-picked draws fill any
+shortfall within the repeat cap.
+
+`[dataset.synthetic_singles.include_profiles]` lists eligible generator profiles
+by focal model and opponent model. Unlisted pairings use the catalog’s
+supervised ports, which also constrain the whitelist.
+
+Set `dataset.randomize_demo_names = true` for a uniform draw among
+the profiles in `name_whitelist` eligible for the supervised character.
+The choice is fixed within each sampled window. It applies to human
+edgeguards, hand-picked scenarios, synthetic team combos and synthetic
+edgeguards. Full human games keep their name mapping. Full synthetic
+games use `dataset.synthetic_game_name`. The older
+`randomize_synthetic_demo_names` option includes the empty code and
+applies only to generated clips.
+
 ## Preview the training mix
 
 ```sh
@@ -70,10 +110,8 @@ The shared percentages and repeat caps apply within each character’s base
 budget. If one human mode reaches its cap, draws can move to the other human
 mode first. Each hand-picked scenario has a separate pool. Its `repeats` counts
 passes over eligible windows and an optional `max_draws` caps the pool. Labels
-choose the supervised players. Per-character singles blacklist entries extend
-the default list for full human singles games. The holdout uses the same
-shares and repeat caps, with its draw budget scaled by the holdout-to-training
-split ratio.
+choose the supervised players. The holdout uses the same shares and repeat
+caps, with its draw budget scaled by the holdout-to-training split ratio.
 
 Coverage counts windows used at least once. The same replay footage can appear
 in multiple pools. The preview counts windows from clip bounds after policy

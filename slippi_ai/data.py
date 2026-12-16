@@ -3,7 +3,6 @@ import collections
 import dataclasses
 import itertools
 import logging
-import json
 import multiprocessing as mp
 import os
 import queue
@@ -26,7 +25,7 @@ import melee
 
 from slippi_ai import reward, utils, nametags, paths, observations
 from slippi_db import arrow_frames, file_layout, metadata_db
-from slippi_ai.types import Game, game_array_to_nt, Controller, NAME_DTYPE, Rank2
+from slippi_ai.types import Game, game_array_to_nt, Controller, NAME_DTYPE as NAME_DTYPE, Rank2
 
 class PlayerMeta(NamedTuple):
   character: int
@@ -392,8 +391,8 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
 
   allowed_characters = _charset(chars_from_string(config.allowed_characters))
   allowed_opponents = _charset(chars_from_string(config.allowed_opponents))
-  singles_blacklist = nametags.load_singles_blacklist(config.singles_blacklist)
-  doubles_whitelist = nametags.load_doubles_whitelist(config.doubles_whitelist)
+  singles_blacklist = nametags.load_blacklist(config.singles_blacklist)
+  doubles_whitelist = nametags.load_whitelist(config.doubles_whitelist)
 
   invalid_team_id_count = 0
 
@@ -405,7 +404,9 @@ def replays_from_meta(config: DatasetConfig) -> List[ReplayInfo]:
     replay_path = (os.path.join(config.data_dir, row['arrow_shard']) if arrow_batch >= 0
                    else file_layout.resolve_parquet_path(config.data_dir, replay_meta.slp_md5))
     allowed_main_player_indices = set(nametags.selected_main_player_indices(
-        row, singles_blacklist=singles_blacklist, doubles_whitelist=doubles_whitelist))
+        row,
+        whitelist=doubles_whitelist if row.get('is_teams') else None,
+        blacklist=singles_blacklist if not row.get('is_teams') else None))
 
     # for singles games, generate two replays (one for each player). 
     # each replay will have the self player as p0 and the opponent randomized
