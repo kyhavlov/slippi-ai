@@ -46,6 +46,7 @@ class FusedBackendTest(unittest.TestCase):
       game.players[port] = player
     game.projectiles = [types.SimpleNamespace(
         type=types.SimpleNamespace(value=1), subtype=2,
+        speed=types.SimpleNamespace(x=0., y=0.), owner=1, spawn_id=42,
         position=types.SimpleNamespace(x=3.0, y=4.0))]
     flags = {port: types.SimpleNamespace(value=dict(ai=dict(
         path='checkpoint.pkl', name=f'player{port}', platform='auto',

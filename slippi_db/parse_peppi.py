@@ -112,6 +112,33 @@ def _stored_from_post(post, present) -> types.StoredFighterState:
   return types.StoredFighterState(available, *values)
 
 
+def timing_from_post(post, present, *, required=False):
+  """Use the damage-state flag before interpreting the shared action-state word."""
+  flags = getattr(post, 'state_flags', None)
+  fields = (getattr(post, 'state_age', None), getattr(post, 'hitlag', None),
+            getattr(post, 'misc_as', None), flags[3] if flags else None)
+  if any(v is None for v in fields):
+    if required:
+      raise ValueError('Missing Slippi timing columns')
+    return types._zeros_for_type(types.FighterTiming, len(present))
+  age, lag, misc, flag = fields
+  active = (pc.fill_null(flag, 0).to_numpy() & 2) != 0
+  available = present & np.logical_and.reduce([
+      v.is_valid().to_numpy(zero_copy_only=False) for v in (age, lag, flag)])
+  available &= ~active | misc.is_valid().to_numpy(zero_copy_only=False)
+  available &= np.isfinite(age.to_numpy(zero_copy_only=False))
+  available &= np.isfinite(lag.to_numpy(zero_copy_only=False))
+  available &= ~active | np.isfinite(misc.to_numpy(zero_copy_only=False))
+  if required and np.any(present & ~available):
+    raise ValueError('Missing timing for a present fighter')
+  animation = np.where(available, _to_float(age), 0.)
+  hitlag = np.where(available, _to_float(lag), 0.)
+  hitstun = np.where(available & active, _to_float(misc), 0.)
+  def frames(raw):
+    return np.clip(raw, 0, 65535).astype(np.uint16)
+  return types.FighterTiming(animation, frames(hitlag), frames(hitstun), available)
+
+
 def _fighter_speeds(post, length):
   velocity = post.velocities
   if velocity is None:
@@ -130,7 +157,30 @@ def _ledge_features(actions):
   return remaining, counts > LEDGE_LIMIT
 
 
-def _player_from_port(port: peppi_py.frame.PortData) -> types.Player:
+def status_from_post(post, present, port, *, required=False):
+  flags = getattr(post, 'state_flags', None)
+  ground = getattr(post, 'ground', None)
+  hurtbox = getattr(post, 'hurtbox_state', None)
+  if flags is None or len(flags) != 5 or ground is None or hurtbox is None:
+    if required:
+      raise ValueError('Missing Slippi fighter status columns')
+    return types._zeros_for_type(types.FighterStatus, len(present))
+  available = present.copy()
+  for column in (*flags, ground, hurtbox):
+    if column.null_count:
+      available &= column.is_valid().to_numpy(zero_copy_only=False)
+  if required and np.any(present & ~available):
+    raise ValueError('Missing status for a present fighter')
+  def values(column, dtype):
+    return np.where(available, pc.fill_null(column, 0).to_numpy(), 0).astype(dtype)
+  packed = values(flags[0], np.uint32)
+  for i in range(1, 4):
+    packed |= values(flags[i], np.uint32) << (8 * i)
+  return types.FighterStatus(packed, values(flags[4], np.uint8), values(ground, np.uint16),
+                             values(hurtbox, np.uint8), available.astype(np.uint8) * (port + 1))
+
+
+def _player_from_port(port: peppi_py.frame.PortData, source: int) -> types.Player:
   leader = port.leader
   pre = leader.pre
   post = leader.post
@@ -190,6 +240,8 @@ def _player_from_port(port: peppi_py.frame.PortData) -> types.Player:
         shield_strength=_safe_nan_to_num(follower_post.shield, dtype=np.float32),
         on_ground=np.logical_not(_safe_nan_to_num(follower_post.airborne).astype(bool)),
         stored=_stored_from_post(follower_post, exists),
+        timing=timing_from_post(follower_post, exists),
+        status=status_from_post(follower_post, exists, source),
         **_fighter_speeds(follower_post, game_length),
     )
     nana = utils.map_nt(lambda arr: np.where(exists, arr, np.zeros((), dtype=arr.dtype)), nana)
@@ -212,6 +264,8 @@ def _player_from_port(port: peppi_py.frame.PortData) -> types.Player:
       controller=_controller_from_pre(pre),
       nana=nana,
       stored=_stored_from_post(post, ~np.isnan(position_x_raw)),
+      timing=timing_from_post(post, ~np.isnan(position_x_raw)),
+      status=status_from_post(post, ~np.isnan(position_x_raw), source),
       ledge_remaining=ledge_remaining,
       ledge_exceeded=ledge_exceeded,
       **_fighter_speeds(post, game_length),
@@ -268,7 +322,8 @@ def _empty_items(game_length: int) -> types.Items:
   })
 
 
-def _parse_items(game_length: int, peppi_items: peppi_py.frame.Item | None) -> types.Items:
+def _parse_items(game_length: int, peppi_items: peppi_py.frame.Item | None, *,
+                 required=False) -> types.Items:
   if peppi_items is None:
     return _empty_items(game_length)
 
@@ -299,6 +354,25 @@ def _parse_items(game_length: int, peppi_items: peppi_py.frame.Item | None) -> t
     previous_frame = frame
 
   rows = np.repeat(np.arange(game_length), lengths)
+  motion = transposed.motion
+  def values(column):
+    values = column.values.slice(offset, count)
+    if required and values.null_count:
+      raise ValueError('Missing item motion data')
+    return pc.fill_null(values, 0).to_numpy()
+  motion.spawn_id[rows, slots] = values(peppi_items.id)
+  motion.vx[rows, slots] = values(peppi_items.velocity.x)
+  motion.vy[rows, slots] = values(peppi_items.velocity.y)
+  if peppi_items.owner is not None:
+    owner = values(peppi_items.owner)
+    motion.owner[rows, slots] = np.where((owner >= 0) & (owner < 4), owner + 1, 0)
+  elif required:
+    raise ValueError('Missing item owner')
+  turnip = values(peppi_items.type) == 99
+  if peppi_items.misc is not None:
+    motion.face[rows, slots] = np.where(turnip, values(peppi_items.misc[1]), 0)
+  elif required and turnip.any():
+    raise ValueError('Missing turnip face')
   transposed.exists[rows, slots] = True
   for source, target in (
       (peppi_items.type, transposed.type),
@@ -356,14 +430,15 @@ def from_peppi(game: peppi_py.Game, *, physical_ports: bool = False) -> types.GA
 
   if physical_ports:
     for player, port in zip(sorted(game.start.players, key=lambda p: p.port.value), port_data, strict=True):
-      players_map[f'p{player.port.value}'] = _player_from_port(port)
+      players_map[f'p{player.port.value}'] = _player_from_port(port, player.port.value)
     empty = zero_out_namedtuple(next(iter(players_map.values())))
     empty.is_dead.fill(True)
     for idx in range(4):
       players_map.setdefault(f'p{idx}', empty)
   else:
+    ports = sorted(p.port.value for p in game.start.players)
     for idx, port in enumerate(port_data):
-      players_map[f'p{idx}'] = _player_from_port(port)
+      players_map[f'p{idx}'] = _player_from_port(port, ports[idx])
 
   if not physical_ports and len(port_data) == 2:
     p0 = players_map['p0']

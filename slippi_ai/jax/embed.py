@@ -578,12 +578,9 @@ embed_item_state = OneHotEmbedding(
 
 def make_item_embedding(xy_scale: float) -> StructEmbedding[Item]:
   embed_xy = FloatEmbedding("xy", scale=xy_scale)
-  return struct_embedding_from_nt("Item", Item(
-      exists=embed_bool,
-      type=embed_item_type,
-      state=embed_item_state,
-      x=embed_xy, y=embed_xy,
-  ))
+  fields = [('exists', embed_bool), ('type', embed_item_type), ('state', embed_item_state),
+            ('x', embed_xy), ('y', embed_xy)]
+  return ordered_struct_embedding('Item', fields, Item)
 
 
 def _items_type(value: ItemsType | enum.Enum | str) -> ItemsType:

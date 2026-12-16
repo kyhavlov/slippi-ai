@@ -17,7 +17,7 @@ import zstandard
 from slippi_ai import types
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 _VERSION_KEY = b'slippi_ai.frames'
 _VERSION_VALUE = str(SCHEMA_VERSION).encode()
 
@@ -31,6 +31,11 @@ PACKED_SCHEMA = pa.schema([('record', pa.binary())], metadata={
     b'slippi_ai.record_compression': b'zstd',
     b'slippi_ai.record_schema': SCHEMA.serialize().to_pybytes(),
 })
+LEGACY_SCHEMA = SCHEMA.set(0, pa.field('game', types.LEGACY_GAME_TYPE)).with_metadata({_VERSION_KEY: b'2'})
+LEGACY_PACKED = PACKED_SCHEMA.with_metadata({
+    **PACKED_SCHEMA.metadata, _VERSION_KEY: b'2',
+    b'slippi_ai.record_schema': LEGACY_SCHEMA.serialize().to_pybytes(),
+})
 CODECS = ('zstd', 'ipc-zstd', 'lz4', 'none')
 BLOCK_FRAMES = 1024
 BLOCK_SCHEMA = pa.schema([
@@ -38,16 +43,21 @@ BLOCK_SCHEMA = pa.schema([
     ('frames', pa.int32()),
     ('last_alive', pa.list_(pa.int32(), 4)),
     ('rewards', pa.binary()),
-], metadata={_VERSION_KEY: b'3'})
+], metadata={_VERSION_KEY: b'5'})
 
 
-def block_schema(reward_key):
-  return BLOCK_SCHEMA.with_metadata({**BLOCK_SCHEMA.metadata, b'slippi_ai.reward_key': reward_key})
+def block_schema(reward_key, *, legacy=False):
+  return BLOCK_SCHEMA.with_metadata({
+      _VERSION_KEY: b'3' if legacy else b'5', b'slippi_ai.reward_key': reward_key})
+
+
+def is_legacy(schema):
+  return (schema.metadata or {}).get(_VERSION_KEY) in (b'2', b'3')
 
 
 def is_blocked(schema):
   return (schema == BLOCK_SCHEMA
-          and (schema.metadata or {}).get(_VERSION_KEY) == BLOCK_SCHEMA.metadata[_VERSION_KEY])
+          and (schema.metadata or {}).get(_VERSION_KEY) in (b'3', b'5'))
 
 
 def frame_batch(game, frame_ids, action_ports):
@@ -140,6 +150,10 @@ def _reader(path):
     schema = reader.schema
     if is_blocked(schema):
       codec = 'blocked'
+    elif schema.equals(LEGACY_PACKED, check_metadata=True):
+      codec = 'packed'
+    elif schema.equals(LEGACY_SCHEMA, check_metadata=True):
+      codec = 'ipc'
     elif schema.equals(PACKED_SCHEMA, check_metadata=True):
       codec = 'packed'
     elif schema.equals(SCHEMA, check_metadata=True):
@@ -165,12 +179,13 @@ def _decompress(payload):
   return decoder.decompress(payload)
 
 
-def _decode_batch(payload):
-  return ipc.read_record_batch(pa.py_buffer(_decompress(payload)), SCHEMA)
+def _decode_batch(payload, schema):
+  return ipc.read_record_batch(pa.py_buffer(_decompress(payload)), schema)
 
 
 class Recording:
-  def __init__(self, record, reward_key=None):
+  def __init__(self, record, reward_key=None, schema=SCHEMA):
+    self.schema = schema
     self.record = record
     self.reward_key = reward_key
     self.num_rows = record.num_rows if reward_key is None else record.column('frames')[0].as_py()
@@ -186,7 +201,7 @@ class Recording:
     start %= BLOCK_FRAMES
     parts = []
     for i in range(first, final + 1):
-      block = _decode_batch(blocks[i].as_buffer())
+      block = _decode_batch(blocks[i].as_buffer(), self.schema)
       part = block.slice(start, length)
       parts.append(part)
       length -= part.num_rows
@@ -197,7 +212,7 @@ class Recording:
       return parts[0]
     return pa.RecordBatch.from_arrays(
         [pa.concat_arrays([part.column(i) for part in parts]) for i in range(len(SCHEMA))],
-        schema=SCHEMA)
+        schema=self.schema)
 
   def last_alive(self, losers):
     if self.reward_key is not None:
@@ -221,10 +236,11 @@ class Recording:
 def open_recording(path, batch):
   reader, codec = _reader(path)
   record = reader.get_batch(batch)
+  schema = LEGACY_SCHEMA if is_legacy(reader.schema) else SCHEMA
   if codec == 'blocked':
-    return Recording(record, reader.schema.metadata.get(b'slippi_ai.reward_key', b''))
+    return Recording(record, reader.schema.metadata.get(b'slippi_ai.reward_key', b''), schema)
   if codec == 'packed':
-    record = _decode_batch(record.column(0)[0].as_buffer())
+    record = _decode_batch(record.column(0)[0].as_buffer(), schema)
   return Recording(record)
 
 

@@ -6,7 +6,7 @@ import abc
 import dataclasses
 import math
 from typing import (
-    Any, Callable, Dict, Generic, Iterator, Mapping, NamedTuple, Optional, Sequence,
+    Any, Callable, Dict, Generic, Iterator, Mapping, Optional, Sequence,
     Tuple, Type, TypeVar, Union
 )
 
@@ -25,7 +25,6 @@ from slippi_ai.types import (
     Item,
     Items,
     Nana,
-    Nest,
     Player,
     Randall,
     Stick,
@@ -543,13 +542,12 @@ MAX_ITEM_STATE = 11
 
 def make_item_embedding(xy_scale: float) -> StructEmbedding[Item]:
   embed_xy = FloatEmbedding("item_xy", scale=xy_scale)
-  return struct_embedding_from_nt("item", Item(
-      exists=embed_bool,
-      type=OneHotEmbedding('ItemType', size=MAX_ITEM_TYPE + 1, dtype=np.int32),
-      state=OneHotEmbedding('ItemState', size=MAX_ITEM_STATE + 1, dtype=np.uint8),
-      x=embed_xy,
-      y=embed_xy,
-  ))
+  return ordered_struct_embedding("item", [
+      ('exists', embed_bool),
+      ('type', OneHotEmbedding('ItemType', size=MAX_ITEM_TYPE + 1, dtype=np.int32)),
+      ('state', OneHotEmbedding('ItemState', size=MAX_ITEM_STATE + 1, dtype=np.uint8)),
+      ('x', embed_xy), ('y', embed_xy),
+  ], Item)
 
 
 def make_items_embedding(

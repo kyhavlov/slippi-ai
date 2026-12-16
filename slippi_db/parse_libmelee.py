@@ -9,6 +9,7 @@ from slippi_ai import utils
 from slippi_ai.match_rules import MatchRulesTracker, MATCH_FRAMES, LEDGE_LIMIT
 from slippi_ai.types import (
   FIGHTER_SPEED_FIELDS,
+  FighterTiming, FighterStatus, FoDPlatforms, ItemMotion,
   GAME_TYPE,
   LIBMELEE_BUTTONS,
   Buttons,
@@ -61,6 +62,23 @@ _EMPTY_CONTROLLER = Controller(
 _UNAVAILABLE_STORED = utils.map_nt(lambda t: t(0), utils.reify_tuple_type(StoredFighterState))
 
 
+def _get_status(player, port):
+  flags = getattr(player, 'state_flags', None)
+  if flags is None:
+    return FighterStatus(np.uint32(0), np.uint8(0), np.uint16(0), np.uint8(0), np.uint8(0))
+  return FighterStatus(np.uint32(int.from_bytes(flags[:4], 'little')), np.uint8(flags[4]),
+                       np.uint16(player.ground_id), np.uint8(player.hurtbox_state), np.uint8(port))
+
+
+def _get_timing(player):
+  raw = getattr(player, 'raw_action_frame', None)
+  if raw is None or not np.isfinite(raw):
+    return FighterTiming(np.float32(0), np.uint16(0), np.uint16(0), np.bool_(False))
+  stun = player.hitstun_frames_left if player.in_hitstun else 0
+  return FighterTiming(np.float32(raw), np.uint16(max(player.hitlag_left, 0)),
+                       np.uint16(min(65535, max(stun, 0))), np.bool_(True))
+
+
 def _get_stored(player: melee.PlayerState) -> StoredFighterState:
     stored = getattr(player, 'stored', None)
     if stored is None:
@@ -108,6 +126,12 @@ def get_items(game: melee.GameState) -> Items:
         state=np.uint8(item_state),
         x=np.float32(projectile.position.x),
         y=np.float32(projectile.position.y),
+        motion=ItemMotion(
+            np.float32(projectile.speed.x), np.float32(projectile.speed.y),
+            np.uint32(projectile.spawn_id),
+            np.uint8(projectile.owner if 1 <= projectile.owner <= 4 else 0),
+            np.uint8(getattr(projectile, 'turnip_face', 0) if item_type == 99 else 0),
+        ),
     )
   for i in range(len(items), len(Items._fields)):
     items[f'item_{i}'] = _EMPTY_ITEM
@@ -125,6 +149,7 @@ def get_randall(game: melee.GameState) -> Randall:
 def get_player(
     player: melee.PlayerState,
     clamp_embedding_ids: bool = False,
+    port: int = 0,
 ) -> Player:
   character = player.character.value
   action = player.action.value
@@ -172,6 +197,8 @@ def get_player(
         shield_strength=np.float32(nana_state.shield_strength),
         on_ground=np.bool_(nana_state.on_ground),
         stored=_get_stored(nana_state),
+        timing=_get_timing(nana_state),
+        status=_get_status(nana_state, port),
         **{name: np.float32(getattr(nana_state, name)) for name in FIGHTER_SPEED_FIELDS},
     )
   else:
@@ -180,6 +207,8 @@ def get_player(
   return Player(
       nana=nana,
       stored=_get_stored(player),
+      timing=_get_timing(player),
+      status=_get_status(player, port),
       **base,
   )
 
@@ -204,7 +233,7 @@ def get_game(
   for i, p in enumerate(ports):
     if p in game.players:
       player = get_player(
-          game.players[p],
+          game.players[p], port=p,
           clamp_embedding_ids=not legacy_observation_compat,
       )
       if include_controller_state:
@@ -257,7 +286,11 @@ def get_game(
     
     #print(f"Final players after singles mode processing: {list(players.keys())}")
 
+  # Snapshot the mutable libmelee object before advancing the stream.
+  fod = game.fod_platforms if game.stage is melee.Stage.FOUNTAIN_OF_DREAMS else None
   return Game(
+      fod_platforms=FoDPlatforms(np.float32(fod.left if fod else 0),
+                                 np.float32(fod.right if fod else 0)),
       stage=np.uint8(game.stage.value),
       randall_phase=np.float32(game.frame % 1200),
       randall=(
@@ -285,7 +318,7 @@ def get_slp(path: str) -> pa.StructArray:
   gamestate = console.step()
   ports = sorted(gamestate.players)
   if len(ports) != 2:
-    raise InvalidGameError(f'Not a 2-player game.')
+    raise InvalidGameError('Not a 2-player game.')
 
   frames = []
   match_rules = MatchRulesTracker()

@@ -62,6 +62,24 @@ class StoredFighterState(NamedTuple, Generic[S]):
   character_value_bits: UInt32Array[S]
 
 
+class FighterTiming(NamedTuple, Generic[S]):
+  # Signed post-frame animation cursor. Slippi can also supply its fraction.
+  animation: FloatArray[S]
+  hitlag: UInt16Array[S]
+  hitstun: UInt16Array[S]
+  available: BoolArray[S]
+
+
+class FighterStatus(NamedTuple, Generic[S]):
+  # Post-frame bytes 0x26..0x29 packed little endian, then 0x2A.
+  flags: UInt32Array[S]
+  flags5: UInt8Array[S]
+  ground_id: UInt16Array[S]
+  hurtbox: UInt8Array[S]
+  # One-based physical port. Zero denotes absent or unavailable data.
+  port: UInt8Array[S]
+
+
 class Nana(NamedTuple, Generic[S]):
   exists: BoolArray[S]
   percent: UInt16Array[S]
@@ -80,6 +98,8 @@ class Nana(NamedTuple, Generic[S]):
   speed_y_self: FloatArray[S] = ()
   speed_x_attack: FloatArray[S] = ()
   speed_y_attack: FloatArray[S] = ()
+  timing: FighterTiming[S] = ()
+  status: FighterStatus[S] = ()
 
 
 class Player(NamedTuple, Generic[S]):
@@ -105,6 +125,8 @@ class Player(NamedTuple, Generic[S]):
   speed_y_self: FloatArray[S] = ()
   speed_x_attack: FloatArray[S] = ()
   speed_y_attack: FloatArray[S] = ()
+  timing: FighterTiming[S] = ()
+  status: FighterStatus[S] = ()
 
 
 class Randall(NamedTuple, Generic[S]):
@@ -120,12 +142,21 @@ class FoDPlatforms(NamedTuple, Generic[S]):
 MAX_ITEMS = 15
 
 
+class ItemMotion(NamedTuple, Generic[S]):
+  vx: FloatArray[S]
+  vy: FloatArray[S]
+  spawn_id: UInt32Array[S]
+  owner: UInt8Array[S]  # Same convention as FighterStatus.port, zero if unowned.
+  face: UInt8Array[S]  # Only meaningful for a turnip.
+
+
 class Item(NamedTuple, Generic[S]):
   exists: BoolArray[S]
   type: UInt16Array[S]
   state: UInt8Array[S]
   x: FloatArray[S]
   y: FloatArray[S]
+  motion: ItemMotion[S] = ()
 
 
 Items = NamedTuple('Items', [
@@ -279,21 +310,35 @@ def array_to_nt(nt: type, val: pa.Array) -> Union[tuple, np.ndarray]:
   assert val.type.num_fields == 0
   return val.to_numpy(zero_copy_only=False).astype(node_or_leaf, copy=False)
 
-def _compile_array_decoder(nt):
+def _compile_array_decoder(nt, *, legacy=False):
   fields = get_node_or_leaf(nt)
   if not isinstance(fields, list):
     return lambda val: val.to_numpy(zero_copy_only=False).astype(fields, copy=False)
   tuple_type = getattr(nt, '__origin__', nt)
-  decoders = tuple(_compile_array_decoder(field_type) for _, field_type in fields)
+  decoders = tuple(_compile_array_decoder(field_type, legacy=legacy)
+                   for name, field_type in fields if not legacy or name not in _NEW_FIELDS)
   return lambda val: tuple_type(*(decode(val.field(i)) for i, decode in enumerate(decoders)))
 
 
+_NEW_FIELDS = {'timing', 'status', 'motion'}
 _decode_game = _compile_array_decoder(Game)
+_decode_legacy_game = _compile_array_decoder(Game, legacy=True)
+
+
+def _legacy_type(t):
+  if not pa.types.is_struct(t):
+    return t
+  return pa.struct([(f.name, _legacy_type(f.type)) for f in t if f.name not in _NEW_FIELDS])
+
+
+LEGACY_GAME_TYPE = _legacy_type(GAME_TYPE)
 
 
 def game_array_to_nt(game: pa.StructArray) -> Game:
   if game.type == GAME_TYPE:
     return _decode_game(game)
+  if game.type == LEGACY_GAME_TYPE:
+    return _decode_legacy_game(game)
   return array_to_nt(Game, game)
 
 class InvalidGameError(Exception):

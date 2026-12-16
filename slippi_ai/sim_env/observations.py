@@ -19,7 +19,7 @@ from slippi_ai.controller_lib import neutral_controller
 
 from slippi_ai.types import (
     Buttons, Controller, Game, Nana, Player, Randall,
-    FIGHTER_SPEED_FIELDS, StoredFighterState, empty_stored, reify_tuple_type
+    FIGHTER_SPEED_FIELDS, FighterStatus, FighterTiming, StoredFighterState, empty_stored, reify_tuple_type
 )
 
 
@@ -221,6 +221,8 @@ def _empty_player(batch_size: int) -> Player:
       ledge_remaining=zeros_f32.copy(),
       ledge_exceeded=zeros_bool.copy(),
       stored=empty_stored(batch_size),
+      status=utils.map_nt(lambda t: np.zeros(batch_size, t), reify_tuple_type(FighterStatus)),
+      timing=FighterTiming(zeros_f32.copy(), zeros_u16.copy(), zeros_u16.copy(), zeros_bool.copy()),
       **{name: zeros_f32.copy() for name in FIGHTER_SPEED_FIELDS},
   )
 
@@ -251,6 +253,8 @@ def _empty_nana(
       shield_strength=zeros(np.float32),
       on_ground=zeros(np.bool_),
       stored=utils.map_nt(zeros, reify_tuple_type(StoredFighterState)),
+      timing=utils.map_nt(zeros, reify_tuple_type(FighterTiming)),
+      status=utils.map_nt(zeros, reify_tuple_type(FighterStatus)),
       **{name: zeros(np.float32) for name in FIGHTER_SPEED_FIELDS},
   )
 

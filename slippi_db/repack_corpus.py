@@ -73,7 +73,7 @@ class Repacker:
     self.root = root
     self.output = output
     self.config = config
-    self.schema = arrow_frames.block_schema(reward_cache_key(config))
+    self.reward_key = reward_cache_key(config)
 
   def __call__(self, shard):
     source = Path(shard).resolve()
@@ -81,6 +81,8 @@ class Repacker:
     target = self.output / relative
     with pa.memory_map(str(source), 'r') as mapping:
       reader = ipc.open_file(mapping)
+      self.schema = arrow_frames.block_schema(
+          self.reward_key, legacy=arrow_frames.is_legacy(reader.schema))
       size = source.stat().st_size
       if source == target and reader.schema.equals(self.schema, check_metadata=True):
         return 0, reader.num_record_batches, 0, size, size

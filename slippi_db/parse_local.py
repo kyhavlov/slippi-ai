@@ -455,7 +455,7 @@ def run_parsing(
       version, = db.connection.execute('PRAGMA user_version').fetchone()
       if version == 0 and db.connection.execute('SELECT 1 FROM replays LIMIT 1').fetchone() is None:
         db.connection.execute(f'PRAGMA user_version = {arrow_frames.SCHEMA_VERSION}')
-      elif version != arrow_frames.SCHEMA_VERSION:
+      elif version not in (2, arrow_frames.SCHEMA_VERSION):
         raise ValueError('Existing Arrow catalog has an older frame schema. Use a fresh output root.')
     pending = []
     for archive in archives:
