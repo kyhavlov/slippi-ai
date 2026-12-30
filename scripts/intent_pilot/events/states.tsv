@@ -1,0 +1,539 @@
+Fighter	State ID	Simulator state	Event family
+Shared	0	DeadDown	Break
+Shared	1	DeadLeft	Break
+Shared	2	DeadRight	Break
+Shared	3	DeadUp	Break
+Shared	4	DeadUpStar	Break
+Shared	5	DeadUpStarIce	Break
+Shared	6	DeadUpFall	Break
+Shared	7	DeadUpFallHitCamera	Break
+Shared	8	DeadUpFallHitCameraFlat	Break
+Shared	9	DeadUpFallIce	Break
+Shared	10	DeadUpFallHitCameraIce	Break
+Shared	11	Sleep	Break
+Shared	12	Rebirth	Break
+Shared	13	RebirthWait	Break
+Shared	14	Wait	Idle
+Shared	15	WalkSlow	Walk
+Shared	16	WalkMiddle	Walk
+Shared	17	WalkFast	Walk
+Shared	18	Turn	Turn
+Shared	19	TurnRun	Turn
+Shared	20	Dash	Dash/run
+Shared	21	Run	Dash/run
+Shared	22	RunDirect	Dash/run
+Shared	23	RunBrake	Dash/run
+Shared	24	KneeBend	Jump
+Shared	25	JumpF	Jump
+Shared	26	JumpB	Jump
+Shared	27	JumpAerialF	Double jump
+Shared	28	JumpAerialB	Double jump
+Shared	29	Fall	Fall
+Shared	30	FallF	Fall
+Shared	31	FallB	Fall
+Shared	32	FallAerial	Fall
+Shared	33	FallAerialF	Fall
+Shared	34	FallAerialB	Fall
+Shared	35	FallSpecial	Break
+Shared	36	FallSpecialF	Break
+Shared	37	FallSpecialB	Break
+Shared	38	DamageFall	Break
+Shared	39	Squat	Crouch
+Shared	40	SquatWait	Crouch
+Shared	41	SquatRv	Crouch
+Shared	42	Landing	Land
+Shared	43	LandingFallSpecial	Special landing
+Shared	44	Attack11	Jab
+Shared	45	Attack12	Jab
+Shared	46	Attack13	Jab
+Shared	47	Attack100Start	Jab
+Shared	48	Attack100Loop	Jab
+Shared	49	Attack100End	Jab
+Shared	50	AttackDash	Dash attack
+Shared	51	AttackS3Hi	Forward tilt
+Shared	52	AttackS3HiS	Forward tilt
+Shared	53	AttackS3S	Forward tilt
+Shared	54	AttackS3LwS	Forward tilt
+Shared	55	AttackS3Lw	Forward tilt
+Shared	56	AttackHi3	Up tilt
+Shared	57	AttackLw3	Down tilt
+Shared	58	AttackS4Hi	Forward smash
+Shared	59	AttackS4HiS	Forward smash
+Shared	60	AttackS4S	Forward smash
+Shared	61	AttackS4LwS	Forward smash
+Shared	62	AttackS4Lw	Forward smash
+Shared	63	AttackHi4	Up smash
+Shared	64	AttackLw4	Down smash
+Shared	65	AttackAirN	Neutral aerial
+Shared	66	AttackAirF	Forward aerial
+Shared	67	AttackAirB	Back aerial
+Shared	68	AttackAirHi	Up aerial
+Shared	69	AttackAirLw	Down aerial
+Shared	70	LandingAirN	Land
+Shared	71	LandingAirF	Land
+Shared	72	LandingAirB	Land
+Shared	73	LandingAirHi	Land
+Shared	74	LandingAirLw	Land
+Shared	75	DamageHi1	Break
+Shared	76	DamageHi2	Break
+Shared	77	DamageHi3	Break
+Shared	78	DamageN1	Break
+Shared	79	DamageN2	Break
+Shared	80	DamageN3	Break
+Shared	81	DamageLw1	Break
+Shared	82	DamageLw2	Break
+Shared	83	DamageLw3	Break
+Shared	84	DamageAir1	Break
+Shared	85	DamageAir2	Break
+Shared	86	DamageAir3	Break
+Shared	87	DamageFlyHi	Break
+Shared	88	DamageFlyN	Break
+Shared	89	DamageFlyLw	Break
+Shared	90	DamageFlyTop	Break
+Shared	91	DamageFlyRoll	Break
+Shared	92	LightGet	Item pickup
+Shared	93	HeavyGet	Item pickup
+Shared	94	LightThrowF	Item throw
+Shared	95	LightThrowB	Item throw
+Shared	96	LightThrowHi	Item throw
+Shared	97	LightThrowLw	Item throw
+Shared	98	LightThrowDash	Item throw
+Shared	99	LightThrowDrop	Item drop
+Shared	100	LightThrowAirF	Item throw
+Shared	101	LightThrowAirB	Item throw
+Shared	102	LightThrowAirHi	Item throw
+Shared	103	LightThrowAirLw	Item throw
+Shared	104	HeavyThrowF	Item throw
+Shared	105	HeavyThrowB	Item throw
+Shared	106	HeavyThrowHi	Item throw
+Shared	107	HeavyThrowLw	Item throw
+Shared	108	LightThrowF4	Item throw
+Shared	109	LightThrowB4	Item throw
+Shared	110	LightThrowHi4	Item throw
+Shared	111	LightThrowLw4	Item throw
+Shared	112	LightThrowAirF4	Item throw
+Shared	113	LightThrowAirB4	Item throw
+Shared	114	LightThrowAirHi4	Item throw
+Shared	115	LightThrowAirLw4	Item throw
+Shared	116	HeavyThrowF4	Item throw
+Shared	117	HeavyThrowB4	Item throw
+Shared	118	HeavyThrowHi4	Item throw
+Shared	119	HeavyThrowLw4	Item throw
+Shared	120	SwordSwing1	Item swing
+Shared	121	SwordSwing3	Item swing
+Shared	122	SwordSwing4	Item swing
+Shared	123	SwordSwingDash	Item swing
+Shared	124	BatSwing1	Item swing
+Shared	125	BatSwing3	Item swing
+Shared	126	BatSwing4	Item swing
+Shared	127	BatSwingDash	Item swing
+Shared	128	ParasolSwing1	Item swing
+Shared	129	ParasolSwing3	Item swing
+Shared	130	ParasolSwing4	Item swing
+Shared	131	ParasolSwingDash	Item swing
+Shared	132	HarisenSwing1	Item swing
+Shared	133	HarisenSwing3	Item swing
+Shared	134	HarisenSwing4	Item swing
+Shared	135	HarisenSwingDash	Item swing
+Shared	136	StarRodSwing1	Item swing
+Shared	137	StarRodSwing3	Item swing
+Shared	138	StarRodSwing4	Item swing
+Shared	139	StarRodSwingDash	Item swing
+Shared	140	LipstickSwing1	Item swing
+Shared	141	LipstickSwing3	Item swing
+Shared	142	LipstickSwing4	Item swing
+Shared	143	LipstickSwingDash	Item swing
+Shared	144	ItemParasolOpen	Glide
+Shared	145	ItemParasolFall	Glide
+Shared	146	ItemParasolFallSpecial	Glide
+Shared	147	ItemParasolDamageFall	Break
+Shared	148	LGunShoot	Item use
+Shared	149	LGunShootAir	Item use
+Shared	150	LGunShootEmpty	Item use
+Shared	151	LGunShootAirEmpty	Item use
+Shared	152	FireFlowerShoot	Item use
+Shared	153	FireFlowerShootAir	Item use
+Shared	154	ItemScrew	Item use
+Shared	155	ItemScrewAir	Item use
+Shared	156	DamageScrew	Break
+Shared	157	DamageScrewAir	Break
+Shared	158	ItemScopeStart	Item use
+Shared	159	ItemScopeRapid	Item use
+Shared	160	ItemScopeFire	Item use
+Shared	161	ItemScopeEnd	Item use
+Shared	162	ItemScopeAirStart	Item use
+Shared	163	ItemScopeAirRapid	Item use
+Shared	164	ItemScopeAirFire	Item use
+Shared	165	ItemScopeAirEnd	Item use
+Shared	166	ItemScopeStartEmpty	Item use
+Shared	167	ItemScopeRapidEmpty	Item use
+Shared	168	ItemScopeFireEmpty	Item use
+Shared	169	ItemScopeEndEmpty	Item use
+Shared	170	ItemScopeAirStartEmpty	Item use
+Shared	171	ItemScopeAirRapidEmpty	Item use
+Shared	172	ItemScopeAirFireEmpty	Item use
+Shared	173	ItemScopeAirEndEmpty	Item use
+Shared	174	LiftWait	Idle
+Shared	175	LiftWalk1	Walk
+Shared	176	LiftWalk2	Walk
+Shared	177	LiftTurn	Turn
+Shared	178	GuardOn	Shield
+Shared	179	Guard	Shield
+Shared	180	GuardOff	Shield
+Shared	181	GuardSetOff	Shield
+Shared	182	GuardReflect	Shield
+Shared	183	DownBoundU	Break
+Shared	184	DownWaitU	Break
+Shared	185	DownDamageU	Break
+Shared	186	DownStandU	Get up
+Shared	187	DownAttackU	Get-up attack
+Shared	188	DownFowardU	Get-up roll
+Shared	189	DownBackU	Get-up roll
+Shared	190	DownSpotU	Get up
+Shared	191	DownBoundD	Break
+Shared	192	DownWaitD	Break
+Shared	193	DownDamageD	Break
+Shared	194	DownStandD	Get up
+Shared	195	DownAttackD	Get-up attack
+Shared	196	DownFowardD	Get-up roll
+Shared	197	DownBackD	Get-up roll
+Shared	198	DownSpotD	Get up
+Shared	199	Passive	Tech
+Shared	200	PassiveStandF	Tech roll
+Shared	201	PassiveStandB	Tech roll
+Shared	202	PassiveWall	Tech
+Shared	203	PassiveWallJump	Wall tech jump
+Shared	204	PassiveCeil	Tech
+Shared	205	ShieldBreakFly	Break
+Shared	206	ShieldBreakFall	Break
+Shared	207	ShieldBreakDownU	Break
+Shared	208	ShieldBreakDownD	Break
+Shared	209	ShieldBreakStandU	Break
+Shared	210	ShieldBreakStandD	Break
+Shared	211	Furafura	Break
+Shared	212	Catch	Grab
+Shared	213	CatchPull	Grab
+Shared	214	CatchDash	Grab
+Shared	215	CatchDashPull	Grab
+Shared	216	CatchWait	Grab
+Shared	217	CatchAttack	Grab
+Shared	218	CatchCut	Grab
+Shared	219	ThrowF	Throw
+Shared	220	ThrowB	Throw
+Shared	221	ThrowHi	Throw
+Shared	222	ThrowLw	Throw
+Shared	223	CapturePulledHi	Break
+Shared	224	CaptureWaitHi	Break
+Shared	225	CaptureDamageHi	Break
+Shared	226	CapturePulledLw	Break
+Shared	227	CaptureWaitLw	Break
+Shared	228	CaptureDamageLw	Break
+Shared	229	CaptureCut	Break
+Shared	230	CaptureJump	Break
+Shared	231	CaptureNeck	Break
+Shared	232	CaptureFoot	Break
+Shared	233	EscapeF	Roll
+Shared	234	EscapeB	Roll
+Shared	235	EscapeN	Spotdodge
+Shared	236	EscapeAir	Air dodge
+Shared	237	ReboundStop	Break
+Shared	238	Rebound	Break
+Shared	239	ThrownF	Break
+Shared	240	ThrownB	Break
+Shared	241	ThrownHi	Break
+Shared	242	ThrownLw	Break
+Shared	243	ThrownlwWomen	Break
+Shared	244	Pass	Platform drop
+Shared	245	Ottotto	Break
+Shared	246	OttottoWait	Break
+Shared	247	FlyReflectWall	Break
+Shared	248	FlyReflectCeil	Break
+Shared	249	StopWall	Break
+Shared	250	StopCeil	Break
+Shared	251	MissFoot	Break
+Shared	252	CliffCatch	Ledge hold
+Shared	253	CliffWait	Ledge hold
+Shared	254	CliffClimbSlow	Ledge get-up
+Shared	255	CliffClimbQuick	Ledge get-up
+Shared	256	CliffAttackSlow	Ledge attack
+Shared	257	CliffAttackQuick	Ledge attack
+Shared	258	CliffEscapeSlow	Ledge roll
+Shared	259	CliffEscapeQuick	Ledge roll
+Shared	260	CliffJumpSlow1	Ledge jump
+Shared	261	CliffJumpSlow2	Ledge jump
+Shared	262	CliffJumpQuick1	Ledge jump
+Shared	263	CliffJumpQuick2	Ledge jump
+Shared	264	AppealSR	Break
+Shared	265	AppealSL	Break
+Shared	266	ShoulderedWait	Break
+Shared	267	ShoulderedWalkSlow	Break
+Shared	268	ShoulderedWalkMiddle	Break
+Shared	269	ShoulderedWalkFast	Break
+Shared	270	ShoulderedTurn	Break
+Shared	271	ThrownFF	Break
+Shared	272	ThrownFB	Break
+Shared	273	ThrownFHi	Break
+Shared	274	ThrownFLw	Break
+Shared	275	CaptureCaptain	Break
+Shared	276	CaptureYoshi	Break
+Shared	277	YoshiEgg	Break
+Shared	278	CaptureKoopa	Break
+Shared	279	CaptureDamageKoopa	Break
+Shared	280	CaptureWaitKoopa	Break
+Shared	281	ThrownKoopaF	Break
+Shared	282	ThrownKoopaB	Break
+Shared	283	CaptureKoopaAir	Break
+Shared	284	CaptureDamageKoopaAir	Break
+Shared	285	CaptureWaitKoopaAir	Break
+Shared	286	ThrownKoopaAirF	Break
+Shared	287	ThrownKoopaAirB	Break
+Shared	288	CaptureKirby	Break
+Shared	289	CaptureWaitKirby	Break
+Shared	290	ThrownKirbyStar	Break
+Shared	291	ThrownCopyStar	Break
+Shared	292	ThrownKirby	Break
+Shared	293	BarrelWait	Break
+Shared	294	Bury	Break
+Shared	295	BuryWait	Break
+Shared	296	BuryJump	Break
+Shared	297	DamageSong	Break
+Shared	298	DamageSongWait	Break
+Shared	299	DamageSongRv	Break
+Shared	300	DamageBind	Break
+Shared	301	CaptureMewtwo	Break
+Shared	302	CaptureMewtwoAir	Break
+Shared	303	ThrownMewtwo	Break
+Shared	304	ThrownMewtwoAir	Break
+Shared	305	WarpStarJump	Break
+Shared	306	WarpStarFall	Break
+Shared	307	HammerWait	Idle
+Shared	308	HammerWalk	Walk
+Shared	309	HammerTurn	Turn
+Shared	310	HammerKneeBend	Jump
+Shared	311	HammerFall	Fall
+Shared	312	HammerJump	Jump
+Shared	313	HammerLanding	Land
+Shared	314	KinokoGiantStart	Break
+Shared	315	KinokoGiantStartAir	Break
+Shared	316	KinokoGiantEnd	Break
+Shared	317	KinokoGiantEndAir	Break
+Shared	318	KinokoSmallStart	Break
+Shared	319	KinokoSmallStartAir	Break
+Shared	320	KinokoSmallEnd	Break
+Shared	321	KinokoSmallEndAir	Break
+Shared	322	Entry	Break
+Shared	323	EntryStart	Break
+Shared	324	EntryEnd	Break
+Shared	325	DamageIce	Break
+Shared	326	DamageIceJump	Break
+Shared	327	CaptureMasterHand	Break
+Shared	328	CaptureDamageMasterHand	Break
+Shared	329	CaptureWaitMasterHand	Break
+Shared	330	ThrownMasterHand	Break
+Shared	331	CaptureKirbyYoshi	Break
+Shared	332	KirbyYoshiEgg	Break
+Shared	333	CaptureLeadead	Break
+Shared	334	CaptureLikelike	Break
+Shared	335	DownReflect	Break
+Shared	336	CaptureCrazyHand	Break
+Shared	337	CaptureDamageCrazyHand	Break
+Shared	338	CaptureWaitCrazyHand	Break
+Shared	339	ThrownCrazyHand	Break
+Shared	340	Barrel	Break
+Fox	341	SpecialNStart	Projectile
+Fox	342	SpecialNLoop	Projectile
+Fox	343	SpecialNEnd	Projectile
+Fox	344	SpecialAirNStart	Projectile
+Fox	345	SpecialAirNLoop	Projectile
+Fox	346	SpecialAirNEnd	Projectile
+Fox	347	SpecialSStart	Travel special
+Fox	348	SpecialS	Travel special
+Fox	349	SpecialSEnd	Travel special
+Fox	350	SpecialAirSStart	Travel special
+Fox	351	SpecialAirS	Travel special
+Fox	352	SpecialAirSEnd	Travel special
+Fox	353	SpecialHiHold	Up special
+Fox	354	SpecialHiHoldAir	Up special
+Fox	355	SpecialHi	Up special
+Fox	356	SpecialAirHi	Up special
+Fox	357	SpecialHiLanding	Up special
+Fox	358	SpecialHiFall	Up special
+Fox	359	SpecialHiBound	Up special
+Fox	360	SpecialLwStart	Reflector
+Fox	361	SpecialLwLoop	Reflector
+Fox	362	SpecialLwHit	Reflector
+Fox	363	SpecialLwEnd	Reflector
+Fox	364	SpecialLwTurn	Reflector
+Fox	365	SpecialAirLwStart	Reflector
+Fox	366	SpecialAirLwLoop	Reflector
+Fox	367	SpecialAirLwHit	Reflector
+Fox	368	SpecialAirLwEnd	Reflector
+Fox	369	SpecialAirLwTurn	Reflector
+Fox	370	AppealSStartR	Break
+Fox	371	AppealSStartL	Break
+Fox	372	AppealSR	Break
+Fox	373	AppealSL	Break
+Fox	374	AppealSEndR	Break
+Fox	375	AppealSEndL	Break
+Falco	341	SpecialNStart	Projectile
+Falco	342	SpecialNLoop	Projectile
+Falco	343	SpecialNEnd	Projectile
+Falco	344	SpecialAirNStart	Projectile
+Falco	345	SpecialAirNLoop	Projectile
+Falco	346	SpecialAirNEnd	Projectile
+Falco	347	SpecialSStart	Travel special
+Falco	348	SpecialS	Travel special
+Falco	349	SpecialSEnd	Travel special
+Falco	350	SpecialAirSStart	Travel special
+Falco	351	SpecialAirS	Travel special
+Falco	352	SpecialAirSEnd	Travel special
+Falco	353	SpecialHiHold	Up special
+Falco	354	SpecialHiHoldAir	Up special
+Falco	355	SpecialHi	Up special
+Falco	356	SpecialAirHi	Up special
+Falco	357	SpecialHiLanding	Up special
+Falco	358	SpecialHiFall	Up special
+Falco	359	SpecialHiBound	Up special
+Falco	360	SpecialLwStart	Reflector
+Falco	361	SpecialLwLoop	Reflector
+Falco	362	SpecialLwHit	Reflector
+Falco	363	SpecialLwEnd	Reflector
+Falco	364	SpecialLwTurn	Reflector
+Falco	365	SpecialAirLwStart	Reflector
+Falco	366	SpecialAirLwLoop	Reflector
+Falco	367	SpecialAirLwHit	Reflector
+Falco	368	SpecialAirLwEnd	Reflector
+Falco	369	SpecialAirLwTurn	Reflector
+Falco	370	AppealSStartR	Break
+Falco	371	AppealSStartL	Break
+Falco	372	AppealSR	Break
+Falco	373	AppealSL	Break
+Falco	374	AppealSEndR	Break
+Falco	375	AppealSEndL	Break
+Falcon	341	SwordSwing4	Item swing
+Falcon	342	BatSwing4	Item swing
+Falcon	343	ParasolSwing4	Item swing
+Falcon	344	HarisenSwing4	Item swing
+Falcon	345	StarRodSwing4	Item swing
+Falcon	346	LipstickSwing4	Item swing
+Falcon	347	SpecialN	Special strike
+Falcon	348	SpecialAirN	Special strike
+Falcon	349	SpecialSStart	Travel special
+Falcon	350	SpecialS	Travel special
+Falcon	351	SpecialAirSStart	Travel special
+Falcon	352	SpecialAirS	Travel special
+Falcon	353	SpecialHi	Up special
+Falcon	354	SpecialAirHi	Up special
+Falcon	355	SpecialHiCatch	Up special
+Falcon	356	SpecialHiThrow	Up special
+Falcon	357	SpecialLw	Travel special
+Falcon	358	SpecialLwEnd	Travel special
+Falcon	359	SpecialAirLw	Travel special
+Falcon	360	SpecialAirLwEnd	Travel special
+Falcon	361	SpecialAirLwEndAir	Travel special
+Falcon	362	SpecialLwEndAir	Travel special
+Falcon	363	SpecialHiThrow1	Up special
+Sheik	341	SpecialNStart	Charge
+Sheik	342	SpecialNLoop	Charge
+Sheik	343	SpecialNCancel	Charge
+Sheik	344	SpecialNEnd	Charge
+Sheik	345	SpecialAirNStart	Charge
+Sheik	346	SpecialAirNLoop	Charge
+Sheik	347	SpecialAirNCancel	Charge
+Sheik	348	SpecialAirNEnd	Charge
+Sheik	349	SpecialSStart	Special strike
+Sheik	350	SpecialS	Special strike
+Sheik	351	SpecialSEnd	Special strike
+Sheik	352	SpecialAirSStart	Special strike
+Sheik	353	SpecialAirS	Special strike
+Sheik	354	SpecialAirSEnd	Special strike
+Sheik	355	SpecialHiStart_0	Up special
+Sheik	356	SpecialHiStart_1	Up special
+Sheik	357	SpecialHi	Up special
+Sheik	358	SpecialAirHiStart_0	Up special
+Sheik	359	SpecialAirHiStart_1	Up special
+Sheik	360	SpecialAirHi	Up special
+Sheik	361	SpecialLw	Transform
+Sheik	362	SpecialLw2	Transform
+Sheik	363	SpecialAirLw	Transform
+Sheik	364	SpecialAirLw2	Transform
+Marth	341	SpecialNStart	Special strike
+Marth	342	SpecialNLoop	Special strike
+Marth	343	SpecialNEnd0	Special strike
+Marth	344	SpecialNEnd1	Special strike
+Marth	345	SpecialAirNStart	Special strike
+Marth	346	SpecialAirNLoop	Special strike
+Marth	347	SpecialAirNEnd0	Special strike
+Marth	348	SpecialAirNEnd1	Special strike
+Marth	349	SpecialS1	Special strike
+Marth	350	SpecialS2Hi	Special strike
+Marth	351	SpecialS2Lw	Special strike
+Marth	352	SpecialS3Hi	Special strike
+Marth	353	SpecialS3S	Special strike
+Marth	354	SpecialS3Lw	Special strike
+Marth	355	SpecialS4Hi	Special strike
+Marth	356	SpecialS4S	Special strike
+Marth	357	SpecialS4Lw	Special strike
+Marth	358	SpecialAirS1	Special strike
+Marth	359	SpecialAirS2Hi	Special strike
+Marth	360	SpecialAirS2Lw	Special strike
+Marth	361	SpecialAirS3Hi	Special strike
+Marth	362	SpecialAirS3S	Special strike
+Marth	363	SpecialAirS3Lw	Special strike
+Marth	364	SpecialAirS4Hi	Special strike
+Marth	365	SpecialAirS4S	Special strike
+Marth	366	SpecialAirS4Lw	Special strike
+Marth	367	SpecialHi	Up special
+Marth	368	SpecialAirHi	Up special
+Marth	369	SpecialLw	Counter
+Marth	370	SpecialLwHit	Counter
+Marth	371	SpecialAirLw	Counter
+Marth	372	SpecialAirLwHit	Counter
+Peach	341	Float	Float
+Peach	342	FloatFallF	Float
+Peach	343	FloatFallB	Float
+Peach	344	FloatAttackAirN	Neutral aerial
+Peach	345	FloatAttackAirF	Forward aerial
+Peach	346	FloatAttackAirB	Back aerial
+Peach	347	FloatAttackAirHi	Up aerial
+Peach	348	FloatAttackAirLw	Down aerial
+Peach	349	AttackS4Club	Forward smash
+Peach	350	AttackS4Pan	Forward smash
+Peach	351	AttackS4Racket	Forward smash
+Peach	352	SpecialLw	Item pull
+Peach	353	SpecialAirLw	Item pull
+Peach	354	SpecialSStart	Travel special
+Peach	355	SpecialSEnd	Travel special
+Peach	356	SpecialSJump	Travel special
+Peach	357	SpecialAirSStart	Travel special
+Peach	358	SpecialAirSEnd_0	Travel special
+Peach	359	SpecialAirSEnd_1	Travel special
+Peach	360	SpecialAirSJump	Travel special
+Peach	361	SpecialHiStart	Up special
+Peach	362	SpecialHiEnd	Up special
+Peach	363	SpecialAirHiStart	Up special
+Peach	364	SpecialAirHiEnd	Up special
+Peach	365	SpecialN	Counter
+Peach	366	SpecialNHit	Counter
+Peach	367	SpecialAirN	Counter
+Peach	368	SpecialAirNHit	Counter
+Peach	369	ItemParasolOpen	Glide
+Peach	370	ItemParasolFall	Glide
+Zelda	341	SpecialN	Reflector
+Zelda	342	SpecialAirN	Reflector
+Zelda	343	SpecialSStart	Projectile
+Zelda	344	SpecialSLoop	Projectile
+Zelda	345	SpecialSEnd	Projectile
+Zelda	346	SpecialAirSStart	Projectile
+Zelda	347	SpecialAirSLoop	Projectile
+Zelda	348	SpecialAirSEnd	Projectile
+Zelda	349	SpecialHiStart_0	Up special
+Zelda	350	SpecialHiStart_1	Up special
+Zelda	351	SpecialHi	Up special
+Zelda	352	SpecialAirHiStart_0	Up special
+Zelda	353	SpecialAirHiStart_1	Up special
+Zelda	354	SpecialAirHi	Up special
+Zelda	355	SpecialLw	Transform
+Zelda	356	SpecialLw2	Transform
+Zelda	357	SpecialAirLw	Transform
+Zelda	358	SpecialAirLw2	Transform

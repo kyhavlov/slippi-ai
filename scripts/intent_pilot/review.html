@@ -1,0 +1,291 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Intent atlas · Singles</title><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:dark;--bg:#0e1218;--panel:#161c25;--stroke:#2a3441;--muted:#a4b3c4;--fg:#edf4fa;--mint:#78ecc5;--soft:#193a36}
+*{box-sizing:border-box}body{background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,sans-serif;margin:0;font-variant-numeric:tabular-nums}
+button,select,input{font:inherit;color:inherit;accent-color:var(--mint)}
+button,select{border:1px solid var(--stroke);background:#202936;border-radius:7px;padding:7px 10px;cursor:pointer}
+button:hover,select:hover{background:#303b4b}
+.selected,[aria-pressed=true]{background:var(--soft);color:var(--mint);border-color:#418773}
+header,.row,.tools,.head{display:flex;align-items:center;gap:10px}
+header{height:58px;padding:0 24px;border-bottom:1px solid var(--stroke);gap:16px}
+h1,h2,p{margin:0}h1{font-size:20px;letter-spacing:-.5px}h2{font-size:17px}
+small,.hint,footer{color:var(--muted);font-size:12px}small{letter-spacing:.2px}
+.spacer{flex:1}.tag{font:600 11px/1.5 system-ui;letter-spacing:1.3px;text-transform:uppercase;color:var(--muted)}
+main{display:grid;grid-template-columns:238px minmax(410px,1fr) 270px;gap:17px;
+max-width:1590px;margin:0 auto;padding:18px 22px 0}
+aside,.card{background:var(--panel);border-radius:12px;border:1px solid var(--stroke);overflow:hidden}
+aside{display:flex;flex-direction:column;height:calc(100dvh - 98px);min-height:610px}
+.head{padding:14px;border-bottom:1px solid var(--stroke)}
+.scroll{flex:1;overflow:auto;scrollbar-width:thin}
+#clusters button,#clips button{background:none;display:flex;align-items:center;gap:9px;width:100%;
+text-align:left;padding:9px 12px;border-radius:0;border:none;border-left:3px solid transparent}
+#clusters button:hover,#clips button:hover{background:#212c38}
+#clusters .selected,#clips .selected{background:var(--soft);border-left-color:var(--mint)}
+#clusters b,#clips b{font:600 13px ui-monospace,monospace;color:var(--mint)}
+#clusters span{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-transform:capitalize}
+#clusters small,#clips small{margin-left:auto}
+section{min-width:0}.card{padding:13px 16px}
+#window{color:var(--mint);font-size:13px;font-weight:600}
+#court{position:relative;margin:12px 0;background:#f8fafc;border-radius:9px;overflow:hidden}
+slippi-viewer{display:block;height:min(50vh,calc((100vw - 626px)*.82));max-height:720px;margin:auto;aspect-ratio:730/600;max-width:100%}
+#notice{position:absolute;inset:0;display:grid;place-items:center;color:#243041;background:#eee}
+#notice:empty{display:none}
+#red{color:#ff928b;font-weight:650}#blue{color:#83baff;font-weight:600}
+#track{position:relative;height:22px;background:#313c4b;border-radius:6px;overflow:hidden;margin:10px 0}
+#band{background:#378773;position:absolute;top:0;bottom:0}
+#cursor{position:absolute;top:0;bottom:0;background:#fff;width:3px}
+#seek{width:100%;height:100%;opacity:0;cursor:pointer;position:absolute;margin:0}
+#play{width:72px;color:#08261d;background:var(--mint);font-weight:650}
+#speed{padding:7px 4px}.tools{flex-wrap:wrap;gap:7px}
+#compare{display:flex;gap:6px;flex-wrap:wrap;margin:9px 0 0}#compare button{font-size:12px;padding:6px 9px}
+#compare strong{padding-left:6px}
+.summary{margin-top:12px}
+#movement{margin-top:9px}#dist{display:flex;margin-top:8px;flex-wrap:wrap;gap:6px 16px;font-size:13px}
+#bars{display:flex;overflow:hidden;border-radius:4px;height:6px;margin-top:12px}
+#bars div{height:100%}
+footer{margin:12px 0;line-height:1.8}
+#clips span{font-size:13px}#clips button{padding:8px 12px}
+.caption{padding:10px 14px;font-size:12px;background:#111822;color:var(--muted)}
+#filter{width:calc(100% - 24px);margin:10px 12px;background:#10161e;border:1px solid var(--stroke);padding:8px;border-radius:6px}
+dialog{max-width:min(92vw,630px);padding:26px;color:var(--fg);background:var(--panel);border:1px solid var(--stroke);border-radius:12px}
+dialog::backdrop{background:#060910c9}dialog p{margin:13px 0}summary{cursor:pointer;color:var(--mint)}
+pre{white-space:pre-wrap;font-size:11px;max-height:220px;overflow:auto}
+@media(max-width:1110px){main{grid-template-columns:184px 1fr 202px;gap:10px;padding:10px}.hint{display:none}slippi-viewer{height:min(53vh,calc((100vw - 466px)*.82))}header{padding:10px;gap:8px}}
+@media(max-width:880px){header{height:auto;flex-wrap:wrap}main{grid-template-columns:1fr 1fr}section{grid-row:1;grid-column:1/3}aside{height:390px;min-height:0}slippi-viewer{height:min(55vh,calc((100vw - 54px)*.82))}}
+</style></head><body>
+<header><h1>Intent atlas</h1><small>Human singles &nbsp; / &nbsp; 50 held-out games</small><div class="spacer"></div>
+<label class="tag" for="model">Grouping</label><select id="model"></select><button id="help">Guide &amp; keys</button></header>
+<main>
+<aside><div class="head"><h2>Clusters</h2><div class="spacer"></div><small>Windows</small></div>
+<input type="search" id="filter" placeholder="Code or action" aria-label="Find a cluster">
+<div class="scroll" id="clusters"></div><div class="caption">Listed by code and most frequent action. No intent labels.</div></aside>
+<section>
+<div class="card">
+<div class="row"><span id="red"></span><span class="hint">vs</span><span id="blue"></span><div class="spacer"></div><small id="stage"></small></div>
+<div id="court"><slippi-viewer zips-base-url="/"></slippi-viewer><div id="notice">Opening replay…</div></div>
+<div class="row"><span id="window"></span><div class="spacer"></div><small id="live"></small></div>
+<div id="track"><div id="band"></div><div id="cursor"></div><input id="seek" type="range" min="0" aria-label="Playback position"></div>
+<div class="tools"><button id="prev" title="Previous example">←</button><button id="play">Pause</button><button id="next" title="Next example">→</button>
+<select id="speed" aria-label="Speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="1" selected>1×</option><option value="1.5">1½×</option></select>
+<label><input id="auto" type="checkbox"> Advance</label><div class="spacer"></div><button id="only">42f only</button><button id="full">Full game</button></div>
+</div>
+<div class="card summary">
+<div class="row"><h2 id="caption"></h2><div class="spacer"></div><small id="stats"></small></div>
+<div id="bars"></div><div id="dist"></div><div id="movement"><small></small></div>
+</div>
+<div class="card summary"><div class="row"><span class="tag">Same 42 frames</span><div class="spacer"></div><small>Open another grouping</small></div><div id="compare"></div></div>
+<footer>Space &nbsp; play / pause &nbsp; · &nbsp; ← → &nbsp; example &nbsp; · &nbsp; ↑ ↓ &nbsp; cluster &nbsp; · &nbsp; , . &nbsp; step one frame</footer>
+</section>
+<aside><div class="head"><h2 id="exampleTitle">Examples</h2><div class="spacer"></div><small id="number"></small></div>
+<div id="clips" class="scroll"></div><div class="caption" id="info"></div></aside>
+</main>
+<dialog id="guide"><button style="float:right" onclick="this.closest('dialog').close()">Close</button><h2>Reading the atlas</h2>
+<p>The red player is always the focal player. Each clip includes up to 54 frames before and after the green 42-frame window. The frame counter uses original Slippi frame numbers. Medians summarize the whole cluster. Positive X points toward the opponent’s starting side. Gap measures the change in absolute horizontal separation. The viewer reconstructs recorded positions and animation frames.</p>
+<p>Each cluster has 20 random test examples and five near the center. Examples within a cluster avoid overlapping excerpts. The top action is the most common frame category, not a name assigned to the cluster.</p>
+<p>Every six frames the model assigns a code from the surrounding 42 frames. Raw is the nearest code. Smooth adds a cost for switching to show how longer stretches might look. Both use hindsight. The browser and counts always use raw codes.</p>
+<p>Switch grouping below the player to compare the same window. Code numbers are independent across models. Select Full game to continue from the clip with changing codes. Use the slider or comma and period to inspect individual frames.</p>
+<p id="methods"></p>
+<details><summary>Viewer credits and licenses</summary><pre><!--LICENSES--></pre></details></dialog>
+<script>
+function bytes(id){
+  const raw=atob(document.getElementById(id).textContent), b=new Uint8Array(raw.length);
+  for(let i=0;i<b.length;i++) b[i]=raw.charCodeAt(i);
+  return b
+}
+function offline(path){return new Response(bytes(path.split('/').pop()),{headers:{'Content-Type':'application/zip'}})}
+async function unpack(id){
+  const stream=new Blob([bytes(id)]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return new Response(stream).json()
+}
+</script>
+<!--EMBED-->
+<script type="module">
+const $ = id => document.getElementById(id), render = document.querySelector('slippi-viewer')
+const methods={alone:'Window only',pooled:'Window + start',masked:'Masked',motion:'Motion',vq:'Unmasked',kmeans:'K-means'}
+const stages={2:'Fountain of Dreams',3:'Pokémon Stadium',8:'Yoshi’s Story',28:'Dream Land',31:'Battlefield',32:'Final Destination'}
+const colors=['#70e0bc','#7399fa','#f9c269','#c990fa']
+const two=i=>String(i).padStart(2,'0')
+const db=await unpack('results')
+const offset=[0]
+db.sequences.forEach(s=>offset.push(offset.at(-1)+s.count))
+for(const key in db.models)$('model').add(new Option(methods[key],key))
+$('methods').textContent='Window only learns a code that must carry the entire reconstruction. Window + start gives the decoder the starting observations too. Both emphasize action frequencies over precise timing. Masked and Unmasked reconstruct frame by frame. Motion reduces the weight on action identity. K-means groups the observed features directly.'
+let model='alone', code=-1, example=0, seq, t, match, lastGame, data, full=false
+let only=false, pos=0, from=0, to=0, tick=0, playing=true, loading=0, version=0
+const group=()=>db.models[model]
+const cluster=()=>group().codes[code]
+const at=(j,time)=>offset[j]+Math.max(0,Math.min(db.sequences[j].count-1,Math.round(time/6)))
+const signed=n=>(n>0?'+':'')+n.toFixed(1)
+const button=(text,fn,selected=false)=>{
+  const el=document.createElement('button')
+  el.innerHTML=text;el.onclick=fn;if(selected)el.className='selected'
+  return el
+}
+function showList(scroll=false){
+  const target=$('clusters'), query=$('filter').value.trim().toLowerCase()
+  target.replaceChildren()
+  group().codes.forEach((c,i)=>{
+    const action=c.actions[0][0]
+    if(query && !two(i).includes(query) && !c.actions.some(([a])=>a.includes(query)))return
+    const el=button('<b>'+two(i)+'</b><span>'+action+'</span><small>'+c.count.toLocaleString()+'</small>',
+      ()=>choose(model,i,0),i===code)
+    el.title=c.actions.map(([k,v])=>k+' '+v+'%').join(' · ')
+    target.append(el)
+  })
+  if(scroll)target.querySelector('.selected')?.scrollIntoView({block:'nearest'})
+}
+function showDetails(){
+  const c=cluster()
+  $('model').value=model
+  $('caption').textContent='Cluster '+two(code)
+  $('stats').textContent=c.count.toLocaleString()+' windows · '+(100*c.count/group().raw.length).toFixed(2)+'%'
+  $('bars').replaceChildren();$('dist').replaceChildren()
+  c.actions.forEach(([action,share],i)=>{
+    const bar=document.createElement('div')
+    bar.style.background=colors[i];bar.style.width=share+'%'
+    $('bars').append(bar)
+    const span=document.createElement('span')
+    span.style.color=colors[i];span.textContent=action+' '+share+'%'
+    $('dist').append(span)
+  })
+  $('bars').style.background='#2a3340'
+  $('movement').firstElementChild.textContent='Median change   ·   X '+signed(c.dx)+'   ·   Y '+signed(c.dy)+'   ·   Gap '+signed(c.gap)
+  $('info').textContent='Focal players by window · '+Object.entries(c.chars).sort((a,b)=>b[1]-a[1])
+      .map(([char,n])=>char+' '+(100*n/c.count).toFixed(0)+'%').join(' · ')
+  $('number').textContent=example<0?'Pinned window':(example+1)+' of 25'
+  $('clips').replaceChildren()
+  c.examples.forEach(([j,start],i)=>{
+    if(i===0||i===20){
+      const h=document.createElement('div');h.className='caption'
+      h.textContent=i===0?'Random examples':'Nearest to center';$('clips').append(h)
+    }
+    const q=db.sequences[j]
+    const el=button('<b>'+two(i+1)+'</b><span>'+db.names[q.chars[q.side]]+' · '+db.names[q.chars[1-q.side]]+'</span>',()=>choose(model,code,i),i===example)
+    el.title=stages[q.stage]+' · Game '+(1+Math.floor(j/2))+' · Frame '+(start-123)
+    $('clips').append(el)
+  })
+  if(example<=0)$('clips').scrollTop=0
+  else $('clips').querySelector('.selected')?.scrollIntoView({block:'nearest'})
+  $('compare').replaceChildren()
+  for(const [id,m] of Object.entries(db.models)){
+    const other=m.raw[at(seq,t)]
+    $('compare').append(button(methods[id]+'<strong>'+two(other)+'</strong>',()=>{
+      model=id;code=other;example=cluster().examples.findIndex(([s,a])=>s===seq&&a===t)
+      $('filter').value='';showList(true);showDetails();draw()
+    },id===model))
+  }
+}
+function build(){
+  const n=to-from
+  const sources=[data.players[match.side],data.players[1-match.side]]
+  const columns=sources.map(p=>p.slice(0,14))
+  const rows=Array.from({length:n},(_,i)=>[0,i,0,columns.map(p=>p.map(c=>c[from+i]))])
+  const players=sources.map((p,i)=>({port:i+1,charId:p[0][from]}))
+  const replay=mslTraceToReplayData({
+    format:'MSLTRACE1',schemaVersion:1,match:{numPlayers:2,players,stageId:match.stage},
+    frames:{encoding:'sparse-delta-v1',playerFields:PLAYER_FIELDS.slice(0,14),rows}
+  })
+  replay.settings.timerStart=480-from/60
+  const [l,r]=data.platforms
+  replay.frames.forEach((f,i)=>{
+    if(match.stage===2){
+      f.stage.fodLeftPlatformHeight=l[from+i]; f.stage.fodRightPlatformHeight=r[from+i]
+    }
+    if(match.stage===8)f.stage.randall={exists:true,x:l[from+i],y:r[from+i]}
+    f.players.forEach((p,j)=>{
+      const v=sources[j],k=from+i
+      Object.assign(p.state,{isDead:v[1][k]<=10,isInHitstun:v[12][k]>0,
+        selfInducedAirXSpeed:v[14][k],selfInducedGroundXSpeed:v[15][k],selfInducedAirYSpeed:v[16][k],
+        attackBasedXSpeed:v[17][k],attackBasedYSpeed:v[18][k]})
+    })
+  })
+  for(const [i,slot,typeId,state,xPosition,yPosition,xVelocity,yVelocity,peachTurnipFace,owner] of data.items)
+    if(i>=from&&i<to)replay.frames[i-from].items.push({slot,typeId,state,xPosition,yPosition,xVelocity,
+      yVelocity,frameNumber:i-from,facingDirection:Math.sign(xVelocity)||1,peachTurnipFace,owner:owner<0?-1:owner^match.side})
+  render.setLiveReplayData(replay)
+}
+function draw(){
+  if(loading||!match)return
+  render.setFrame(pos-from)
+  $('cursor').style.left=(100*(pos-from)/(to-from))+'%'
+  $('seek').value=pos
+  const i=at(seq,pos-20.5), active=pos>=t&&pos<t+42
+  const cat=db.labels[db.groups[data.players[match.side][1][pos]]]
+  $('window').textContent=(active?'●  Window  '+(pos-t+1)+' / 42':(full?'Full game':pos<t?'Lead-in':'Afterward'))+'   ·   '+cat
+  $('window').style.color=active?'var(--mint)':'var(--muted)'
+  $('live').textContent='Frame '+(pos-123)+'   ·   Raw '+two(group().raw[i])+'   ·   Smooth '+two(group().smooth[i])
+}
+function mode(isFull){
+  full=isFull
+  from=full?0:only?t:Math.max(0,t-54)
+  to=full?match.length:only?t+42:Math.min(match.length,t+42+54)
+  $('seek').min=from;$('seek').max=to-1
+  $('band').style.left=(100*(t-from)/(to-from))+'%'
+  $('band').style.width=(100*42/(to-from))+'%'
+  $('only').setAttribute('aria-pressed',String(only&&!full))
+  $('full').textContent=full?'Back to clip':'Full game'
+  if(!full)pos=from
+  build();tick=performance.now();draw()
+}
+function play(value){
+  playing=value;$('play').textContent=playing?'Pause':'Play';tick=performance.now()
+}
+async function choose(id,c,i){
+  const token=++version
+  loading=token
+  const change=model!==id||code!==c
+  model=id;code=c;example=i
+  ;[seq,t]=cluster().examples[i]
+  match=db.sequences[seq]
+  if(change)$('filter').value=''
+  showList(change);showDetails()
+  $('notice').textContent='Opening replay…'
+  const index=Math.floor(seq/2)
+  try{
+    const loaded=lastGame===index?data:await unpack('game'+index)
+    if(token!==version)return
+    lastGame=index;data=loaded;loading=0
+    $('stage').textContent=stages[match.stage]+' · G'+two(index+1)
+    $('red').textContent='● '+db.names[match.chars[match.side]]+' · focal'
+    $('blue').textContent='● '+db.names[match.chars[1-match.side]]
+    mode(false);play(true)
+    $('notice').textContent=''
+    location.replace('#'+[model,code,i+1].join('-'))
+  }catch(err){if(token===version)$('notice').textContent=err.message;throw err}
+}
+function step(delta){choose(model,code,example===-1?0:(example+delta+25)%25)}
+$('only').onclick=()=>{if(!loading){only=full||!only;mode(false)}}
+$('full').onclick=()=>{if(!loading)mode(!full)}
+$('seek').oninput=e=>{if(!loading){pos=Number(e.target.value);tick=performance.now();draw()}}
+$('help').onclick=()=>$('guide').showModal()
+$('model').onchange=e=>choose(e.target.value,db.models[e.target.value].raw[at(seq,t)],0)
+$('filter').oninput=()=>showList()
+$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1)
+$('play').onclick=()=>play(!playing)
+document.addEventListener('keydown',e=>{
+  if($('guide').open||e.target===$('filter')||e.target.tagName==='SELECT'||e.altKey||e.ctrlKey||e.metaKey)return
+  if(e.key===' ')play(!playing)
+  else if(e.key==='ArrowLeft'||e.key==='ArrowRight')step(e.key==='ArrowLeft'?-1:1)
+  else if(e.key==='ArrowUp'||e.key==='ArrowDown')choose(model,(code+(e.key==='ArrowUp'?63:1))%64,0)
+  else if(e.key===','||e.key==='.'){play(false);pos=Math.max(from,Math.min(to-1,pos+(e.key==='.'?1:-1)));draw()}
+  else return
+  e.preventDefault()
+})
+function frame(now){
+  requestAnimationFrame(frame)
+  if(!playing||loading||!match)return
+  const ms=1000/(60*Number($('speed').value))
+  const skip=Math.floor((now-tick)/ms)
+  if(skip<=0)return
+  tick+=skip*ms;pos+=Math.min(skip,5)
+  if(pos>=to){
+    if(!full&&$('auto').checked){step(1);return}
+    pos=from
+  }
+  draw()
+}
+const [m,c,i]=location.hash.slice(1).split('-')
+await choose(Object.hasOwn(db.models,m)?m:model,Number(c)>=0&&Number(c)<64?Number(c):2,Number(i)>0&&Number(i)<=25?i-1:0)
+requestAnimationFrame(frame)
+</script></body></html>

@@ -1,0 +1,396 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Intent study · Human singles</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+<!--BASE-->
+[hidden]{display:none!important} header{max-width:1650px;margin:auto}
+#trials button{padding:6px 0;width:100%;font-size:12px}
+#trials{padding:10px;display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+#trials button.done{color:var(--mint);background:#18332e}
+#trials button.active{outline:2px solid var(--mint)}
+#focus{display:flex;gap:10px;margin-bottom:12px}
+#focus button{flex:1;font-weight:600}
+#ask{padding:16px;display:grid;gap:12px}
+#ask button{font-weight:600}
+#ask p{line-height:1.55}
+#ask em{color:#ff928b;font-style:normal}
+#ask #local{font-size:12px;color:var(--muted)}
+#caption{font-size:15px}#nav{margin-left:auto}
+#choices{display:flex;flex-direction:column;gap:9px}
+#score{width:760px;max-width:94vw} table{width:100%;text-align:left;margin:10px 0;border-collapse:collapse;font-size:13px}
+td,th{padding:7px;border-bottom:1px solid var(--stroke)}
+#trials button:hover{background:#355052}
+#neighbors button{display:flex;gap:5px;text-align:left;justify-content:space-between;font-size:13px}
+#neighbors{padding:10px;display:grid;gap:6px}
+#summary{padding:12px 12px}#model{max-width:270px}
+h3{margin:0;font-weight:600;font-size:15px}
+#quick{display:flex;gap:8px;flex-wrap:wrap}
+#quick button{font-size:13px}
+#status{height:4px;background:#24313e}
+#progress{height:4px;background:var(--mint)}
+#ref{font-size:12px}
+body.blind #shortcut,body.blind #browseLeft,body.blind #browseRight,body.blind #summary,body.blind #model,
+body:not(.blind) #bl,body:not(.blind) #br,body:not(.blind) #focus,body:not(.blind) #navigation{display:none}
+@media(max-width:1390px){.hide{display:none}}
+@media(max-width:1240px){header{flex-wrap:wrap;height:auto;padding:8px}.head{padding:9px}#ask{padding:12px}#trials{grid-template-columns:repeat(3,1fr)}}
+</style></head><body class="blind">
+<header><h1>Intent study</h1><small class="hide">Human singles &nbsp; / &nbsp; 50 replay games</small>
+<button id="blind">Blind comparison</button><button id="browse">Browse groups</button>
+<select id="model" aria-label="Grouping"></select>
+<select aria-label="Example tour" id="shortcut"><option value="">Examples to inspect</option>
+<option value="time2-self/16">Two halves · 16</option>
+<option value="time2-self/55">Two halves · 55</option>
+<option value="time2-self/07">Two halves · 07</option>
+<option value="time2-self/22">Two halves · 22</option>
+<option value="time2-self/54">Two halves · 54</option>
+<option value="time1-self32/11">Pooled 32 · 11</option>
+<option value="time1-self/50">Pooled 64 · 50</option>
+<option value="time1-self/59">Pooled 64 · 59</option>
+<option value="time1-self/53">Pooled 64 · 53</option>
+<option value="time1-self/05">Pooled 64 · 05</option>
+<option value="time1-self/01">Pooled 64 · 01</option>
+<option value="hybrid:parent/08">Hierarchy · 08</option>
+<option value="hybrid:parent/11">Hierarchy · 11</option></select><div class="spacer"></div>
+<button id="resultsBtn">See results</button><button id="help">Guide &amp; keys</button></header>
+<main>
+<aside id="bl"><div class="head"><h2>Rounds</h2><div class="spacer"></div><small id="completed"></small></div>
+<div id="status"><div id="progress"></div></div><div class="scroll"><div id="trials"></div></div>
+<div class="caption">Each set of ten includes every comparison once. Stop whenever you like.</div></aside>
+<aside id="browseLeft"><div class="head"><h2>Groups</h2><div class="spacer"></div><small>Windows</small></div>
+<input type="search" id="filter" placeholder="Code or action" aria-label="Find group">
+<div class="scroll" id="clusters"></div><div class="caption">Most frequent recorded action per group. No tactical names assigned.</div></aside>
+<section><div class="card">
+<div id="focus"></div>
+<div class="row"><span id="red"></span><span class="hint">vs</span><span id="blue"></span><div class="spacer"></div><small id="stage"></small></div>
+<div id="court"><slippi-viewer zips-base-url="/"></slippi-viewer><div id="notice">Opening replay…</div></div>
+<div class="row"><span id="window"></span><div class="spacer"></div><small id="live"></small></div>
+<div id="track"><div id="band"></div><div id="cursor"></div><input id="seek" type="range" min="0" aria-label="Playback position"></div>
+<div class="tools"><button id="prev">←</button><button id="play">Pause</button><button id="next">→</button>
+<select id="speed" aria-label="Playback speed"><option value=".25">¼×</option><option value=".5">½×</option><option value="1" selected>1×</option><option value="1.5">1½×</option></select>
+<label><input id="auto" type="checkbox" checked> Advance</label><div class="spacer"></div><button id="only">Window only</button><button id="full">Full game</button></div>
+</div>
+<div class="card summary" id="navigation"><div class="row"><button id="back">← Back</button><small id="trial"></small><div class="spacer"></div><button id="skip">Next round →</button></div></div>
+<div class="card summary" id="summary">
+<div class="row"><h2 id="caption"></h2><div class="spacer"></div><small id="stats"></small></div>
+<div id="bars"></div><div id="dist"></div><div id="movement"><small></small></div>
+<div id="quick" style="margin-top:10px"></div>
+</div>
+<footer>Space &nbsp; play / pause &nbsp; · &nbsp; ← → &nbsp; clip &nbsp; · &nbsp; , . &nbsp; step one frame &nbsp; · &nbsp; 1 2 3 &nbsp; reference / A / B</footer>
+</section>
+<aside id="br"><div class="head"><h2>Which fits better?</h2></div><div class="scroll">
+<div id="ask"><p>Watch the <em>red player</em> in the green interval. Which clip most closely matches what the reference player seems to be trying to do?</p>
+<small>Clips cycle automatically. Use 1, 2 and 3 to replay any of them.</small>
+<div id="choices"></div>
+<p id="local">Your picks stay in this browser. Export to keep a copy.</p>
+<button id="save">Export picks</button>
+</div></div><div class="caption">Both candidates use the same fighter in different games. Model names stay hidden until you check results.</div></aside>
+<aside id="browseRight"><div class="head"><h2>Examples</h2><div class="spacer"></div><small id="number"></small></div>
+<div class="scroll" id="clips"></div><div class="caption" id="info"></div>
+<div class="head"><h3>Similar starts</h3><div class="spacer"></div><small>Other games</small></div><div id="neighbors"></div></aside>
+</main>
+<dialog id="guide"><button style="float:right" onclick="this.closest('dialog').close()">Close</button><h2>Reading the clips</h2>
+<p>The red player is always the one being grouped. Every example includes up to 48 frames before and after the green window. The counter uses the original Slippi frame number. Use Full game to see the entire interaction.</p>
+<p>Blind rounds use 42 frames. Each method supplies one random match for the reference that the other method would place in a different group. The two alternatives feature the same character as each other and a different one from the reference. A and B are randomized. Judge whatever matters to you about the player's apparent goal. Some clips show forced movement. You can skip, tie, or reject both. Keys A, B, T and N record votes and advance.</p>
+<p>Browse groups keeps the chosen window start fixed when you switch methods. Each group has up to 20 random examples. The median X change is positive toward the opponent's initial side. Gap is horizontal separation. Codes like 03.2 are the second detail within group 03. The smaller groups always belong to the displayed parent in this hierarchy.</p>
+<p>Pooled focal averages the player’s movement and action features over the interval. Pooled relative also sees the opponent’s changing position. Two halves and Three thirds average within temporal sections. Ordered focal retains frame order. All mirror horizontal movement toward the opponent’s initial side. Context is how often the training decoder saw the starting observation separately.</p>
+<p>Similar starts uses position, speed, action group, grounded state and character at one frame, with horizontal coordinates mirrored. Each button shows the code assigned to another approximate match. These are separate games, and the openings can differ. Use the return button to revisit the reference.</p>
+<details><summary>Viewer credits<!--CREDITS--></details></dialog>
+<dialog id="score"><button style="float:right" onclick="this.closest('dialog').close()">Close</button><h2>Your comparisons</h2><p>Counts show which grouping supplied the preferred clip on disagreements. Even a complete set gives only 20 votes per pairing.</p><div id="tally"></div><button id="save2">Export picks</button></dialog>
+<!--BUNDLE-->
+<script type="module">
+const $ = id => document.getElementById(id), render = document.querySelector('slippi-viewer')
+const stages={2:'Fountain of Dreams',3:'Pokémon Stadium',8:'Yoshi’s Story',28:'Dream Land',31:'Battlefield',32:'Final Destination'}
+const two=i=>String(i).padStart(2,'0'),db=await unpack('results')
+const decoded=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0))
+const features=new Float32Array(decoded(db.features).buffer)
+const offset=[0]
+db.sequences.forEach(s=>offset.push(offset.at(-1)+s.count))
+for(const [k,v] of Object.entries(db.models)){
+  v.raw=decoded(v.raw)
+  $('model').add(new Option(v.label,k))
+}
+const labels=['Reference','A','B'],key='intent-singles-v4'
+const choices={a:'A is closer',b:'B is closer',t:'Equally close',n:'Neither fits'}
+const el=(tag,text,click,active=false)=>{
+  const b=document.createElement(tag)
+  b.textContent=text
+  if(click)b.onclick=click
+  if(active)b.className='selected'
+  return b
+}
+const button=(text,click,active)=>el('button',text,click,active)
+let votes={}
+try{votes=JSON.parse(localStorage.getItem(key)||'{}')}catch{}
+const model=()=>db.models[method]
+const T=db.trials.length
+let round=Math.max(0,db.trials.findIndex((_,i)=>!votes[i])), slot=0, blind=true
+let method='time2-self', index, seq,t,w,match,data,from,to,pos,playing=true,only=false,full=false,tick=0,loading=false,version=0,original
+const group=(m,i)=>m==='hybrid'?two(i>>2)+'.'+(1+i%4):two(i)
+const frames=new Map()
+function init(){
+  $('trials').replaceChildren(...db.trials.map((_,i)=>button(i+1,()=>go(i))))
+  $('focus').replaceChildren(...labels.map((x,i)=>button((i+1)+' · '+x,()=>go(round,i))))
+  for(const [k,v] of Object.entries(choices))$('choices').append(button(v+'   ['+k.toUpperCase()+']',()=>vote(k)))
+}
+function progress(){
+  const total=Object.keys(votes).length
+  $('completed').textContent=total+' / '+T
+  $('progress').style.width=100*total/T+'%'
+  Array.from($('trials').children).forEach((b,i)=>{
+    b.className=(i===round?'active ':'')+(votes[i]?'done':'')
+    b.textContent=(i+1)+(votes[i]?' ✓':'')
+  })
+  Array.from($('focus').children).forEach((b,i)=>b.className=i===slot?'selected':'')
+  Array.from($('choices').children).forEach((b,i)=>b.className=Object.keys(choices)[i]===votes[round]?'selected':'')
+  $('trial').textContent='Round '+(round+1)+' of '+T
+}
+function vote(k){
+  votes[round]=k
+  try{localStorage.setItem(key,JSON.stringify(votes))}catch{$('local').textContent='Browser storage unavailable. Export your picks before closing.'}
+  progress()
+  for(let i=1;i<=T;i++)if(!votes[(round+i)%T])return go((round+i)%T)
+  results()
+}
+function results(){
+  const table=document.createElement('table')
+  const line=(tag,...items)=>{
+    const tr=document.createElement('tr')
+    tr.append(...items.map(v=>el(tag,v)))
+    table.append(tr)
+  }
+  line('th','Grouping','Picks','Grouping','Picks','Tied','Neither')
+  db.pairs.forEach(([a,b],i)=>{
+    const c={[a]:0,[b]:0,t:0,n:0}
+    db.trials.forEach(({pair,models},r)=>{
+      if(pair!==i||!votes[r])return
+      c[({a:models[0],b:models[1]})[votes[r]]||votes[r]]++
+    })
+    line('td',db.models[a].label,c[a],db.models[b].label,c[b],c.t,c.n)
+  })
+  $('tally').replaceChildren(table)
+  $('score').showModal()
+}
+function save(){
+  const rec=db.trials.map((r,i)=>({...r,round:i+1,pick:votes[i]||null}))
+  const a=el('a','save')
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(rec)],{type:'application/json'}))
+  a.download='intent-picks.json'
+  a.click()
+  setTimeout(()=>URL.revokeObjectURL(a.href),500)
+}
+function go(r,side=0){
+  blind=true
+  slot=side
+  round=(r+T)%T
+  progress()
+  $('trials').children[round].scrollIntoView({block:'nearest'})
+  openClip(db.trials[round].ids[side])
+}
+function near(i){
+  const dist=[]
+  const a=i*16
+  for(let j=0;j<db.sequences.length;j+=2){
+    if(offset[j]<=i&&i<offset[j+2])continue
+    let best=Infinity,idx
+    for(let p=offset[j];p<offset[j+2];p++){
+      const b=16*p
+      if(features[a+6]!==features[b+6])continue
+      let d=0
+      for(let k=0;k<16;k++){
+        const x=features[a+k],y=features[b+k]
+        if(k===5||k===12||k===13)d+=x===y?0:k===5?3:.8
+        else d+=(x-y)**2
+      }
+      if(d<best){best=d;idx=p}
+    }
+    if(idx!==undefined)dist.push([best,idx])
+  }
+  return dist.sort((x,y)=>x[0]-y[0]).slice(0,4).map(v=>v[1])
+}
+function show(id,idx,retain=false){
+  if(!retain)original=idx
+  if(id!==method)$('filter').value=''
+  method=id
+  blind=false
+  openClip(idx)
+}
+function list(){
+  const m=model(),z=m.raw[index],c=m.codes[z],query=$('filter').value.trim().toLowerCase()
+  const entries=[]
+  m.codes.forEach((a,i)=>{
+    if(!a)return
+    const number=group(method,i)
+    if(query&&!number.includes(query)&&!a.actions.some(([k])=>k.includes(query)))return
+    const b=button('',()=>show(method,a.examples[0]),i===z)
+    b.append(el('b',number),el('span',a.actions[0][0]),el('small',a.count.toLocaleString()))
+    entries.push(b)
+  })
+  $('clusters').replaceChildren(...entries)
+  $('clusters').querySelector('.selected')?.scrollIntoView({block:'nearest'})
+  $('clips').replaceChildren()
+  const ex=c.examples.indexOf(index)
+  $('number').textContent=ex<0?'Pinned':(ex+1)+' / '+c.examples.length
+  for(const [i,a] of c.examples.entries()){
+    const j=offset.findIndex(k=>k>a)-1,q=db.sequences[j]
+    const b=button('',()=>show(method,a),a===index)
+    b.append(el('b',two(i+1)),el('span',db.names[q.chars[q.side]]+' · '+db.names[q.chars[1-q.side]]))
+    $('clips').append(b)
+  }
+  if(ex<1)$('clips').scrollTop=0
+  else $('clips').querySelector('.selected')?.scrollIntoView({block:'nearest'})
+  $('model').value=method
+  $('caption').textContent='Group '+group(method,z)
+  $('stats').textContent=c.count.toLocaleString()+' windows · '+c.ground+'% grounded'
+  $('dist').replaceChildren()
+  $('bars').replaceChildren()
+  for(const [i,[name,p]] of c.actions.entries()){
+    const b=document.createElement('div'),color=['#70e0bc','#7399fa','#f9c269','#c990fa'][i]
+    b.style.width=p+'%'
+    b.style.background=color
+    $('bars').append(b)
+    const l=el('span',name+' '+p+'%')
+    l.style.color=color
+    $('dist').append(l)
+  }
+  $('movement').firstElementChild.textContent='Median change   ·   '+['X','Y','Gap'].map((n,i)=>n+' '+c.delta[i].toFixed(1)).join('   ·   ')
+  $('info').textContent='Focal players · '+Object.entries(c.chars).sort((a,b)=>b[1]-a[1]).map(([k,n])=>k+' '+Math.round(n*100/c.count)+'%').join(' · ')
+  const neighbors=near(original)
+  $('neighbors').replaceChildren()
+  if(index!==original)$('neighbors').append(button('↩ Original clip',()=>show(method,original)))
+  for(const j of neighbors){
+    const q=offset.findIndex(k=>k>j)-1
+    const b=button('',()=>show(method,j,true),j===index)
+    b.append(el('span','G'+two((q>>1)+1)+' · vs '+db.names[db.sequences[q].chars[1-q%2]]),el('b','Group '+group(method,m.raw[j])))
+    $('neighbors').append(b)
+  }
+  $('quick').replaceChildren()
+  if(method==='hybrid'||method==='hybrid:parent'){
+    const first=(db.models.hybrid.raw[index]>>2)*4
+    $('quick').append(button('Parent '+two(first/4),()=>show('hybrid:parent',index,true),method==='hybrid:parent'))
+    for(let k=first;k<first+4;k++)$('quick').append(button('Detail '+group('hybrid',k),()=>show('hybrid',db.models.hybrid.codes[k].examples[0]),method==='hybrid'&&k===z))
+  }
+}
+<!--BUILD-->
+function draw(){
+  if(loading||!match)return
+  render.setFrame(pos-from)
+  $('cursor').style.left=100*(pos-from)/(to-from)+'%'
+  $('seek').value=pos
+  const active=pos>=t&&pos<t+w
+  const cat=db.labels[db.groups[data.players[match.side][1][pos]]]
+  $('window').textContent=(active?'●  Window  '+(pos-t+1)+' / '+w:full?'Full game':pos<t?'Lead-in':'Afterward')+'   ·   '+cat
+  $('window').style.color=active?'var(--mint)':'var(--muted)'
+  $('live').textContent='Frame '+(pos-123)
+}
+function mode(isFull){
+  full=isFull
+  from=full?0:only?t:t-48
+  to=full?match.length:only?t+w:Math.min(match.length,t+w+48)
+  $('seek').min=from
+  $('seek').max=to-1
+  $('band').style.left=100*(t-from)/(to-from)+'%'
+  $('band').style.width=100*w/(to-from)+'%'
+  $('only').setAttribute('aria-pressed',String(only&&!full))
+  $('full').textContent=full?'Back to clip':'Full game'
+  if(!full)pos=from
+  build()
+  tick=performance.now()
+  draw()
+}
+function play(value){
+  playing=value
+  $('play').textContent=playing?'Pause':'Play'
+  tick=performance.now()
+}
+async function openClip(idx){
+  const token=++version
+  loading=true
+  index=idx
+  document.body.classList.toggle('blind',blind)
+  $('blind').setAttribute('aria-pressed',blind)
+  $('browse').setAttribute('aria-pressed',!blind)
+  seq=offset.findIndex(k=>k>idx)-1
+  match=db.sequences[seq]
+  const game=seq>>1
+  t=48+(idx-offset[seq])*6
+  w=blind?42:model().w
+  if(!blind)list()
+  $('notice').textContent='Opening replay…'
+  try{
+    if(!frames.has(game))frames.set(game,unpack('game'+game))
+    const loaded=await frames.get(game)
+    if(token!==version)return
+    if(frames.size>7)frames.delete(frames.keys().next().value)
+    data=loaded
+    $('stage').textContent=stages[match.stage]+' · G'+two(game+1)
+    $('red').textContent='● '+db.names[match.chars[match.side]]+' · focal'
+    $('blue').textContent='● '+db.names[match.chars[1-match.side]]
+    loading=false
+    mode(false)
+    play(true)
+    $('notice').textContent=''
+    location.replace('#'+(blind?'round/'+(round+1):'group/'+method+'/'+idx))
+  }catch(err){if(token===version)$('notice').textContent=err.message;throw err}
+}
+function step(d){
+  if(blind)return go(round,(slot+d+3)%3)
+  const x=model().codes[model().raw[index]].examples
+  const i=x.indexOf(index)
+  show(method,x[i<0?0:(i+d+x.length)%x.length])
+}
+$('blind').onclick=()=>go(round)
+$('browse').onclick=()=>show(method,index)
+$('only').onclick=()=>{if(!loading){only=full||!only;mode(false)}}
+$('full').onclick=()=>{if(!loading)mode(!full)}
+$('seek').oninput=e=>{if(!loading){pos=+e.target.value;tick=performance.now();draw()}}
+$('help').onclick=()=>$('guide').showModal()
+$('model').onchange=e=>show(e.target.value,index,true)
+$('shortcut').onchange=e=>{
+  if(!e.target.value)return
+  const [m,c]=e.target.value.split('/')
+  e.target.value=''
+  $('filter').value=''
+  show(m,db.models[m].codes[+c].examples[0])
+}
+$('filter').oninput=list
+$('prev').onclick=()=>step(-1)
+$('next').onclick=()=>step(1)
+$('play').onclick=()=>play(!playing)
+$('skip').onclick=()=>go(round+1)
+$('back').onclick=()=>go(round-1)
+$('save').onclick=$('save2').onclick=save
+$('resultsBtn').onclick=results
+document.addEventListener('keydown',e=>{
+  if($('guide').open||$('score').open||e.target===$('filter')||e.target.tagName==='SELECT'||e.altKey||e.ctrlKey||e.metaKey)return
+  const k=e.key.toLowerCase()
+  if(k===' ')play(!playing)
+  else if(k==='arrowleft'||k==='arrowright')step(k==='arrowleft'?-1:1)
+  else if(blind&&['1','2','3'].includes(k))go(round,+k-1)
+  else if(blind&&choices[k]&&!e.repeat)vote(k)
+  else if((k===','||k==='.')&&!loading){
+    play(false)
+    pos=Math.max(from,Math.min(to-1,pos+(k==='.'?1:-1)))
+    draw()
+  }else return
+  e.preventDefault()
+})
+function frame(now){
+  requestAnimationFrame(frame)
+  if(!playing||loading||!match)return
+  const ms=1000/(60*Number($('speed').value)),skip=Math.floor((now-tick)/ms)
+  if(skip<=0)return
+  tick+=skip*ms
+  pos+=Math.min(skip,5)
+  if(pos>=to){
+    if(!full&&$('auto').checked)return step(1)
+    pos=from
+  }
+  draw()
+}
+init()
+const [kind,arg,num]=location.hash.slice(1).split('/')
+if(kind==='group'&&Object.hasOwn(db.models,arg)&&+num>=0&&+num<offset.at(-1))show(arg,+num)
+else go(kind==='round'&&+arg>=1&&+arg<=T?+arg-1:round)
+requestAnimationFrame(frame)
+</script></body></html>
