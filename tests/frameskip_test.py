@@ -143,6 +143,61 @@ class FrameskipTest(unittest.TestCase):
     np.testing.assert_array_equal(np.asarray(outputs)[18:, 1], expected)
     np.testing.assert_array_equal(np.asarray(outputs)[20:, 0], np.full(22, neutral[0]))
 
+  def test_early_action_matches_push_then_pop_through_resets(self):
+    config = frameskip_config()
+    policy = make_policy(config)
+    state = dict(config=dataclasses.asdict(config), state=dict(policy=policy.get_state()),
+                 name_map={'Cody': 0, 'Ralph': 1})
+    regular, early = [
+        eval_lib.build_delayed_agent(state=state, name='Cody', console_delay=0,
+                                     batch_size=6, compile=True)
+        for _ in range(2)]
+    game = regular.policy.network.dummy((6,)).state
+    for actor in (regular, early):
+      actor.mask_reset_logits = False
+    for t in range(78):
+      reset = (np.arange(6) == t - 24) | (t == 0) | (np.arange(6) == t - 46)
+      game = game._replace(p0=game.p0._replace(x=np.arange(6, dtype=np.float32) + t))
+      names = np.where(t >= 24 + np.arange(6), 1, 0)
+      regular.set_name_code(names)
+      regular.push(game, reset)
+      expected = regular.pop()
+      actual = early.pop_queued_action(reset)
+      early.set_name_code(names)
+      early.push(game, reset)
+      jax.tree.map(np.testing.assert_array_equal, actual, expected)
+      if t in (23, 35, 41, 65, 77):
+        jax.tree.map(np.testing.assert_array_equal, early.peek_n(18), regular.peek_n(18))
+        jax.tree.map(np.testing.assert_array_equal, early.chunk_context, regular.chunk_context)
+
+  def test_full_rematch_discards_pending_outputs_without_device_execution(self):
+    # A complete local game can end between any two inputs in a chunk.
+    policy = make_policy(frameskip_config())
+    actor = policy.build_agent(batch_size=2, name_code=0)
+    # Lower-precision agents can return some logits in float32.
+    neutral = actor._neutral_output
+    actor._neutral_output = neutral._replace(
+        logits=jax.tree.map(lambda x: x.astype(jnp.float16), neutral.logits))
+    game = policy.network.dummy((2,)).state
+    both = np.ones(2, bool)
+    neither = np.zeros(2, bool)
+    for i in range(3):
+      actor.step_device(game, both if i == 0 else neither)
+
+    self.assertEqual(len(actor._pending_actions), 3)
+    with jax.no_execution():
+      discarded = [actor.step_device(game, both if i == 0 else neither)
+                   for i in range(3)]
+    for output in discarded:
+      jax.tree.map(np.testing.assert_array_equal, output, neutral)
+      self.assertEqual(jax.tree.map(lambda x: x.dtype, output),
+                       jax.tree.map(lambda x: x.dtype, neutral))
+    self.assertFalse(actor._pending_actions)
+    actor.step_device(game, neither)
+    previous, reset = actor.chunk_context
+    np.testing.assert_array_equal(reset, both)
+    jax.tree.map(np.testing.assert_array_equal, previous, actor._neutral_block)
+
   def test_practice_startup_history_at_each_reset_phase(self):
     config = frameskip_config()
     policy = make_policy(config)

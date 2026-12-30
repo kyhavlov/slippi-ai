@@ -754,10 +754,14 @@ def packed_nnx_jit(
     func: tp.Callable[P, T],
     pack_argnums: tp.Sequence[int],
     batch_rank: int = 0,
+    packers: tp.Sequence[ArgPacker] | None = None,
     **jit_kwargs,
 ) -> tp.Callable[P, T]:
 
-  packers = [ArgPacker(batch_rank) for _ in pack_argnums]
+  if packers is None:
+    packers = [ArgPacker(batch_rank) for _ in pack_argnums]
+  elif len(packers) != len(pack_argnums):
+    raise ValueError('Each packed argument needs one packer')
 
   @nnx.jit(**jit_kwargs)
   def packed_func(*args, **kwargs) -> T:
@@ -1125,13 +1129,6 @@ def data_parallel_train(
 
     if not smap_optimizer:
       raise NotImplementedError('shard_map without sharding the optimizer is not implemented yet.')
-      grads, (aux, new_state) = shard_map_grads(
-          packed_loss_fn, mesh, explicit_pmean=explicit_pmean, data_axis=data_axis)(
-              module, (data, state), PSpecCache(*args, **kwargs))
-
-      optimizer.update(module, grads)
-
-      return aux, new_state
 
     sharded_grads_fn = sharded_grads(
         loss_fn, explicit_pmean=explicit_pmean, data_axis=data_axis)
@@ -1210,13 +1207,6 @@ def data_parallel_train_with_rngs(
 
     if not smap_optimizer:
       raise NotImplementedError('shard_map without sharding the optimizer is not implemented yet.')
-      grads, (aux, new_state) = shard_map_grads(
-          packed_loss_fn, mesh, explicit_pmean=explicit_pmean, data_axis=data_axis)(
-              module, (data, state), PSpecCache(*args, **kwargs))
-
-      optimizer.update(module, grads)
-
-      return aux, new_state
 
     sharded_grads_fn = sharded_grads(
         loss_fn, explicit_pmean=explicit_pmean, data_axis=data_axis)

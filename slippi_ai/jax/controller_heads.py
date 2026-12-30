@@ -343,6 +343,7 @@ class FrameSkipAutoRegressiveComponent(nnx.Module):
       residual: NetworkState,
       prev_raw: Array,
       modulation=None,
+      scripted=None,
       **kwargs,
   ) -> tp.Tuple[NetworkState, SampleOutputs]:
     output, state = residual
@@ -353,6 +354,10 @@ class FrameSkipAutoRegressiveComponent(nnx.Module):
     logits = self.encoder(input_)
     # Sample the component
     sample = self.embedder.sample(rng, logits, **kwargs)
+    if scripted is not None:
+      # Feed the actual prefix through the decoder before sampling
+      # later components and live slots of this same action chunk.
+      sample = jnp.where(scripted[1], scripted[0], sample)
     # Condition future components on the current sample
     sample_embedding = self.embedder(sample).astype(output.dtype)
     residual = return_conditioning.decoder_step(self.network, sample_embedding, state, modulation)
@@ -453,11 +458,13 @@ class FrameSkipAutoRegressive(ControllerHead[ControllerType]):
       prev_controller_state: list[ControllerType],
       temperature: tp.Optional[float] = None,
       condition=None,
+      scripted=None,
   ) -> list[SampleOutputs[ControllerType]]:
     initial_modulation, *modulations = self._return_modulation(condition)
     residual = self.encoder(inputs, initial_modulation)
 
     def single_action_sample(
+        i: int,
         res_blocks: tp.Iterable[FrameSkipAutoRegressiveComponent],
         rngs: nnx.Rngs | nnx.RngStream,
         prev_controller: ControllerType,
@@ -465,9 +472,11 @@ class FrameSkipAutoRegressive(ControllerHead[ControllerType]):
     ):
       prev_controller_flat = list(self.embed_controller.flatten(prev_controller))
       component_outputs: list[SampleOutputs] = []
-      for res_block, prev, modulation in zip(res_blocks, prev_controller_flat, modulations):
+      components = zip(res_blocks, prev_controller_flat, modulations)
+      for k, (res_block, prev, modulation) in enumerate(components):
+        override = None if scripted is None else (controls[k][i], scripted[1][i])
         residual, sample = res_block.sample(
-            rngs(), residual, prev, modulation, temperature=temperature)
+            rngs(), residual, prev, modulation, temperature=temperature, scripted=override)
         component_outputs.append(sample)
 
       samples, logits = zip(*component_outputs)
@@ -484,11 +493,13 @@ class FrameSkipAutoRegressive(ControllerHead[ControllerType]):
         rngs.fork(split=len(prev_controller_state)))
 
     outputs: list[SampleOutputs[ControllerType]] = []
+    if scripted is not None:
+      controls = list(self.embed_controller.flatten(scripted[0]))
     for i, prev_controller in enumerate(prev_controller_state):
       frame_rngs = nnx.merge(
           rngs_graphdef, jax.tree.map(operator.itemgetter(i), rngs_state))
       output, residual = single_action_sample(
-          self.res_blocks[0], frame_rngs, prev_controller, residual)
+          i, self.res_blocks[0], frame_rngs, prev_controller, residual)
       outputs.append(output)
 
     return outputs

@@ -42,6 +42,20 @@ def sample(n):
 
 
 class ContextTest(unittest.TestCase):
+  def test_stable_item_order(self):
+    rng = np.random.default_rng(72)
+    order = jax.jit(embed._item_order)
+    for shape in ((15,), (256, 15), (3, 6, 32, 15)):
+      keys = rng.integers(0, 2**32, shape, dtype=np.uint32)
+      for case in ('random', 'ties', 'empty'):
+        if case == 'ties':
+          keys[..., 1::2] = 0xffffffff
+          keys[..., 2::4] = keys[..., :1]
+        if case == 'empty':
+          keys.fill(0xffffffff)
+        with self.subTest(shape=shape, case=case):
+          np.testing.assert_array_equal(order(keys), np.argsort(keys, axis=-1, kind='stable'))
+
   def test_project_items(self):
     g = sample(3)
     view, carried = embed.project_items(g)

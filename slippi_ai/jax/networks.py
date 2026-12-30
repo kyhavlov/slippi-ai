@@ -11,6 +11,7 @@ from flax import nnx
 import tree
 
 from slippi_ai.jax import jax_utils, lstm_training
+from slippi_ai.jax.experimental import team_adapters, team_features
 from slippi_ai.jax import embed as embed_lib
 from slippi_ai.jax import opponent_pooling as opponent_pooling_lib
 from slippi_ai.data import StateAction
@@ -580,6 +581,12 @@ class LSTM(RecurrentWrapper, BuildableNetwork[Array, Array]):
     return outputs, final_state
 
 
+def enable_batched_lstm_gradients(*models: nnx.Module) -> None:
+  for _, module in nnx.iter_graph(models):
+    if isinstance(module, LSTM):
+      module.batch_weight_gradients = True
+
+
 class ResBlock(nnx.Module):
 
   def __init__(
@@ -851,6 +858,13 @@ class SimpleEmbedModule(nnx.Module, EmbedModule[Action]):
             self._embedding_modules, strict=True)})
     return embedding(state_action)
 
+  def embed_game(self, game):
+    embedding = copy.deepcopy(self._embed_game, {
+        id(original): current for original, current in zip(
+            _collect_embedding_modules(self._embed_state_action),
+            self._embedding_modules, strict=True)})
+    return embedding(game)
+
 
 def _collect_embedding_modules(embedding: embed_lib.Embedding) -> list[nnx.Module]:
   modules: list[nnx.Module] = []
@@ -877,7 +891,12 @@ class SimpleEmbedNetwork(StateActionNetwork[Action]):
       network: Network[Array, Array],
       remat: bool = False,
       teammate_name_conditioning: bool = False,
+      hide_teammate: bool = False,
   ):
+    self.interactions = None
+    self.pair_memory = None
+    self.team_adapters = None
+    self._hide_teammate = hide_teammate
     self._embed_module = embed_module
     self.teammate_name_conditioning = teammate_name_conditioning
     self._input_preprocessor = input_preprocessor
@@ -893,7 +912,11 @@ class SimpleEmbedNetwork(StateActionNetwork[Action]):
 
   def initial_state(self, batch_size: Shape, rngs: nnx.Rngs) -> RecurrentState:
     state = self._network.initial_state(batch_size, rngs)
-    return cast_floating_tree(state, jax_utils.module_dtype(self))
+    dtype = jax_utils.module_dtype(self)
+    state = cast_floating_tree(state, dtype)
+    if self.pair_memory is not None:
+      return state, self.pair_memory.initial_state(batch_size, dtype)
+    return state
 
   def _fill_teammate_name(self, state_action):
     if self.teammate_name_conditioning and isinstance(state_action.teammate_name, tuple):
@@ -906,48 +929,48 @@ class SimpleEmbedNetwork(StateActionNetwork[Action]):
   def encode_game(self, game: Game[S]) -> Game[S]:
     return self._embed_module.encode_game(game)
 
-  def _embed(self, state_action: StateAction[S, Action]) -> Array:
+  def _embed(self, state_action, pairs=None, reset=None, history=False):
     state_action = self._fill_teammate_name(state_action)
+    if self._hide_teammate:
+      state_action = state_action._replace(state=team_features.hide_teammate(state_action.state))
     if self._remat:
       embedded = nnx.remat(apply)(self._embed_module, state_action)
     else:
       embedded = self._embed_module(state_action)
     embedded = cast_floating_tree(embedded, jax_utils.module_dtype(self))
+    if self.pair_memory is not None:
+      embedded, pairs = self.interactions.temporal(
+          embedded, state_action.state, self.pair_memory, pairs, reset, history)
+    elif self.interactions is not None:
+      embedded = self.interactions(embedded, state_action.state)
     if self._input_preprocessor is not None:
       embedded = self._input_preprocessor(embedded)
-    return embedded
+    return (embedded, pairs) if self.pair_memory is not None else embedded
 
-  def step(
-      self,
-      state_action: StateAction[S, Action],
-      prev_state: RecurrentState,
-  ) -> Tuple[Array, RecurrentState]:
-    embedded = self._embed(state_action)
-    output, next_state = self._network.step(embedded, prev_state)
-    assert isinstance(output, Array)
-    return output, next_state
+  def _run(self, method, state_action, state, reset=None):
+    if self.pair_memory is not None:
+      state, pairs = state
+      embedded, pairs = self._embed(state_action, pairs, reset, method == 'scan')
+    else:
+      embedded = self._embed(state_action)
+    if self.team_adapters is not None:
+      output, state = team_adapters.apply(
+          self._network._layers, self.team_adapters, method, embedded,
+          state, state_action.state.is_teams, reset)
+    elif method == 'step':
+      output, state = self._network.step(embedded, state)
+    else:
+      output, state = getattr(self._network, method)(embedded, reset, state)
+    return output, (state, pairs) if self.pair_memory is not None else state
 
-  def unroll(
-      self,
-      state_action: StateAction[S, Action],
-      reset: Array,
-      initial_state: RecurrentState,
-  ) -> Tuple[Array, RecurrentState]:
-    embedded = self._embed(state_action)
-    output, final_state = self._network.unroll(embedded, reset, initial_state)
-    assert isinstance(output, Array)
-    return output, final_state
+  def step(self, state_action, prev_state):
+    return self._run('step', state_action, prev_state)
 
-  def scan(
-      self,
-      state_action: StateAction[S, Action],
-      reset: Array,
-      initial_state: RecurrentState,
-  ) -> Tuple[Array, RecurrentState]:
-    embedded = self._embed(state_action)
-    output, final_state = self._network.scan(embedded, reset, initial_state)
-    assert isinstance(output, Array)
-    return output, final_state
+  def unroll(self, state_action, reset, initial_state):
+    return self._run('unroll', state_action, initial_state, reset)
+
+  def scan(self, state_action, reset, initial_state):
+    return self._run('scan', state_action, initial_state, reset)
 
 # TODO: unify with controller_heads
 class ControllerRNN(nnx.Module, tp.Generic[Action]):
@@ -1424,6 +1447,7 @@ def build_embed_network(
     embed_action: tp.Optional[embed_lib.Embedding[Controller, Action]] = None,
     frame_skip: int = 1,
     teammate_name_conditioning: bool = False,
+    hide_teammate: bool = False,
 ) -> StateActionNetwork[Action]:
   """Build a SimpleEmbedNetwork from config.
 
@@ -1437,7 +1461,7 @@ def build_embed_network(
     Constructed SimpleEmbedNetwork.
   """
   name = network_config['name']
-  assert name in SIMPLE_CONSTRUCTORS, f'Unknown network name: {name}'
+  assert name == 'looped' or name in SIMPLE_CONSTRUCTORS, f'Unknown network name: {name}'
 
   embed_module = build_embed_module(
       rngs=rngs,
@@ -1460,6 +1484,15 @@ def build_embed_network(
     input_size = input_preprocessor.output_size + (
         embed_module.output_size - int(embed_module._embed_game.size))
 
+  if name == 'looped':
+    from slippi_ai.jax.experimental import looped
+    if (input_preprocessor is None or opponent_pooling.mode != 'process_set'
+        or network_config['embed']['name'] != 'simple' or frame_skip not in (4, 6)
+        or num_names or teammate_name_conditioning or hide_teammate
+        or embed_config.controller.type != 'custom_v1'):
+      raise ValueError('Looped IL requires untagged custom_v1 and process_set pooling')
+    return looped.Network(embed_module, input_preprocessor, rngs, skip=frame_skip, **network_config['looped'])
+
   network = construct_network(
       rngs=rngs,
       input_size=input_size,
@@ -1471,4 +1504,5 @@ def build_embed_network(
       input_preprocessor=input_preprocessor,
       network=network,
       teammate_name_conditioning=teammate_name_conditioning,
+      hide_teammate=hide_teammate,
   )

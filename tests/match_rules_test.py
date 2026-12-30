@@ -133,7 +133,30 @@ class MatchRulesTest(unittest.TestCase):
           env.stop()
 
   def test_migration_preserves_actor_and_critic_with_opponent_pooling(self):
+    self.check_migration(tiny_config())
+
+  def test_migration_preserves_chunked_actor_and_single_frame_critic(self):
     config = tiny_config()
+    config.policy.delay = 18
+    config.policy.frame_skip = 6
+    config.controller_head['name'] = 'autoregressive'
+    component = config.controller_head['autoregressive']['component']
+    component['name'] = 'tx_like'
+    component['tx_like'].update(hidden_size=8, layer_norm='nnx', gelu_approximate=True)
+    config.embed.controller.type = 'custom_v1'
+    config.embed.player.with_timing = True
+    config.embed.player.with_status = True
+    config.embed.player.with_stored_fighter_state = True
+    config.embed.player.with_speeds = True
+    config.embed.player.legacy_jumps_left = False
+    config.embed.with_randall_phase = False
+    config.embed.with_randall_xy = True
+    config.embed.with_fod = True
+    config.embed.items.type = 'mlp'
+    config.embed.items.with_motion = True
+    self.check_migration(config)
+
+  def check_migration(self, config):
     config.policy.win_probability = False
     config.policy.opponent_pooling.enabled = True
     config.policy.opponent_pooling.mode = 'process_set'
@@ -151,16 +174,16 @@ class MatchRulesTest(unittest.TestCase):
     new_critic = train_lib.value_function_from_config(
         flag_utils.dataclass_from_dict(train_lib.Config, new['config']), nnx.Rngs(8))
     jax_utils.set_module_state(new_critic, new['state']['value_function'])
-    inputs = new_actor.network.dummy((5, 4))
-    rng = np.random.default_rng(42)
-    for player in inputs.state[:4]:
-      player.percent[:] = rng.integers(0, 150, player.percent.shape)
-      player.x[:] = rng.uniform(-100, 100, player.x.shape)
-      player.ledge_remaining[:] = rng.uniform(0, 1, player.ledge_remaining.shape)
-      player.ledge_exceeded[:] = rng.integers(0, 2, player.ledge_exceeded.shape)
-    inputs.state.match_time[:] = rng.uniform(0, 1, inputs.state.match_time.shape)
-    resets = np.zeros((5, 4), bool)
     for previous, migrated in [(old_actor, new_actor), (old_critic, new_critic)]:
+      inputs = migrated.network.dummy((5, 4))
+      rng = np.random.default_rng(42)
+      for player in inputs.state[:4]:
+        player.percent[:] = rng.integers(0, 150, player.percent.shape)
+        player.x[:] = rng.uniform(-100, 100, player.x.shape)
+        player.ledge_remaining[:] = rng.uniform(0, 1, player.ledge_remaining.shape)
+        player.ledge_exceeded[:] = rng.integers(0, 2, player.ledge_exceeded.shape)
+      inputs.state.match_time[:] = rng.uniform(0, 1, inputs.state.match_time.shape)
+      resets = np.zeros((5, 4), bool)
       state = previous.network.initial_state(4, nnx.Rngs(0))
       expected = previous.network.unroll(inputs, resets, state)
       actual = migrated.network.unroll(inputs, resets, state)

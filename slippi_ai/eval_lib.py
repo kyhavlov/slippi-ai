@@ -569,6 +569,9 @@ class JaxDelayedAgent:
       fake: bool = False,
       async_inference: bool = False,
       policy=None,
+      opponent_pool=None,
+      movement_profile: str | tp.Sequence[str] | None = None,
+      rollout_packer=None,
       **agent_kwargs,
   ):
     sample_kwargs = {} if sample_kwargs is None else sample_kwargs
@@ -602,6 +605,18 @@ class JaxDelayedAgent:
     self._forced_buffers = None
     self._forced_compiled = False
     self._input_index = 0
+    self.movement_profiles = ()
+    if getattr(policy, 'movement_feedback', False):
+      from slippi_ai.jax.experimental.movement import PROFILES
+      profiles = ([movement_profile] * batch_size if isinstance(movement_profile, str)
+                  else list(movement_profile) if movement_profile is not None else [])
+      if len(profiles) != batch_size or any(p not in PROFILES for p in profiles):
+        raise ValueError(f'Select a movement_profile per seat from {PROFILES}')
+      self.movement_profiles = tuple(profiles)
+      codes = np.asarray([PROFILES.index(p) for p in profiles], dtype=np.int32)
+      sample_kwargs = dict(sample_kwargs, movement_profile=codes)
+    elif movement_profile is not None:
+      raise ValueError('This checkpoint has no selectable movement profile')
     self._agent = jax_agents.BasicAgent(
         policy=policy,
         batch_size=batch_size,
@@ -611,7 +626,9 @@ class JaxDelayedAgent:
         sample_kwargs=sample_kwargs,
         compile=compile,
         pack_args=pack_args,
+        rollout_packer=rollout_packer,
         dtype=jax_param_dtype,
+        opponent_pool=opponent_pool,
     )
     self.warmup = self._agent.warmup
     self._policy = policy
@@ -715,6 +732,28 @@ class JaxDelayedAgent:
     return action._replace(controller_state=self._map_fn(
         mask, self.dummy_sample_outputs.controller_state, action.controller_state))
 
+  def queued_controller(self, offset):
+    """Undecoded input for a reset-aware worker, without advancing the actor."""
+    if not 0 <= offset < self.delay:
+      raise ValueError('Input must already be committed')
+    return self._output_queue.peek_n(offset + 1)[-1].controller_state
+
+  def pop_queued_action(self, needs_reset):
+    """Consume an already decided input before computing this frame's prediction.
+
+    Called once immediately before push, only by positive-delay chunk actors.
+    On reset the discard boundary is identical in either order, since popping
+    increments the head and decreases the queue length by the same amount.
+    """
+    if self.delay <= 0 or self.policy.frame_skip <= 1:
+      raise ValueError('An early pop requires a delayed chunk policy')
+    self._invalidate_queue(needs_reset)
+    return self._pop_chunk_action()
+
+  def _invalidate_queue(self, needs_reset):
+    if np.any(needs_reset):
+      self._reset_before[needs_reset] = self._queue_head + self._output_queue.qsize()
+
   def _pop_chunk_action(self):
     action = self._output_queue.get()
     output = self._mask_chunk_action(self._queue_head, action)
@@ -726,15 +765,31 @@ class JaxDelayedAgent:
         self._output_queue.peek_n(n), self._queue_head)]
 
   def push(self, game: embed.Game, needs_reset: np.ndarray, forced=None, startup=None, replay_block=None):
+    game = self.observation_filter.filter(game, needs_reset)
+    return self.push_filtered(game, needs_reset, forced, startup, replay_block)
+
+  def push_observation_page(self, frames, tick: int, stride: int):
+    """Submit a fixed-start evaluation page after the early queue pops."""
+    if self._batch_steps or self.delay < stride or self.policy.frame_skip <= 1:
+      raise ValueError('Observation pages require a delayed chunk actor')
+    if self._queue_head != tick + stride:
+      raise ValueError('Expected one early pop per simulated frame')
+    if not tick:
+      self._invalidate_queue(np.ones(len(self.name_code), bool))
+    with self.step_profiler:
+      for output in self._agent.step_page(frames, tick, stride):
+        self._output_queue.put(output)
+
+  def push_filtered(self, game, needs_reset, forced=None, startup=None, replay_block=None, observed=None):
+    """Accept an already filtered frame, or just the reset between chunk decisions."""
     if forced is not None and self._batch_steps == 0:
       raise ValueError("Forced replay inputs require batched JAX inference")
-    game = self.observation_filter.filter(game, needs_reset)
     if self._batch_steps == 0:
       with self.step_profiler:
-        sampled_controller = self._agent.step(game, needs_reset, startup=startup, replay_block=replay_block)
-      if self.policy.frame_skip > 1 and np.any(needs_reset):
-        # A reset only invalidates older outputs for that lane.
-        self._reset_before[needs_reset] = self._queue_head + self._output_queue.qsize()
+        sampled_controller = self._agent.step(
+            game, needs_reset, startup=startup, replay_block=replay_block, observed=observed)
+      if self.policy.frame_skip > 1:
+        self._invalidate_queue(needs_reset)
       self._output_queue.put(sampled_controller)
       return game
 
@@ -968,7 +1023,10 @@ def teammate_name_code(name_map: dict[str, int], name: str) -> int:
       nametags.normalize_name(name), nametags.max_name_code(name_map)))
 
 def get_name_from_rl_state(state: dict) -> Optional[list[str]]:
-  # For RL, we know the name that was used during training.
+  # A nameless policy has no conditioning to validate. The matchmaker's
+  # display label can differ from the launcher's default name on resume.
+  if 'name_map' in state and not state['name_map']:
+    return None
   # TODO: unify self-train and train-two
   if 'rl_config' in state and 'agent' in state['rl_config']:  # self-train aka rl/run.py
     name = state['rl_config']['agent']['name']
@@ -1005,6 +1063,7 @@ def build_delayed_agent(
     platform: str = 'auto',
     jax_param_dtype: str = 'float32',
     return_target: str | float | None = None,
+    movement_profile: str | tp.Sequence[str] | None = None,
     teammate_name: str | list[str] = '',
     **agent_kwargs,
 ) -> tp.Union[
@@ -1095,11 +1154,14 @@ def build_delayed_agent(
   )
   if platform == 'jax':
     kwargs['jax_param_dtype'] = jax_param_dtype
+    kwargs['movement_profile'] = movement_profile
     if state['config']['policy'].get('teammate_name_conditioning', False):
       name_map = state.get('name_map', {})
       kwargs['teammate_name_code'] = (
           teammate_name_code(name_map, teammate_name) if isinstance(teammate_name, str)
           else [teammate_name_code(name_map, name) for name in teammate_name])
+  elif movement_profile is not None:
+    raise ValueError('Movement feedback requires JAX')
   return agent_class(**kwargs)
 
 class NameChangeMode(enum.Enum):

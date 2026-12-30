@@ -559,12 +559,22 @@ class ItemView(tp.NamedTuple):
   held: Array
 
 
+def _item_order(keys):
+  """Stable argsort over the 15 item slots, including absent slots tied at UINT32_MAX."""
+  # Rank each slot by counting predecessors, then invert the permutation.
+  # The fixed, short axis lets XLA fuse comparisons across the whole batch.
+  slots = jnp.arange(keys.shape[-1], dtype=jnp.int32)
+  smaller = keys[..., None, :] < keys[..., :, None]
+  earlier = (keys[..., None, :] == keys[..., :, None]) & (slots[None, :] < slots[:, None])
+  ranks = jnp.sum(smaller | earlier, axis=-1)
+  return jnp.sum(jnp.where(ranks[..., None, :] == slots[:, None], slots, 0), axis=-1)
+
+
 def project_items(game):
   """Canonicalize a single observation independently of slot and port order."""
   items = jax.tree.map(lambda *xs: jnp.stack(xs, axis=-1), *game.items)
   # Active spawn IDs are unique. A new item follows all surviving older items.
-  order = jnp.argsort(jnp.where(items.exists, items.motion.spawn_id, np.uint32(0xffffffff)),
-                      axis=-1)
+  order = _item_order(jnp.where(items.exists, items.motion.spawn_id, np.uint32(0xffffffff)))
   items = jax.tree.map(lambda x: jnp.take_along_axis(x, order, axis=-1), items)
   kind, state = items.type, items.state
   owner = items.motion.owner

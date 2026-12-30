@@ -70,6 +70,13 @@ class EvalLibTest(unittest.TestCase):
             eval_lib.build_delayed_agent(state, console_delay=0, name=name)
             self.assertEqual(agent.call_args.kwargs['name_code'], expected)
 
+  def test_nameless_rl_resume_ignores_matchmaking_labels(self):
+    state = dict(config=dict(policy={}), state=dict(policy={}), name_map={},
+                 rl_config=dict(agent=dict(name=['Master Player'])))
+    with mock.patch.object(eval_lib, 'JaxDelayedAgent') as agent:
+      eval_lib.build_delayed_agent(state, console_delay=0, name=['unconditioned'] * 2)
+      self.assertEqual(agent.call_args.kwargs['name_code'], [0, 0])
+
   def test_get_name_code_exact_match(self):
     state = dict(name_map={'Master Player': 3})
     self.assertEqual(eval_lib.get_name_code(state, 'Master Player'), 3)

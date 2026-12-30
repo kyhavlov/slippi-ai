@@ -7,6 +7,7 @@ import jax.numpy as jnp
 from flax import nnx
 
 from slippi_ai.jax import offline_rl as hal
+from slippi_ai.jax.experimental import demo_source, future, movement, multi_awr
 
 from slippi_ai.jax.controller_heads import (
     FrameSkipAutoRegressive,
@@ -63,8 +64,13 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
       win_probability_state: bool = False,
       frame_skip: int = 1,
       offline_rl_config: hal.Config = hal.Config(),
+      movement_loss_weight: float = 0.,
+      movement_feedback: bool = False,
+      decoder_source: bool = False,
+      awr_trunk_gradient_scale: float = 0.,
   ):
-    if frame_skip < 1 or delay < 0 or delay % frame_skip:
+    four = getattr(network, 'looped', False) and (delay, frame_skip) == (19, 4)
+    if frame_skip < 1 or delay < 0 or (delay % frame_skip and not four):
       raise ValueError('delay must be a nonnegative multiple of positive frame_skip')
     if frame_skip > 1 and (
         not isinstance(controller_head, FrameSkipAutoRegressive) or win_probability):
@@ -75,15 +81,42 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     self._delay = delay
     self._frame_skip = frame_skip
     self.offline_rl = offline_rl_config
-    if offline_rl_config.enabled and frame_skip != 6:
+    if offline_rl_config.enabled and frame_skip != 6 and not (four and not offline_rl_config.return_conditioning):
       raise ValueError('HAL offline objectives require six-frame action chunks')
     if win_probability:
       self.win_head = win_lib.make_head(
           network.output_size, rngs or nnx.Rngs(0), win_probability_state)
-    self.awr_head = (hal.ValueHead(network.output_size, rngs or nnx.Rngs(0))
-                     if offline_rl_config.awr else None)
+    if awr_trunk_gradient_scale and not offline_rl_config.awr:
+      raise ValueError('AWR trunk gradients require an AWR head')
+    self.awr_head = (hal.ValueHead(
+        network.output_size, rngs or nnx.Rngs(0), awr_trunk_gradient_scale)
+        if offline_rl_config.awr else None)
     if offline_rl_config.return_conditioning:
       controller_head.enable_return_conditioning(rngs or nnx.Rngs(0))
+    if movement_feedback and not movement_loss_weight:
+      raise ValueError('Movement feedback requires movement supervision')
+    self.future_head = None
+    self.latent_head = None
+    self.outcome_head = None
+    self.movement_loss_weight = movement_loss_weight
+    self.movement_feedback = movement_feedback
+    if decoder_source and (not getattr(network, 'looped', False)
+                           or (delay, frame_skip) != (18, 6)
+                           or movement_feedback or offline_rl_config.return_conditioning):
+      raise ValueError('Decoder source requires the untagged 18/6 looped setup')
+    self.decoder_source = demo_source.DecoderSource(network.output_size) if decoder_source else None
+    if movement_loss_weight:
+      if frame_skip <= 1 or not 0 < movement_loss_weight < float('inf'):
+        raise ValueError('Movement prediction needs positive weight and action chunks')
+      movement_rngs = rngs or nnx.Rngs(0)
+      self.movement_head = movement.Head(network.output_size, movement_rngs, movement_feedback)
+      if movement_feedback:
+        self.guidance = movement.Feedback(network.output_size, movement_rngs)
+
+  def guided_output(self, hidden, game, profile):
+    features = movement.observed_features(game)
+    logits = self.movement_head(hidden, features, profile)
+    return self.guidance(hidden, game, features, logits), logits
 
   @property
   def delay(self) -> int:
@@ -186,6 +219,7 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
       win_trunk_gradient_scale: float = 0.0,
       awr_active=False,
       batch_axis=None,
+      auxiliary_weight=None,
   ) -> tp.Tuple[Array, RecurrentState, dict]:
     # Let's say that delay is D and total unroll-length is U + D + 1 (overlap
     # is D + 1). Then the first trajectory has game states [0, U + D] and the
@@ -196,7 +230,7 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     # will use game state U to bootstrap the value function.
 
     if self.frame_skip > 1:
-      return self._imitation_block_loss(frames, initial_state, awr_active, batch_axis)
+      return self._imitation_block_loss(frames, initial_state, awr_active, batch_axis, auxiliary_weight)
 
     outcomes = frames.outcome
     action_valid = frames.action_valid
@@ -248,7 +282,7 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     # All metrics and loss should have shape [T, B]
     return loss, metrics, unroll_outputs.final_state
 
-  def _imitation_block_loss(self, frames, initial_state, awr_active, batch_axis):
+  def _imitation_block_loss(self, frames, initial_state, awr_active, batch_axis, auxiliary_weight=None):
     skip = self.frame_skip
     state, action, name, teammate_name = frames.state_action
     total, batch = frames.is_resetting.shape
@@ -270,16 +304,26 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
         state=jax.tree.map(lambda x: x[observe], state), action=previous, name=name[observe],
         teammate_name=jax.tree.map(lambda x: x[observe], teammate_name))
     resets = frames.is_resetting[:unroll].reshape(-1, skip, batch).any(axis=1)
-    outputs, final_state = self.network.unroll(inputs, resets, initial_state)
+    belief = None
+    if getattr(self.network, 'looped', False):
+      outputs, final_state, belief = self.network.training_outputs(frames, unroll, batch_axis)
+    else:
+      outputs, final_state = self.network.unroll(inputs, resets, initial_state)
 
     head = self.controller_head
     target_blocks = blocks(targets.start)
+    controller = outputs
+    if self.decoder_source is not None:
+      controller = self.decoder_source(outputs, frames.generated_demo)
+    forecast = None
+    if self.movement_feedback:
+      controller, forecast = self.guided_output(outputs, inputs.state, frames.movement_profile)
     if self.offline_rl.return_conditioning:
       labels = frames.offline_returns
       distances = head.distance_outputs(
-          outputs, previous, target_blocks, condition=(labels.near, labels.present))
+          controller, previous, target_blocks, condition=(labels.near, labels.present))
     else:
-      distances = head.distance_outputs(outputs, previous, target_blocks)
+      distances = head.distance_outputs(controller, previous, target_blocks)
     distances = jax.tree.map(
         lambda *xs: jnp.stack(xs, axis=1).reshape(unroll, batch).astype(jnp.float32),
         *(output.distance for output in distances))
@@ -289,10 +333,28 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
     loss = jax_utils.add_n(jax.tree.leaves(distances))
     metrics = dict(loss=loss, controller=types.nt_to_nest(distances),
                    action_valid=valid.astype(jnp.float32))
-    if self.awr_head is not None:
+    if belief is not None:
+      metrics['belief'] = belief
+    if isinstance(self.awr_head, multi_awr.Head):
+      prediction = self.awr_head(outputs, action)
+      metrics['awr'] = multi_awr.objective(
+          prediction, frames.offline_returns.full, valid, self.awr_head.moments[...], awr_active)
+    elif self.awr_head is not None:
       loss, metrics['awr'] = hal.awr_objective(
           loss.reshape(-1, skip, batch), valid.reshape(-1, skip, batch),
           self.awr_head(outputs), frames.offline_returns.full, awr_active, batch_axis)
+    if self.movement_loss_weight:
+      auxiliary, metrics['movement'] = movement.objective(
+          self.movement_head, outputs, frames, valid, self.delay, skip, batch_axis, forecast, auxiliary_weight)
+      # Send a separate per-window term to the learner after all action weights.
+      metrics['movement']['objective'] = auxiliary[None, :] * self.movement_loss_weight
+    for key in ('future', 'latent', 'outcome'):
+      predictor = getattr(self, key + '_head')
+      if predictor is not None:
+        auxiliary, metrics[key] = future.objective(
+            predictor, self.network, outputs, frames, valid, self.delay, skip, batch_axis,
+            auxiliary_weight)
+        metrics[key]['objective'] = auxiliary[None, :] * getattr(self, key + '_loss_weight')
     return loss, metrics, final_state
 
   def unroll_with_outputs(
@@ -339,21 +401,36 @@ class Policy(nnx.Module, tp.Generic[ControllerType]):
   ) -> tp.Tuple[SampleOutputs[ControllerType] | tuple[SampleOutputs[ControllerType], ...],
                 RecurrentState]:
     if is_resetting is None:
-      batch_size = state_action.state.stage.shape[0]
+      batch_size = (state_action.state[1].shape[1] if getattr(self.network, 'looped', False)
+                    else state_action.state.stage.shape[0])
       is_resetting = jnp.zeros([batch_size], dtype=jnp.bool_)
 
     if self.frame_skip > 1:
+      start = self.delay - self.frame_skip if getattr(self.network, 'looped', False) else 0
       previous_block = [
-          jax.tree.map(lambda x: x[i], state_action.action) for i in range(self.frame_skip)]
-      output, final_state = self.network.step_with_reset(
-          state_action._replace(action=previous_block), is_resetting, initial_state)
+          jax.tree.map(lambda x: x[start + i], state_action.action) for i in range(self.frame_skip)]
+      inputs = (state_action if getattr(self.network, 'looped', False)
+                else state_action._replace(action=previous_block))
+      output, final_state = self.network.step_with_reset(inputs, is_resetting, initial_state)
+      if self.movement_feedback:
+        output, _ = self.guided_output(
+            output, state_action.state, kwargs.pop('movement_profile', None))
+      if self.decoder_source is not None:
+        source = kwargs.pop('demo_source', None)
+        if source is None:
+          raise ValueError('Select human or generated with demo_source')
+        if isinstance(source, str):
+          source = demo_source.generated(source)
+        output = self.decoder_source(output, source)
       if self.offline_rl.return_conditioning:
         # None explicitly requests the unconditioned policy.
         desired = kwargs.pop('requested_return', self.offline_rl.inference_return)
         present = jnp.full(output.shape[:-1], desired is not None)
         value = jnp.full(output.shape[:-1], 0. if desired is None else desired, jnp.float32)
         kwargs['condition'] = (value, present)
-      return tuple(self.controller_head.sample(rngs, output, previous_block, **kwargs)), final_state
+      keep_features = kwargs.pop('return_features', False)
+      samples = tuple(self.controller_head.sample(rngs, output, previous_block, **kwargs))
+      return ((samples, output) if keep_features else samples), final_state
 
     output, final_state = self.network.step_with_reset(
         state_action, is_resetting, initial_state)
@@ -408,5 +485,18 @@ class PolicyConfig:
   win_probability: bool = False
   win_probability_state: bool = False
   teammate_name_conditioning: bool = False
+  hide_teammate: bool = False
+  interaction_width: int = 0
+  temporal_interactions: bool = False
+  doubles_adapter_width: int = 0
+  awr_trunk_gradient_scale: float = 0.
+  multi_horizon_awr: bool = False
+  movement_loss_weight: float = 0.
+  movement_feedback: bool = False
+  decoder_source: bool = False
+  future_objective: str = ''
+  future_loss_weight: float = 0.
+  latent_loss_weight: float = 0.
+  outcome_loss_weight: float = 0.
   opponent_pooling: opponent_pooling_lib.OpponentPoolingConfig = (
       utils.field(opponent_pooling_lib.OpponentPoolingConfig))

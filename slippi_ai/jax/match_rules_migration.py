@@ -1,4 +1,4 @@
-"""Preserve v21 actor/critic functions while adding clock and ledge inputs."""
+"""Preserve actor/critic functions while adding clock and ledge inputs."""
 
 import copy
 
@@ -10,22 +10,30 @@ from slippi_ai.jax import embed, networks
 
 
 def _features(embedding, path=()):
-  if isinstance(embedding, embed.StructEmbedding):
+  # Timing, status and stored fighter state encode a few raw inputs into a
+  # different number of outputs. Keep each such block at its projected width.
+  if (isinstance(embedding, embed.StructEmbedding)
+      and embedding.size == sum(child.size for _, child in embedding.embedding)):
     return [key for name, child in embedding.embedding
             for key in _features(child, (*path, name))]
   return [(*path, i) for i in range(embedding.size)]
 
 
-def _input_features(config, pooling):
+def _input_features(config, key):
+  pooling = config[key].get('opponent_pooling', {})
+  # Only the actor embeds a chunk of prior actions. The critic sees one frame.
+  policy = config['policy'] if key == 'policy' else {}
   embeddings = networks.Embeddings.init(
       flag_utils.dataclass_from_dict(embed.EmbedConfig, config['embed']),
-      config['max_names'], nnx.Rngs(0))
+      config['max_names'], nnx.Rngs(0),
+      frame_skip=policy.get('frame_skip', 1),
+      teammate_name_conditioning=policy.get('teammate_name_conditioning', False))
   features = _features(embeddings.embed_state_action)
   player = dict(embeddings.embed_game.embedding)['p2']
   if not pooling.get('enabled', False):
     return features, None
   if pooling['mode'] != 'process_set':
-    raise ValueError('Match-rule migration supports the v21 process_set pooling')
+    raise ValueError('Match-rule migration supports process_set pooling')
   retained = [key for key in features if key[:2] not in (('state', 'p2'), ('state', 'p3'))]
   state = [key for key in retained if key[0] == 'state']
   tail = [key for key in retained if key[0] != 'state']
@@ -58,10 +66,9 @@ def migrate(state):
     network_config = (original['network'] if key == 'policy' or not config['separate_network_config']
                       else config['network'])
     if network_config['name'] != 'tx_like' or network_config['embed']['name'] != 'simple':
-      raise ValueError('Match-rule migration requires the v21 simple-embedding tx_like networks')
-    pooling = config.get('opponent_pooling', {})
-    old_features, old_player = _input_features(original, pooling)
-    new_features, new_player = _input_features(result['config'], pooling)
+      raise ValueError('Match-rule migration requires simple-embedding tx_like networks')
+    old_features, old_player = _input_features(original, key)
+    new_features, new_player = _input_features(result['config'], key)
     network = result['state'][key]['network']
     projection = network['_network']['_layers'][0]['_module']
     projection['kernel'] = _expand(projection['kernel'], old_features, new_features)
