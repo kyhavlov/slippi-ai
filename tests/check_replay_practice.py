@@ -10,6 +10,7 @@ from flax import nnx
 from slippi_ai import dolphin
 from slippi_ai.jax import value_function
 from slippi_ai.jax.rl import learner
+from slippi_ai.sim_env.experimental import needles
 from slippi_ai.sim_env.jax_rollout import JaxSimRolloutWorker
 from slippi_ai.sim_env.layout import Layout
 from slippi_ai.sim_env.matchmaking import Matchmaking
@@ -88,12 +89,17 @@ def check(bank):
     inner_batch_size=5,
   )
   teacher = checker.initial_state(batch).teacher
-  start = np.zeros(batch, int)
+  float_rows = np.array([layout.groups[i].name == needles.FLOAT for i in layout.scenario_ids[main]])
+  first_live = np.where(float_rows, needles.FLOAT_PREFIX, 54)
+  float_phases = set()
+  interrupted = np.zeros_like(float_rows)
+  previous_terminal = np.zeros_like(float_rows)
+  exceptions = 0
   phase = set()
   resets = changes = 0
   last = {}
   with worker.run():
-    for step in range(15):
+    for step in range(32 if float_rows.any() else 15):
       trajectories, _ = worker.rollout(length)
       for p, indices in ((1, main), (3, layout.agent_indices['teacher'])):
         observed = trajectories[p]
@@ -128,10 +134,29 @@ def check(bank):
       for i in range(length):
         new = tr.is_resetting[i]
         clock = step * length + i
-        start[new] = clock
+        if clock:
+          # A true match result overrides the replay clock. Only that lane
+          # can start at an unusual phase until its next aligned decision.
+          ended = new & float_rows
+          interrupted |= ended & previous_terminal
+          duration = clock - first_live[ended & ~previous_terminal] - 1
+          assert np.isin(duration, (needles.FLOAT_SHORT, needles.FLOAT_FRAMES)).all(), duration
+        previous_terminal = tr.outcome.terminal[i].copy()
+        first_live[new] = clock + 54 + (-clock % 6)
+        first_live[new & float_rows] = clock + needles.float_prefix(clock, 60, 18, 6)
         phase.update([clock % 6] if new[14:].any() else [])
         resets += int(new[14:].sum())
-        expected = clock - start[14:] >= (54 + (-start[14:]) % 6)
+        expected = clock >= first_live[14:]
+        opening = float_rows & (first_live == clock)
+        if opening.any():
+          if i - 18 in (0, 6):
+            interrupted[opening] = False
+            float_phases.add(i - 18)
+          else:
+            assert interrupted[opening].all(), (clock, i, opening)
+            exceptions += int(opening.sum())
+          assert i >= 18 and i % 6 == 0
+          assert valid[i - 18, opening].all()
         np.testing.assert_array_equal(tr.loss_weights.value[i, 14:] > 0, expected)
         if i >= 18:
           can_act = (tr.states.p0.stocks_left[i, 14:] > 0) | (
@@ -142,7 +167,12 @@ def check(bank):
           )
       print(step, valid.sum(), resets, sorted(phase), flush=True)
     print('tag changes', changes)
-    assert changes > 0 and resets > 100 and len(phase) == 6
+    assert changes > 0 and resets > 100
+    if float_rows.any():
+      print('first float decisions', sorted(float_phases), 'seats after match endings', exceptions)
+      assert float_phases and float_phases <= {0, 6}, float_phases
+    else:
+      assert len(phase) == 6
   print('PASS replay handoff and masked PPO samples')
 
 

@@ -126,6 +126,7 @@ class NonfinitePpoTest(unittest.TestCase):
     final_state = learner.LearnerState(teacher=np.array([1.]), value_function=np.array([2.]))
     agent = SimpleNamespace(
         _config=learner.LearnerConfig(),
+        _scenario_rewards=(),
         _ppo=mock.Mock(return_value=(final_state, metrics)),
         get_state=mock.Mock(return_value={'policy': np.array([np.nan])}),
         live_values=np.full(len(runtime_controls.NAMES), -1.),

@@ -1,5 +1,6 @@
 """JAX RL training loop — single-agent version."""
 
+from concurrent.futures import ThreadPoolExecutor
 import dataclasses
 import copy
 import itertools
@@ -37,7 +38,7 @@ from slippi_ai.jax import saving as jax_saving
 from slippi_ai.jax import train_lib, train_policy
 from slippi_ai.jax import win_probability as win_lib
 from slippi_ai.jax.rl import learner as learner_lib
-from slippi_ai.jax.rl import runtime_controls
+from slippi_ai.jax.rl import character_metrics, runtime_controls
 from slippi_ai.types import Game
 from slippi_ai.sim_env import scenarios as scenario_lib
 from slippi_ai.sim_env.layout import Layout
@@ -57,10 +58,19 @@ class RuntimeConfig:
   log_interval: int = 10   # seconds between logging
   save_interval: int = 300  # seconds between saving to disk
   save_every_policy_updates: int = 0  # retain numbered checkpoints; excludes burnin
-  save_every_value_updates: int = 0  # retain critic warmup checkpoints
+  save_at_policy_updates: list[int] = field(list)  # additional numbered checkpoints
+  save_every_value_updates: int = 0  # periodic, including during policy training
+  character_metrics: bool = False  # Aggregate full-game outcomes and executed policy frames.
+  save_after_value_burnin: bool = False  # retain a snapshot before the first policy update
 
   reset_every_n_steps: tp.Optional[int] = None
   burnin_steps_after_reset: int = 0
+
+  def should_save_policy(self, previous: int, current: int) -> bool:
+    """Count successful policy updates only, including across a resume."""
+    interval = self.save_every_policy_updates
+    return ((interval > 0 and current // interval > previous // interval)
+            or any(previous < step <= current for step in self.save_at_policy_updates))
 
 
 @dataclasses.dataclass
@@ -70,6 +80,7 @@ class ActorConfig:
   async_envs: bool = False
   num_env_steps: int = 0
   inner_batch_size: int = 1
+  sim_window: int = 1
   gpu_inference: bool = True
   use_fake_envs: bool = False
   use_sim_envs: bool = False
@@ -84,8 +95,10 @@ class ActorConfig:
     for spec in scenario_lib.parse(self.scenarios):
       scenarios.append(dataclasses.replace(spec,
           policies=tuple('main' if role == 'opponent' and train_opponent else role for role in spec.policies),
-          max_frames=(spec.max_frames if spec.max_frames is not None else
-                      -1 if infinite_time else self.sim_max_game_frames),
+          # These drills own their live deadlines relative to the recorded handoff.
+          max_frames=(spec.max_frames
+                      if spec.max_frames is not None or spec.type in ('target_switch', 'puff_wake')
+                      else -1 if infinite_time else self.sim_max_game_frames),
           adjudicate_timeouts=(spec.adjudicate_timeouts if spec.adjudicate_timeouts is not None else
                                spec.reward.get('win_reward', reward_config.win_reward) != 0)))
     return Layout.allocate(scenarios, self.num_envs,
@@ -149,6 +162,7 @@ class OpponentConfig:
   other: AgentConfig = field(AgentConfig)
 
   update_interval: tp.Optional[int] = None
+  pool_interval: int = 0  # Accepted policy updates per frozen snapshot, zero disables.
   train: bool = False
 
   def should_update(self, step: int):
@@ -247,6 +261,7 @@ class LearnerManager:
     self._config = config
     self._learner = learner
     self._build_actor = build_actor
+    self.characters = character_metrics.CharacterMetrics(layout) if config.runtime.character_metrics else None
     self._unroll_length = config.actor.rollout_length
     self._port = port
     self._enemy_port = enemy_port
@@ -265,6 +280,9 @@ class LearnerManager:
     # these counters, once per transition and before any PPO minibatch shuffle.
     self._stall_streaks = (np.zeros((batch_size, 4), np.uint32)
                            if config.learner.stalling_grace_frames else None)
+    track_idle = config.learner.reward.respawn_idle_penalty or (
+        layout is not None and any(g.scenario.reward.get('respawn_idle_penalty') for g in layout.groups))
+    self._respawn_idle = reward.native_reward.RespawnIdle(batch_size) if track_idle else None
     self.win_calibration = (win_lib.Calibration(batch_size)
                             if config.learner.win_probability.enabled else None)
     self.return_calibration = None
@@ -299,6 +317,8 @@ class LearnerManager:
       self.actor.reset_env()
       if self._stall_streaks is not None:
         self._stall_streaks.fill(0)
+      if self._respawn_idle is not None:
+        self._respawn_idle.state.fill(0)
       for _ in range(self._burnin_steps_after_reset):
         self.unroll()
 
@@ -314,7 +334,8 @@ class LearnerManager:
     else:
       trajectory = trajectories[self._port]
 
-    if self._learner_dtype != self._agent_dtype:
+    if (self._learner_dtype != self._agent_dtype
+        and getattr(self.actor, 'learner_policy', None) is None):
       trajectory = trajectory._replace(
         initial_state=cast_floats(
           trajectory.initial_state, dtype=self._learner_dtype))
@@ -325,23 +346,21 @@ class LearnerManager:
     """Advance hidden state without training (e.g. for burnin)."""
     trajectory, _ = self._rollout()
     _, self._hidden_state = self._learner.unroll(
-        trajectory, self._hidden_state, stall_streaks=self._stall_streaks)
+        trajectory, self._hidden_state, stall_streaks=self._stall_streaks,
+        respawn_idle=self._respawn_idle)
 
   def step(
       self,
       step: int,
+      submit_stats=None,
   ) -> tuple[list[evaluators.Trajectory], dict]:
     with self.update_profiler:
-      # Note: the parameters returned with to_numpy=False will be invalidated
-      # by jax buffer donation on the next learner update, but we don't need to
-      # make a copy because we use them only for the next rollout.
-      # TODO: we could also avoid the update entirely by sharing the Policy
-      # object and its parameters between the learner and actor.
-      variables = {self._port: self._learner.policy_variables(to_numpy=False)}
-      if (self._config.opponent.should_update(step) and
-          not (self._config.actor.use_sim_envs and self._config.opponent.should_train())):
-        variables[self._enemy_port] = self._learner.policy_variables(to_numpy=False)
-      self.actor.update_variables(variables)
+      if getattr(self.actor, 'learner_policy', None) is None:
+        variables = {self._port: self._learner.policy_variables(to_numpy=False)}
+        if (self._config.opponent.should_update(step) and
+            not (self._config.actor.use_sim_envs and self._config.opponent.should_train())):
+          variables[self._enemy_port] = self._learner.policy_variables(to_numpy=False)
+        self.actor.update_variables(variables)
 
     with self.rollout_profiler:
       trajectories = []
@@ -352,17 +371,24 @@ class LearnerManager:
         actor_metrics.append(timings)
 
       for metrics in actor_metrics:
-        metrics.pop('completed_games', None)
+        completed = metrics.pop('completed_games', ())
+        if self.characters is not None:
+          self.characters.games(completed)
       actor_metrics = utils.map_nt(
           lambda *xs: np.mean(xs), *actor_metrics)
 
+    # Host observations are immutable until the next rollout. Compute
+    # the existing NumPy statistics while the GPU works on this batch.
+    stats = submit_stats(trajectories) if submit_stats is not None else None
     with self.learner_profiler:
-
       # The native main actor was refreshed immediately before collecting
       # every batch above. No learner update occurs during collection.
       self._hidden_state, metrics = self._learner.ppo(
           trajectories, self._hidden_state, step=step,
-          synchronized=self._config.actor.use_sim_envs, stall_streaks=self._stall_streaks)
+          synchronized=self._config.actor.use_sim_envs, stall_streaks=self._stall_streaks,
+          respawn_idle=self._respawn_idle)
+      if self.characters is not None:
+        self.characters.sums += np.asarray(metrics.pop('_character_sums'))
       if self.return_calibration is not None:
         predictions = metrics.pop('_return_predictions')
         rewards = metrics.pop('_return_rewards')
@@ -379,7 +405,10 @@ class LearnerManager:
               prediction, trajectory.outcome, trajectory.is_resetting, valid,
               games=trajectory.states)
 
-    return trajectories, dict(learner=metrics, actor=actor_metrics)
+    report = dict(learner=metrics, actor=actor_metrics)
+    if stats is not None:
+      report.update(stats.result())
+    return trajectories, report
 
 
 class Logger:
@@ -436,12 +465,33 @@ def _dump_nonfinite_update(expt_dir: str, payload: dict, kind='ppo'):
     logging.error('Saved nonfinite %s diagnostics to %s', kind, path)
 
 
+def _validate_pool_restore(previous_interval, interval, checkpoint, *, in_place):
+  if previous_interval == interval:
+    return
+  if (previous_interval > 0 and interval > 0 and
+      checkpoint.get('opponent_pool', {}).get('interval') == previous_interval):
+    logging.info('Keeping existing opponents, changing rotation from %s to %s',
+                 previous_interval, interval)
+    return
+  # An explicit fork from a critic-only warmup has no actor history to migrate.
+  if (not in_place and previous_interval == 0 and interval > 0 and
+      'opponent_pool' not in checkpoint and
+      int(checkpoint['state']['policy_optimizer']['step']) == 0):
+    logging.info('Initializing a new opponent pool from a pre-policy checkpoint')
+    return
+  raise ValueError('Cannot change the opponent pool schedule when resuming a run')
+
+
 def run(config: Config):
   if config.runtime.max_policy_updates is not None and config.runtime.max_policy_updates < 1:
     raise ValueError('runtime.max_policy_updates must be positive')
   if (config.agent.name_allowlist or config.opponent.other.name_allowlist) and not config.actor.use_sim_envs:
     raise ValueError('Dynamic character/name assignment requires native simulator environments')
   sim_layout = None
+  pool = None
+  if config.opponent.pool_interval:
+    from slippi_ai.jax.rl import opponent_pool
+    opponent_pool.validate(config)
   if config.actor.use_sim_envs:
     sim_layout = config.actor.build_layout(config.learner.reward, config.dolphin.infinite_time,
                                             config.opponent.should_train())
@@ -499,7 +549,12 @@ def run(config: Config):
       raise ValueError('Captured-punish curriculum is retired; use archived sources to resume training')
 
     previous_config = config_from_dict(rl_state['rl_config'])
+    _validate_pool_restore(previous_config.opponent.pool_interval,
+                           config.opponent.pool_interval, rl_state,
+                           in_place=restore_from_checkpoint)
 
+    if config.learner.shared_critic != previous_config.learner.shared_critic:
+      raise ValueError('Resuming RL requires the checkpoint critic architecture')
     if config.learner.optimizer != previous_config.learner.optimizer:
       raise ValueError('Resuming RL requires the checkpoint optimizer; start from IL to change it')
 
@@ -577,8 +632,6 @@ def run(config: Config):
       raise ValueError('Win-probability training requires real native simulator outcomes')
     if not policy_win and 'win_head' not in rl_state['state']['value_function']:
       logging.info('Grafting a win-probability head; preserving existing parameters and optimizer state')
-  value_function = train_lib.value_function_from_config(
-      pretraining_config, rngs=nnx.Rngs(0))
   if pretraining_config.value_function.combo_context and sim_layout is None:
     raise ValueError('Combo critic context requires native scenarios')
 
@@ -620,11 +673,31 @@ def run(config: Config):
     length = config.actor.rollout_length
     if length <= policy.delay or length % policy.frame_skip:
       raise ValueError('Frameskip rollout length must be divisible by frame_skip and exceed delay')
+    if getattr(policy.network, 'looped', False) != getattr(teacher.network, 'looped', False):
+      raise ValueError('Actor and teacher must agree on looped observation history')
     if policy.offline_rl.return_conditioning or teacher.offline_rl.return_conditioning:
       raise ValueError('Frameskip RL does not support return-conditioned checkpoints')
 
+  if config.learner.sample_temperature != 1. and policy.frame_skip == 1:
+    raise ValueError('PPO temperature scaling requires an action-chunk policy')
+  if config.learner.forecast_weight and config.actor.rollout_length < policy.delay + policy.frame_skip:
+    raise ValueError('Forecasts require at least one complete action chunk')
+  if config.learner.shared_critic:
+    from slippi_ai.jax.rl.shared_critic import SharedCritic
+    if (config.value_function or config.learner.win_probability.enabled
+        or config.learner.return_calibration or pretraining_config.value_function.combo_context):
+      raise ValueError('Shared critic cannot use a separate critic or its auxiliary heads')
+    value_function = SharedCritic(policy)
+  else:
+    value_function = train_lib.value_function_from_config(
+        pretraining_config, rngs=nnx.Rngs(0))
+
+  if config.runtime.character_metrics and (sim_layout is None or policy.frame_skip == 1):
+    raise ValueError('Character metrics require native action-chunk rollouts')
   learner = learner_lib.Learner(
       config=config.learner,
+      character_modes=(character_metrics.scenario_modes(sim_layout)
+                       if config.runtime.character_metrics else ()),
       teacher=teacher,
       policy=policy,
       value_function=value_function,
@@ -744,7 +817,7 @@ def run(config: Config):
   if config.actor.use_sim_envs:
     if config.opponent.type == OpponentType.CPU:
       raise ValueError('Sim env only supports AI-vs-AI opponents.')
-    if config.actor.async_envs and not any(g.scenario.bank for g in sim_layout.groups):
+    if config.actor.async_envs and not any(g.scenario.scripted_chunks for g in sim_layout.groups):
       if config.actor.num_envs % config.actor.inner_batch_size:
         raise ValueError(
             f'num_envs={config.actor.num_envs} must be divisible by '
@@ -760,9 +833,9 @@ def run(config: Config):
     from slippi_ai.sim_env import jax_rollout
     if len(sim_layout.groups) > 1 and not config.actor.async_envs:
       raise ValueError('Mixed scenarios require actor.async_envs=True')
-    pool = tuple(melee.Character[name.strip().upper()]
-                 for name in config.actor.sim_character_pool.split(','))
-    if not pool:
+    character_pool = tuple(
+        melee.Character[name.strip().upper()] for name in config.actor.sim_character_pool.split(','))
+    if not character_pool:
       raise ValueError('sim_character_pool must not be empty')
     allowed = eval_lib.allowed_characters(rl_state['config'])
     other_config = config.agent if config.opponent.type == OpponentType.SELF else config.opponent.other
@@ -770,10 +843,21 @@ def run(config: Config):
     role_ids = {'main': PORT, 'opponent': ENEMY_PORT, 'teacher': 3}
     owners = sim_layout.agent_indices
     indices = {role_ids[name]: rows for name, rows in owners.items()}
-    if 'teacher' in owners:
+    if config.opponent.pool_interval:
+      frozen = opponent_pool.frozen_rows(sim_layout)
+      pool = opponent_pool.OpponentPool(
+          config.opponent.pool_interval, config.actor.seed, update - 1, rl_state.pop('opponent_pool', None))
+      indices = {PORT: owners['main'], ENEMY_PORT: frozen}
+      agent_kwargs[ENEMY_PORT] = dict(config.agent.get_kwargs(), opponent_pool=pool,
+          state=execution_lib.configure_training(teacher_state, config.controller_nerfs))
+      logging.info('Frozen opponent pool: %d slots × %d seats', opponent_pool.SLOTS,
+                   len(frozen) // opponent_pool.SLOTS)
+    elif 'teacher' in owners:
       agent_kwargs[3] = dict(config.agent.get_kwargs(),
           state=execution_lib.configure_training(teacher_state, config.controller_nerfs))
-    dynamic = (config.agent.name_allowlist or other_config.name_allowlist or
+    # A nameless policy still needs fresh character matchups at resets.
+    unconditioned = getattr(policy.network, 'looped', False) and not rl_state.get('name_map')
+    dynamic = (unconditioned or config.agent.name_allowlist or other_config.name_allowlist or
                any(g.scenario.is_practice for g in sim_layout.groups))
     matchmaking = {} if dynamic else None
     row_names = np.empty(sim_layout.num_players, object)
@@ -781,11 +865,15 @@ def run(config: Config):
     from slippi_ai.sim_env.matchmaking import Matchmaking
     for group in sim_layout.groups:
       spec = group.scenario
-      characters = tuple(melee.Character(c) for c in spec.characters) if spec.characters else pool
+      characters = tuple(melee.Character(c) for c in spec.characters) if spec.characters else character_pool
       if any(c not in sim_env.SUPPORTED_CHARACTERS or (allowed is not None and c not in allowed)
              for c in characters):
         raise ValueError(f'{spec.name}: character pool is outside the simulator or policy domain')
-      if spec.type in scenario_lib.OBJECTIVE_TEAMS and not spec.bank:
+      if spec.type == 'ledge_save':
+        from slippi_ai.sim_env.experimental.ledge_openings import TAGS
+        if not set(TAGS) <= {c.value for c in characters}:
+          raise ValueError('Ledge saves require the full ten-character policy roster')
+      elif spec.type in scenario_lib.OBJECTIVE_TEAMS and not spec.bank:
         required = {'armada_shine': {1, 22}, 'tech_chase': {1, 7, 22}}.get(
             spec.type, {15, *(spec.characters or scenario_lib.CHARACTERS)})
         if not required <= {c.value for c in characters}:
@@ -801,8 +889,9 @@ def run(config: Config):
                              for port, index in enumerate(assignment, 1)}
       configs = [policy_configs[role] for role in spec.policies]
       if dynamic:
-        match = Matchmaking.build(characters, tuple(c.name_allowlist for c in configs),
-                                  tuple(c.name for c in configs))
+        defaults = tuple(['unconditioned'] if unconditioned and c is config.agent else c.name
+                         for c in configs)
+        match = Matchmaking.build(characters, tuple(c.name_allowlist for c in configs), defaults)
         matchmaking[group.name] = match
       for port, role in enumerate(spec.policies):
         start = group.player_start + port * group.num_envs
@@ -813,6 +902,7 @@ def run(config: Config):
     for key, rows in indices.items():
       kwargs = agent_kwargs[key].copy()
       kwargs['name'] = row_names[rows].tolist()
+      kwargs['sample_temperature'] = config.learner.sample_temperature
       rollout_agent_kwargs[key] = kwargs
     logging.info('Scenarios (name, environments): %s; trained players: %d',
                  [(g.name, g.num_envs) for g in sim_layout.groups], len(owners['main']))
@@ -820,16 +910,21 @@ def run(config: Config):
     def build_actor():
       return jax_rollout.JaxSimRolloutWorker(
           agent_kwargs=rollout_agent_kwargs, agent_indices=indices,
+          learner_policy=(learner.policy if (len(indices) == 1 or pool is not None) and config.agent.compile
+                          and config.agent.jax.pack_args and getattr(policy.network, 'looped', False)
+                          else None),
+          learner_port=PORT if pool is not None else None,
           dolphin_kwargs=dolphin_kwargs, layout=sim_layout,
           num_envs=config.actor.num_envs, rollout_length=config.actor.rollout_length,
           use_fake_envs=config.actor.use_fake_envs, async_envs=config.actor.async_envs,
-          inner_batch_size=config.actor.inner_batch_size,
+          inner_batch_size=config.actor.inner_batch_size, sim_window=config.actor.sim_window,
           copy_data=config.learner.ppo.num_batches > 1,
           keep_agent_outputs_on_device=True, seed=config.actor.seed,
           matchmaking=matchmaking,
           scenario_log_dir=os.path.join(expt_dir, 'scenarios'),
           max_game_frames=config.actor.sim_max_game_frames,
-          collect_policy_chunks=policy.frame_skip > 1)
+          collect_policy_chunks=policy.frame_skip > 1,
+          collect_features=config.learner.shared_critic)
 
   learner_manager = LearnerManager(
       config=config,
@@ -892,9 +987,18 @@ def run(config: Config):
     fps = len(trajectories) * frames_per_rollout * sps
     if config.actor.use_sim_envs:
       fps *= metrics['actor']['live_env_fraction']
-    trained_players = (len(indices[PORT]) / config.actor.num_envs
-                       if config.actor.use_sim_envs else
-                       (2 if config.opponent.should_train() else 1))
+    if sim_layout is not None:
+      # Replay lead-ins can have one, two or more learning seats. Weight their
+      # warmup per scenario, independently of the number of frozen seats.
+      live_players = sum(
+          g.num_envs * g.scenario.learning_players
+          * (1 - metrics['actor']['modes'][g.name]['warmup_fraction'])
+          for g in sim_layout.groups)
+      player_fps = len(trajectories) * config.actor.rollout_length * live_players * sps
+    else:
+      player_fps = fps * (2 if config.opponent.should_train() else 1)
+    if pool is not None:
+      metrics['actor']['opponent_pool'] = pool.stats()
     mps = fps / (60 * 60)
 
     timings = dict(
@@ -904,7 +1008,7 @@ def run(config: Config):
         total=step_time,
         sps=sps,
         fps=fps,
-        policy_fps=fps * trained_players,
+        policy_fps=player_fps,
         mps=mps,
         latest_total=step_profiler.last_time,
         latest_rollout=learner_manager.rollout_profiler.last_time,
@@ -917,6 +1021,11 @@ def run(config: Config):
     if 'timing' in metrics['learner']:
       timings['learner'] = metrics['learner'].pop('timing')
 
+    metrics['timings'] = timings
+    return metrics
+
+  def trajectory_stats(trajectories):
+    metrics = {}
     states: Game = utils.map_nt(
         lambda *xs: (np.expand_dims(xs[0], axis=1) if len(xs) == 1
                      else np.stack(xs, axis=1)),
@@ -933,10 +1042,7 @@ def run(config: Config):
     else:
       metrics['ko_diff'] = reward.ko_diff(states) * MINUTES_PER_FRAME
 
-    metrics.update(
-        timings=timings,
-        p0=p0_stats,
-    )
+    metrics['p0'] = p0_stats
     return metrics
 
   logger = Logger()
@@ -981,6 +1087,11 @@ def run(config: Config):
           extras.setdefault('practice_terminal', {})[role] = dict(
               prediction=values['target_mean'] + values['bias'], mae=values['mae'])
 
+    if learner_manager.characters is not None and logger.buffer:
+      by_char = learner_manager.characters.flush()
+      extras['characters'] = by_char
+      with open(os.path.join(expt_dir, 'character_metrics.jsonl'), 'a') as f:
+        f.write(_json_metrics(dict(step=epoch, time=time.time(), characters=by_char)))
     metrics = logger.flush(total_steps, extras=extras)
     if metrics is None:
       return
@@ -1027,6 +1138,8 @@ def run(config: Config):
         rl_config=rl_config_dict,
         runtime_controls=controls.settings,
     )
+    if pool is not None:
+      combined_state['opponent_pool'] = pool.checkpoint()
     pickled_state = pickle.dumps(combined_state)
     paths = [pickle_path]
     if policy_updates is not None:
@@ -1057,6 +1170,7 @@ def run(config: Config):
       int(np.asarray(learner.policy_optimizer.step)) - config.learner.optimizer_burnin_epochs, 0)
   previous_value_updates = int(np.asarray(learner.value_optimizer.step))
   trajectories = ()
+  stats_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='rollout-stats')
   try:
     iterations = itertools.count() if config.runtime.max_step is None else range(config.runtime.max_step)
     for i in iterations:
@@ -1086,7 +1200,8 @@ def run(config: Config):
           logging.info('Value function burnin')
 
         try:
-          trajectories, metrics = learner_manager.step(step)
+          trajectories, metrics = learner_manager.step(
+              step, lambda rows: stats_pool.submit(trajectory_stats, rows))
           rejected_value = metrics['learner'].pop('_rejected_value_update', None)
           if rejected_value is not None:
             _dump_nonfinite_update(expt_dir, dict(rejected_value, config=checkpoint_config,
@@ -1124,12 +1239,16 @@ def run(config: Config):
 
       policy_updates = max(
           record['policy_optimizer_step'] - config.learner.optimizer_burnin_epochs, 0)
-      interval = config.runtime.save_every_policy_updates
+      if pool is not None:
+        pool.advance(policy_updates, learner.policy_variables)
       value_updates = record['value_optimizer_step']
       value_interval = config.runtime.save_every_value_updates
-      if interval > 0 and policy_updates // interval > previous_policy_updates // interval:
+      end_of_burnin = step + 1 == config.learner.value_burnin_epochs
+      periodic_value_save = (
+          value_interval > 0 and value_updates // value_interval > previous_value_updates // value_interval)
+      if config.runtime.should_save_policy(previous_policy_updates, policy_updates):
         save(step + 1, policy_updates)
-      elif value_interval > 0 and value_updates // value_interval > previous_value_updates // value_interval:
+      elif (config.runtime.save_after_value_burnin and end_of_burnin) or periodic_value_save:
         save(step + 1, value_updates=value_updates)
       else:
         maybe_save(step + 1)
@@ -1148,4 +1267,5 @@ def run(config: Config):
         captured_at=time.time()), kind='metrics')
     raise
   finally:
+    stats_pool.shutdown()
     learner_manager.actor.stop()

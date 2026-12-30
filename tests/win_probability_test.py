@@ -12,7 +12,7 @@ from melee.enums import Character
 
 from slippi_ai import data, flag_utils
 from slippi_ai.evaluators import GameOutcome, LossWeights, Trajectory
-from slippi_ai.jax import controller_heads, embed, jax_utils, networks, policies, saving, tf_checkpoint, train_lib, value_function
+from slippi_ai.jax import controller_heads, embed, networks, policies, saving, tf_checkpoint, train_lib, value_function
 from slippi_ai.jax import win_probability as win
 from slippi_ai.jax.agents import DType
 from slippi_ai.jax.rl import learner
@@ -86,14 +86,14 @@ class WinProbabilityTest(unittest.TestCase):
         epoch = agent.jit_ppo_epoch
         calls = []
 
-        def check_epoch(advantages, teacher_logits, batch, targets, train):
+        def check_epoch(advantages, teacher_logits, batch, targets, train, on_policy=False):
           calls.append(train)
           if len(calls) == 1:
             self.assertEqual(targets, ())
           else:
             jax.tree.map(lambda a, b: np.testing.assert_allclose(a, b, atol=2e-6),
                          list(targets), expected)
-          result = epoch(advantages, teacher_logits, batch, targets, train=train)
+          result = epoch(advantages, teacher_logits, batch, targets, train=train, on_policy=on_policy)
           if len(calls) == 1:
             combined = jnp.concatenate(forecasts, axis=1)
             np.testing.assert_allclose(result['_win_predictions'], combined, atol=2e-6)

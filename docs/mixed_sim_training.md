@@ -11,13 +11,9 @@ NUM_ENVS=1280 INNER_BATCH_SIZE=64 MICROBATCH_SIZE=1280 \
 SCENARIOS='[{"type":"1v1","weight":2},{"type":"2v1","source":"2v2"},{"type":"2v2","weight":2,"capture":{"capacity":32,"warmup":128}}]' ./scripts/rl_decomp_demo.sh
 ```
 
-On training-host, use the app's `.venv` and set
-`MSL_ROOT=~/git/melee-sim-light-decomp`. Build the updated native checkout
-with `make python-release`; its API must support three-player team matches and
-`EnvBatch.step_and_reset(step_mask=...)` and `PlayerConfig.start_percent`.
-Starting percents expand match configuration from 48 to 52 bytes; rebuild the
-native library together with its Python bindings. Set `MSL_ROOT` to that checkout, with its extracted game
-data available under `data/`.
+On training-host, use the app's `.venv`. Run `bash scripts/build_msl.sh` from
+the Slippi-AI root with the matching simulator source and extracted game
+data in `.msl-rl`. Set `MSL_ROOT` to select another source checkout.
 
 `--config.actor.scenarios` contains a JSON list or `@path` to a JSON file.
 Each entry has relative **environment** weight. Counts round to whole

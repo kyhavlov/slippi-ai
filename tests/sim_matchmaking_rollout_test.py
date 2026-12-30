@@ -151,6 +151,17 @@ class MatchmakingRolloutTest(unittest.TestCase):
     self.assertAlmostEqual(float(metrics['actor_kl']['max']), float(peak), places=5)
     self.assertAlmostEqual(float(metrics['actor_kl']['mean']), float(peak / flat_valid.sum()), places=5)
 
+    # Sampling stores raw logits. Actor, teacher and learner must all be
+    # scored at the sampling temperature, including a partial final chunk.
+    checker._config.sample_temperature = .75
+    _, cold = checker.ppo_loss(checker.policy, advantage, teacher_logits, spike)
+    expected_peak = checker._compute_kl(
+        jax.tree.map(lambda x: x[index, lane] / .75, peak_logits),
+        jax.tree.map(lambda x: x[index, lane] / .75, actions.logits))
+    self.assertAlmostEqual(float(cold['peak_actor_kl'].max()), float(expected_peak), places=5)
+    self.assertLess(float(jnp.abs(cold['teacher_kl']).max()), 1e-6)
+    checker._config.sample_temperature = 1.
+
     # A deliberately inaccurate denominator makes ordinary PPO clip. The
     # synchronized gradient should still match a perfect replay, including
     # partial chunks and the separate loss against a different teacher.

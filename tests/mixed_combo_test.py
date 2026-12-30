@@ -107,13 +107,15 @@ class MixedComboTest(unittest.TestCase):
     manager._agent_dtype = manager._learner_dtype = jnp.float32
     manager._hidden_state = object()
     manager._stall_streaks = np.zeros((1, 4), np.uint32)
+    manager.characters = None
+    manager._respawn_idle = object()
     manager.win_calibration = None
     manager.return_calibration = None
     manager.update_profiler = utils.Profiler()
     manager.rollout_profiler = utils.Profiler()
     manager.learner_profiler = utils.Profiler()
     main, frozen, variables = object(), object(), object()
-    manager.actor = mock.Mock()
+    manager.actor = mock.Mock(learner_policy=None)
     manager.actor.rollout.return_value = ({1: main, 2: frozen}, {'completed_games': []})
     manager._learner = mock.Mock()
     manager._learner.policy_variables.return_value = variables
@@ -123,7 +125,7 @@ class MixedComboTest(unittest.TestCase):
     manager.actor.update_variables.assert_called_once_with({1: variables})
     manager._learner.ppo.assert_called_once_with(
         [main], manager._hidden_state, step=10, synchronized=True,
-        stall_streaks=manager._stall_streaks)
+        stall_streaks=manager._stall_streaks, respawn_idle=manager._respawn_idle)
 
   def test_mixed_rollout_masks_names_boundaries_and_likelihoods(self):
     config = tiny_config()

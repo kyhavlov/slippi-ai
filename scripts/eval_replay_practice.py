@@ -19,7 +19,6 @@ from slippi_ai.sim_env.observations import TEAM_IDS, validate_checkpoint_observa
 from slippi_ai.sim_env.replay_bank import Bank, RecordedBlock
 from slippi_ai.sim_env.replay_scores import SINGLES, DOUBLES
 from slippi_ai.sim_env.replay_follow import MAX_LIVE
-from slippi_ai.sim_env.replay_runtime import ReplayPractice
 from slippi_ai.sim_env.scenarios import Scenario
 
 
@@ -67,7 +66,7 @@ def assign(characters, allowlist, seed):
   return tags
 
 
-def batch(models, defender, spec, offset, batch_size, count, allowlist, seed):
+def batch(models, defender, spec, offset, batch_size, count, allowlist, seed, sim_window=1):
   n = spec.num_players
   ports = np.arange(batch_size * n).reshape(n, batch_size)
   team = np.array(TEAM_IDS[n])
@@ -112,7 +111,14 @@ def batch(models, defender, spec, offset, batch_size, count, allowlist, seed):
         set(),
       )
 
-    for t in range(ReplayPractice.PREFIX + MAX_LIVE + 1):
+    windows = {}
+    if sim_window > 1:
+      from slippi_ai.sim_env.temporal import ReplayStepper, TemporalSteps
+      for env, actors, _ in jobs.values():
+        if TemporalSteps.supports(env):
+          windows[env] = ReplayStepper(env, [(a, ix) for a, ix, _ in actors], sim_window)
+    prefix = env._scenario.PREFIX
+    for t in range(prefix + MAX_LIVE + 1):
       active = []
       reset = np.full(batch_size, t == 0)
       for label, (env, agents, seen) in jobs.items():
@@ -123,7 +129,7 @@ def batch(models, defender, spec, offset, batch_size, count, allowlist, seed):
           if (
             i in seen
             or event['case'] != reference[i]['id']
-            or event['frames'] != t - ReplayPractice.PREFIX
+            or event['frames'] != t - prefix
           ):
             raise RuntimeError('Replay event out of sync')
           seen.add(i)
@@ -132,19 +138,21 @@ def batch(models, defender, spec, offset, batch_size, count, allowlist, seed):
             yield dict(
               event,
               model=label,
-              game=row['game'],
+              game=row.get('game'),
               stage=row['stage'],
               chars=row['chars'],
               tags=names[ports[:, i]].tolist(),
               offset=row['offset'],
-              human_hit=row['hit'],
+              human_hit=row.get('hit'),
+              **({'level': row['level'], 'motion': row['motion']}
+                 if spec.type == 'puff_wake' else {}),
             )
         if len(seen) == batch_size:
           continue
         active.append((env, agents))
         b = env.game_batch_buffers
         env.write_current_game(b, reset)
-        if t == ReplayPractice.PREFIX:
+        if t == prefix:
           np.testing.assert_array_equal(b.game.p0.character, env._scenario.characters.T.ravel())
           np.testing.assert_array_equal(
             env._observation_frame['frame_id'], [r['fork'] for r in reference]
@@ -165,6 +173,9 @@ def batch(models, defender, spec, offset, batch_size, count, allowlist, seed):
       if not active:
         return
       for env, agents in active:
+        if env in windows:
+          windows[env].step()
+          continue
         actions = [
           a.embed_controller.decode(jax.device_get(a.pop().controller_state)) for a, _, _ in agents
         ]
@@ -179,6 +190,8 @@ def main():
   p.add_argument('--model', action='append', type=Path, required=True)
   p.add_argument('--opponent', type=Path, required=True)
   p.add_argument('--tasks', nargs='+', choices=(*SINGLES, *DOUBLES), default=(*SINGLES, *DOUBLES))
+  p.add_argument('--sim-window', type=int, default=1, choices=range(1, 9),
+                 help='Group committed inputs in live replay intervals with known stop bounds')
   p.add_argument('--batch', type=int, default=256, help='Starts per checkpoint')
   p.add_argument('--limit', type=int, help='Limit starts per format for testing')
   p.add_argument('--seed', type=int, default=325133)
@@ -202,12 +215,17 @@ def main():
       '',
     )
   starts = Bank.list_starts(args.bank)
+  formats = [('replay_1v1', SINGLES), ('replay_2v2', DOUBLES)]
+  if starts and starts[0].get('generated') == 'puff_wake':
+    if 'rest' not in args.tasks:
+      p.error('A generated Puff wake bank only supports the rest task')
+    formats = [('puff_wake', ('rest',))]
   with args.out.open('x', buffering=1) as out:
-    for kind, tasks in [('replay_1v1', SINGLES), ('replay_2v2', DOUBLES)]:
+    for kind, tasks in formats:
       selected = tuple(k for k in tasks if k in args.tasks)
       if not selected:
         continue
-      spec = Scenario(type=kind, bank=str(args.bank), tasks=selected)
+      spec = Scenario(type=kind, bank=str(args.bank), tasks=() if kind == 'puff_wake' else selected)
       n = sum(r['name'] in selected and r['partition'] == 'evaluation' for r in starts)
       n = min(n, args.limit or n)
       if not n:
@@ -223,6 +241,7 @@ def main():
           min(size, n - i),
           allowlist,
           args.seed + i + spec.num_players,
+          args.sim_window,
         ):
           out.write(json.dumps(row) + '\n')
         print(kind, min(n, i + size), '/', n, flush=True)

@@ -17,12 +17,12 @@ from slippi_ai import data, reward as reward_lib, utils
 from slippi_ai.controller_lib import neutral_controller
 from slippi_ai.evaluators import Trajectory
 from slippi_ai.jax import jax_utils, embed, optimizers, rl_lib
-from slippi_ai.jax.experimental import matrix_optimizers
+from slippi_ai.jax.experimental import matrix_optimizers, normuon
 from slippi_ai.jax import value_function as vf_lib
 from slippi_ai.jax import win_probability as win_lib
 from slippi_ai.jax.policies import Policy, UnrollOutputs, ControllerType
-from slippi_ai.jax.rl import runtime_controls
-from slippi_ai.jax.networks import RecurrentState
+from slippi_ai.jax.rl import character_metrics, forecasts, runtime_controls, shared_critic
+from slippi_ai.jax.networks import RecurrentState, enable_batched_lstm_gradients
 from slippi_ai.jax.agents import DType
 
 Array = jax.Array
@@ -57,6 +57,9 @@ class LearnerConfig:
   reverse_kl_teacher_weight: float = 0
   entropy_weight: float = 0
   value_cost: float = 0.5
+  shared_critic: bool = False
+  forecast_weight: float = 0.
+  sample_temperature: float = 1.
   reward_halflife: float = 4  # measured in seconds
   stalling_grace_frames: int = 0  # Consecutive live transitions, across PPO rollouts.
   return_calibration: bool = False
@@ -67,8 +70,10 @@ class LearnerConfig:
   win_probability: win_lib.Config = field(win_lib.Config)
   ppo: PPOConfig = field(PPOConfig)
   fused: bool = False
+  batched_lstm_gradients: bool = False
 
   optimizer_burnin_epochs: int = 1
+  policy_warmup_updates: int = 0  # Linear ramp after any zero-LR optimizer burn-in.
   value_burnin_epochs: int = 1
 
   # 0 means no microbatching
@@ -84,6 +89,8 @@ class LearnerConfig:
   value_loss_scale: tp.Optional[float] = None
 
   def __post_init__(self):
+    if type(self.policy_warmup_updates) is not int or self.policy_warmup_updates < 0:
+      raise ValueError('policy_warmup_updates must be a nonnegative integer')
     if type(self.stalling_grace_frames) is not int or not 0 <= self.stalling_grace_frames <= 0xffffffff:
       raise ValueError('Invalid stalling grace period')
     for character, multiplier in self.character_kl_multipliers.items():
@@ -91,8 +98,12 @@ class LearnerConfig:
           or melee.Character[character.upper()].value >= embed.embed_char.size
           or not np.isfinite(multiplier) or multiplier < 0):
         raise ValueError('Character KL multipliers require known characters and finite nonnegative values')
-    if self.optimizer not in ('adam', 'muon'):
-      raise ValueError('optimizer must be adam or muon')
+    if not 0 < self.sample_temperature < float('inf'):
+      raise ValueError('sample_temperature must be finite and positive')
+    if not 0 <= self.forecast_weight < float('inf'):
+      raise ValueError('forecast_weight must be finite and nonnegative')
+    if self.optimizer not in ('adam', 'muon', 'normuon'):
+      raise ValueError('optimizer must be adam, muon or normuon')
     if not 0 <= self.adam_beta1 < 1:
       raise ValueError('adam_beta1 must be in [0, 1)')
     if self.damage_final_ratio is None:
@@ -190,7 +201,8 @@ def get_delayed_frames(trajectory: Trajectory) -> data.Frames:
   return data.Frames(state_action, trajectory.is_resetting, trajectory.rewards)
 
 
-def unroll_action_chunks(policy, trajectory, initial_state, length):
+def unroll_action_chunks(policy, trajectory, initial_state, length, *, return_features=False,
+                         advance_all=False):
   """Score the actor's chunks at observation rows 0, S, 2S and so on.
 
   In the delayed action array, row t+1 ends the first transition of the
@@ -199,42 +211,67 @@ def unroll_action_chunks(policy, trajectory, initial_state, length):
   """
   skip = policy.frame_skip
   context = trajectory.policy_chunks
-  if not context or length % skip:
-    raise ValueError('Chunk scoring requires complete actor decision records')
-  decisions = length // skip
-  observe = slice(0, length, skip)
-  frames = get_delayed_frames(trajectory)
-  state_action = frames.state_action
-  targets = jax.tree.map(lambda x: x[1:length + 1], state_action.action)
+  if not context:
+    raise ValueError('Chunk scoring requires actor decision records')
+  decisions = (length + skip - 1) // skip
+  padded = decisions * skip
+  state_action = get_delayed_frames(trajectory).state_action
+  # The last decision may straddle the rollout boundary (19/4). Its
+  # remaining commands are in delayed_actions. Only score executed rows.
+  full = jax.tree.map(lambda x: x[1:padded + 1], state_action.action)
+  targets = jax.tree.map(lambda x: x[:length], full)
   previous = [jax.tree.map(lambda x: x[:decisions, :, i], context.previous_actions)
-              for i in range(skip)]
-  target_blocks = [jax.tree.map(lambda x: x[i::skip], targets) for i in range(skip)]
-  inputs = data.StateAction(
-      state=jax.tree.map(lambda x: x[observe], state_action.state),
-      action=previous, name=state_action.name[observe],
-      teammate_name=jax.tree.map(lambda x: x[observe], state_action.teammate_name))
-  features, final_state = policy.network.unroll(
-      inputs, context.is_resetting[:decisions], initial_state)
+              for i in range(-skip, 0)]
+  target_blocks = [jax.tree.map(lambda x: x[i::skip], full) for i in range(skip)]
+  if getattr(policy.network, 'looped', False):
+    if not context.prefix or policy.movement_feedback or policy.decoder_source is not None:
+      raise ValueError('Looped PPO requires observation history and an unconditioned actor')
+    features, final_state = policy.network.rollout_features(
+        state_action.state, context, decisions, initial_state, advance_all=advance_all)
+  else:
+    observe = slice(0, length, skip)
+    inputs = data.StateAction(
+        state=jax.tree.map(lambda x: x[observe], state_action.state),
+        action=previous, name=state_action.name[observe],
+        teammate_name=jax.tree.map(lambda x: x[observe], state_action.teammate_name))
+    features, final_state = policy.network.unroll(
+        inputs, context.is_resetting[:decisions], initial_state)
   distances = policy.controller_head.distance_outputs(features, previous, target_blocks)
   logits = jax.tree.map(
-      lambda *x: jnp.stack(x, axis=1).reshape(length, *x[0].shape[1:]),
+      lambda *x: jnp.stack(x, axis=1).reshape(padded, *x[0].shape[1:])[:length],
       *(output.logits for output in distances))
+  if return_features:
+    return logits, targets, final_state, features
   return logits, targets, final_state
 
 
+def _chunk_rows(x, skip, fill=0):
+  extra = -x.shape[0] % skip
+  if extra:
+    x = jnp.pad(x, ((0, extra), (0, 0)), constant_values=fill)
+  return x.reshape(-1, skip, x.shape[1])
+
+
 def chunk_policy_weights(trajectory, delay, skip):
-  """Find the executed prefix of each action chunk and its loss weight."""
+  """Find the contiguous live interval of each action chunk and its weight."""
   counts = jnp.cumsum(trajectory.is_resetting, axis=0, dtype=jnp.int32)
-  ends = counts[delay + 1:].reshape(-1, skip, counts.shape[1])
+  ends = _chunk_rows(counts[delay + 1:], skip, fill=-1)
   starts = counts[:counts.shape[0] - delay - 1:skip]
   eligible = ends == starts[:, None]
   weight = None
   if trajectory.loss_weights:
-    weight = trajectory.loss_weights.policy[delay:-1].reshape(eligible.shape)
+    weight = _chunk_rows(trajectory.loss_weights.policy[delay:-1], skip)
     eligible &= weight > 0
-  # When an episode ends mid-chunk, score the consumed prefix. If control
-  # returns inside the same chunk after an ineligible slot, drop the chunk.
-  prefix = jnp.cumprod(eligible, axis=1, dtype=jnp.int32).astype(jnp.bool_)
+  # Only a teacher-forced opening may precede the first sampled slot.
+  # Continue to reject gaps, resets and arbitrarily masked prefixes.
+  context = trajectory.policy_chunks
+  opening = False
+  if context and not isinstance(context.scripted, tuple):
+    forced = _chunk_rows(context.scripted[:len(counts) - delay - 1], skip)
+    opening = jnp.cumprod(forced, axis=1, dtype=jnp.int32).astype(jnp.bool_)
+    eligible &= ~forced
+  prefix = jnp.cumprod(eligible | opening, axis=1, dtype=jnp.int32).astype(jnp.bool_)
+  prefix &= eligible
   valid = prefix & ~jnp.any(eligible & ~prefix, axis=1, keepdims=True)
   if weight is not None:
     weight = jnp.where(valid, weight, 0.).sum(axis=1)
@@ -247,7 +284,8 @@ def update_rewards(
     reward_config: reward_lib.RewardConfig,
     scenario_rewards: tp.Sequence[dict] = (),
     combo_scenarios: tp.Sequence[bool] = (),
-    *, stalling_grace_frames: int = 0, stall_streaks=None,
+    *, stalling_grace_frames: int = 0, stall_streaks=None, smash_stats=None,
+    respawn_idle=None,
 ) -> Trajectory:
   frames = (trajectory.reward_data if isinstance(trajectory.reward_data, np.ndarray) else
             reward_lib.reward_frames(trajectory.states, trajectory.is_resetting))
@@ -261,11 +299,14 @@ def update_rewards(
     baseline_configs = [{} if combo else overrides
                         for combo, overrides in zip(combo_scenarios, scenario_rewards)]
   outcome = trajectory.outcome
-  rollout = {}
+  rollout = dict(smash_stats=smash_stats, respawn_idle=respawn_idle)
   if stalling_grace_frames:
     rollout.update(stalling_grace_frames=stalling_grace_frames, stall_streaks=stall_streaks)
-  if trajectory.loss_weights and (stalling_grace_frames or reward_config.coordination_per_second
-                                  or any(r.get('coordination_per_second') for r in scenario_rewards)):
+  live_terms = ('coordination_per_second', 'peach_downsmash_penalty', 'marth_fsmash_penalty',
+                'needle_support_bonus', 'respawn_idle_penalty')
+  if trajectory.loss_weights and (stalling_grace_frames
+      or any(getattr(reward_config, k) for k in live_terms)
+      or any(r.get(k) for r in scenario_rewards for k in live_terms)):
     # Transition t -> t+1 first belongs to the policy at the live handoff.
     rollout['live_weights'] = trajectory.loss_weights.value[:-1]
   result = reward_lib.native_reward.compute(
@@ -280,8 +321,28 @@ def update_rewards(
   else:
     rewards, ordinary = result
     combo_rewards = rewards - ordinary
+  if isinstance(trajectory.practice_credit, np.ndarray):
+    # The native doubles reward prices each team stock at half the configured
+    # stock scale. Only touch frames with an individual practice bonus.
+    t, seat = np.nonzero(trajectory.practice_credit)
+    if len(t):
+      prices = []
+      for overrides in scenario_rewards or ({},):
+        scale = overrides.get('doubles_scale', reward_config.doubles_scale)
+        stock = overrides.get('stock_scale', reward_config.stock_scale)
+        prices.append(.5 * stock * (1. if scale is None else scale))
+      price = (np.asarray(prices, np.float32)[scenario_ids[t, seat]]
+               if scenario_rewards else prices[0])
+      rewards[t, seat] += trajectory.practice_credit[t, seat] * price
+  if trajectory.policy_chunks and trajectory.policy_chunks.device_states:
+    # Keep the host observations available to rollout statistics. The
+    # learner can use the same device inputs as the actor.
+    trajectory = trajectory._replace(
+        states=trajectory.policy_chunks.device_states,
+        policy_chunks=trajectory.policy_chunks._replace(device_states=()))
   # The packed C input is host-only; retain just the scalar rewards for JAX.
-  return trajectory._replace(rewards=rewards, reward_data=(), combo_rewards=combo_rewards)
+  return trajectory._replace(rewards=rewards, reward_data=(), combo_rewards=combo_rewards,
+                             practice_credit=())
 
 
 def valid_policy_step_mask(is_resetting: Array, delay: int) -> Array:
@@ -329,13 +390,23 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       value_function: vf_lib.ValueFunction,
       scenario_rewards: tp.Sequence[dict] = (),
       combo_scenarios: tp.Sequence[bool] = (),
+      character_modes: tuple[int, ...] = (),
   ) -> None:
     self._config = config
     self._scenario_rewards = tuple(scenario_rewards)
     self._combo_scenarios = tuple(combo_scenarios)
+    self._character_modes = character_modes
     self.policy = policy
     self.teacher = teacher
     self.value_function = value_function
+    if config.forecast_weight and (
+        not getattr(policy.network, 'looped', False)
+        or (policy.delay, policy.frame_skip) != (19, 4)
+        or any(getattr(policy, name + '_head') is None for name in ('movement', 'latent', 'outcome'))
+        or not config.ppo.exact_first_update or config.ppo.num_epochs != 1):
+      raise ValueError('Forecasts require V92-style 19/4 heads and a single exact PPO epoch')
+    if config.batched_lstm_gradients:
+      enable_batched_lstm_gradients(self.policy, self.value_function)
     self._policy_win = config.win_probability.enabled and config.win_probability.source == 'policy'
     if self._policy_win and policy.frame_skip > 1:
       raise ValueError('Frameskip PPO requires a separate win predictor')
@@ -358,10 +429,15 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
                  functools.partial(optax.adam, b1=config.adam_beta1))
     self.policy_schedule = warmup_schedule(
         config.optimizer_burnin_epochs, config.learning_rate)
+    if config.optimizer == 'normuon':
+      # Same hidden matrices and 3x multiplier as IL, without weight decay.
+      # current_learning_rate handles burn-in, ramp and live overrides for
+      # both partitions. The independently trained critic stays on Adam.
+      policy_tx = normuon.split(optimizer(1.), 1., 0.)
+    else:
+      policy_tx = optimizer(warmup_schedule(config.optimizer_burnin_epochs, 1.))
     self.policy_optimizer = nnx.Optimizer(
-        policy, optimizers.with_learning_rate(
-            optimizer(warmup_schedule(config.optimizer_burnin_epochs, 1.)),
-            config.learning_rate), wrt=nnx.Param)
+        policy, optimizers.with_learning_rate(policy_tx, config.learning_rate), wrt=nnx.Param)
     self.value_optimizer = nnx.Optimizer(
         value_function, optimizers.with_learning_rate(optimizer(1.),
             config.learning_rate if config.value_learning_rate is None
@@ -489,8 +565,10 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       # Carry the teacher through all observations, including the last D
       # physical rows whose actions are still in the delay queue.
       length = trajectory.is_resetting.shape[0] - 1
+      if getattr(teacher.network, 'looped', False):
+        length -= teacher.delay
       logits, actions, final_state = unroll_action_chunks(
-          teacher, trajectory, initial_state, length)
+          teacher, trajectory, initial_state, length, advance_all=True)
       return -self._get_log_prob(logits, actions), logits, final_state
 
     teacher_frames = get_delayed_frames(trajectory)
@@ -505,6 +583,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       initial_state: RecurrentState,
       discount: Array,
   ) -> tuple[jax_utils.Loss, Metrics, RecurrentState, Advantage]:
+    if self._config.shared_critic:
+      return value_function.loss(trajectory, discount)
     value_frames = get_frames(trajectory)
     if trajectory.policy_chunks:
       # The reset transition discards the requested action.
@@ -561,9 +641,10 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       self,
       trajectory: Trajectory,
       initial_state: LearnerState,
-      *, stall_streaks=None,
+      *, stall_streaks=None, respawn_idle=None,
   ):
-    trajectory = jax.device_put(self.prepare_rewards(trajectory, stall_streaks))
+    trajectory = jax.device_put(self.prepare_rewards(
+        trajectory, stall_streaks, respawn_idle=respawn_idle))
     _, teacher_state = self.unroll_teacher(trajectory, initial_state.teacher)
     metrics, vf_state, _ = self.unroll_vf(
         trajectory, initial_state.value_function,
@@ -598,11 +679,18 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     remove_last = lambda t: t[:t.shape[0] - delay] if delay > 0 else t
 
     # Advantages from [0, U]: take [D, U] -> U-D steps.
-    advantages = jax.lax.stop_gradient(advantages[delay::skip])
+    if self._config.shared_critic:
+      labels = jax.lax.stop_gradient(advantages)
+      advantages, critic_targets = labels[..., 0], labels[..., 1]
+    elif trajectory.policy_chunks and not isinstance(trajectory.policy_chunks.scripted, tuple):
+      first = shared_critic.action_rows(trajectory, delay, skip)
+      advantages = jax.lax.stop_gradient(advantages[first, jnp.arange(advantages.shape[1])])
+    else:
+      advantages = jax.lax.stop_gradient(advantages[delay::skip])
 
-    # Teacher logits: [D, U+D] -> truncate last D -> [D, U].
-    # Note: no stop_gradient needed since teacher has no trainable variables.
-    teacher_logits = utils.map_nt(remove_last, teacher_logits)
+    # A looped teacher already emits only the executed interval.
+    length = trajectory.rewards.shape[0] - delay
+    teacher_logits = utils.map_nt(lambda x: x[:length], teacher_logits)
 
     # Actor (old policy) logits and log probs for steps [D+1, U+1].
     actor_outputs = utils.map_single_structure(
@@ -612,23 +700,26 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     initial_state = jax_utils.cast_floats_to_dtype(
         trajectory.initial_state, policy_dtype)
     compute_win_targets = self._policy_win and not win_targets
-    length = trajectory.rewards.shape[0] - delay
     if skip > 1:
-      new_logits, actions, _ = unroll_action_chunks(policy, trajectory, initial_state, length)
+      new_logits, actions, _, features = unroll_action_chunks(
+          policy, trajectory, initial_state, length, return_features=True)
       # The actor and teacher logits store conditional distributions along
       # the same sampled autoregressive prefix. Reduce these in FP32.
+      # Sampling applies temperature in FP32 but returns raw logits.
+      # Replay all three distributions at that same temperature.
+      temperature = self._config.sample_temperature
       new_logits, actor_logits, teacher_logits = jax.tree.map(
-          lambda x: x.astype(jnp.float32), (new_logits, actor_logits, teacher_logits))
+          lambda x: x.astype(jnp.float32) / temperature, (new_logits, actor_logits, teacher_logits))
       slots, weight = chunk_policy_weights(trajectory, delay, skip)
-      valid = slots[:, 0]
-      consumed = slots.reshape(length, -1)
+      valid = slots.any(axis=1)
+      consumed = slots.reshape(-1, slots.shape[-1])[:length]
       actor_logits = jax.tree.map(
           lambda logits: jax_utils.where(consumed, logits, jnp.zeros((), logits.dtype)),
           actor_logits)
       new_log_probs = self._get_log_prob(new_logits, actions)
 
       def sum_slots(x):
-        return jnp.where(slots, x.reshape(slots.shape), 0.).sum(axis=1)
+        return jnp.where(slots, _chunk_rows(x, skip), 0.).sum(axis=1)
     else:
       # Policy frames: states [0, U-D+1], actions [D, U+1].
       policy_frames = data.Frames(
@@ -668,12 +759,12 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     reverse_teacher_kl = self._compute_kl(teacher_logits, new_logits)
     entropy = self._compute_entropy(new_logits)
 
-    # The six actions are one decision. Clip the joint likelihood ratio once.
+    # The actions in a block are one decision. Clip the joint likelihood ratio once.
     # Invalid actions are masked before exp to avoid 0*inf gradients.
     log_rhos = jnp.where(valid, sum_slots(new_log_probs - actor_log_probs), 0)
     if skip > 1:
       # Preserve the single-frame peak before reducing the block for PPO.
-      peak_actor_kl = jnp.where(slots, actor_kl.reshape(slots.shape), 0.).max(axis=1)
+      peak_actor_kl = jnp.where(slots, _chunk_rows(actor_kl, skip), 0.).max(axis=1)
       # Keep KL, entropy and loss in per-frame units for existing settings.
       teacher_kl, actor_kl, reverse_teacher_kl, entropy = (
           sum_slots(x) / skip for x in (teacher_kl, actor_kl, reverse_teacher_kl, entropy))
@@ -704,6 +795,12 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         - self._config.entropy_weight * entropy
     )
 
+    if self._config.shared_critic:
+      # The head has its own optimizer. Only the actor trunk receives
+      # this loss, at the same gradient scale used during imitation.
+      prediction = self.value_function.head.predict(features)[..., -1]
+      loss += self._config.value_cost * jnp.square(prediction - critic_targets)
+
     metrics = dict(
         total_loss=loss,
         ppo_objective=ppo_objective,
@@ -716,6 +813,9 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     if weight is not None:
       loss *= weight
     metrics = jax.tree.map(lambda x: jnp.where(valid, x, 0), metrics)
+    if on_policy and self._config.forecast_weight:
+      auxiliary, metrics['forecast'] = forecasts.loss(policy, trajectory, features, slots)
+      loss += self._config.forecast_weight * auxiliary
     metrics['valid_fraction'] = valid.astype(jnp.float32)
     if skip > 1:
       metrics['peak_actor_kl'] = peak_actor_kl
@@ -793,6 +893,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     learning_rate = self.current_learning_rate()
     if self._config.policy_dtype is not DType.FP16:
       self.policy_optimizer.update(self.policy, grads, learning_rate=learning_rate)
+      if self._config.forecast_weight:
+        self.policy.latent_head.update(self.policy.network.interactions)
       return dict(learning_rate=learning_rate)
 
     # Reuse the existing FP32 norms: any NaN/Inf gradient makes their max nonfinite.
@@ -802,6 +904,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     old_policy = jax.tree.map(lambda x: x, nnx.state(self.policy))
     old_optimizer = jax.tree.map(lambda x: x, nnx.state(self.policy_optimizer))
     self.policy_optimizer.update(self.policy, grads, learning_rate=learning_rate)
+    if self._config.forecast_weight:
+      self.policy.latent_head.update(self.policy.network.interactions)
     select = lambda new, old: jnp.where(finite, new, old)
     nnx.update(self.policy, jax.tree.map(select, nnx.state(self.policy), old_policy))
     nnx.update(self.policy_optimizer,
@@ -900,7 +1004,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       kl_weight = 1. if weight is None else weight
       used_fraction = slots.mean(axis=1)
       kl_count = jnp.sum(kl_weight * used_fraction)
-      valid_weight = kl_weight * slots[:, 0]
+      valid_weight = kl_weight * slots.any(axis=1)
       valid_count = jnp.sum(valid_weight)
       clip_count = jnp.sum(valid_weight * metrics.pop('clipped'))
       squared_error = jnp.sum(valid_weight * metrics.pop('log_ratio_squared'))
@@ -911,6 +1015,14 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       metrics['chunk_log_ratio_rms'] = jnp.sqrt(
           squared_error / jnp.where(valid_count > 0, valid_count, 1.))
       metrics['consumed_slot_fraction'] = used_fraction.mean()
+      if self._character_modes and not train:
+        skip = self.policy.frame_skip
+        stop = slots.shape[0] * skip
+        metrics['_character_sums'] = character_metrics.policy_sums(
+            self._character_modes, batched_trajectories.scenario_id[:stop:skip],
+            batched_trajectories.states.p0.character[:stop:skip],
+            batched_trajectories.states.p0.stocks_left[:stop:skip], slots,
+            metrics['teacher_kl'], metrics['entropy'])
       for key in ('teacher_kl', 'reverse_teacher_kl', 'entropy'):
         metrics[key] = jnp.sum(metrics[key] * kl_weight) / jnp.where(kl_count > 0, kl_count, 1.)
       max_actor_kl = jnp.max(metrics.pop('peak_actor_kl'))
@@ -1053,6 +1165,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     # Final eval epoch (no gradient update) to measure post-update KL.
     start = time.perf_counter()
     final_metrics = ppo_epoch(advantages, teacher_logits, trajectories, win_targets, train=False)
+    character_sums = final_metrics.pop('_character_sums', None)
     per_epoch_metrics.append(final_metrics)
     timings['ppo_eval'] = time.perf_counter() - start
 
@@ -1061,6 +1174,8 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
         post_update=final_metrics,
         value=value_metrics,
     )
+    if character_sums is not None:
+      metrics['_character_sums'] = character_sums
     if self._config.policy_dtype is DType.FP16 and num_epochs:
       # Device references only; copied to the host only after a rejected update.
       metrics['_ppo_inputs'] = dict(advantages=advantages, teacher_logits=teacher_logits,
@@ -1088,7 +1203,7 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       jit: bool = True,
       *,
       synchronized: bool = False,
-      stall_streaks=None,
+      stall_streaks=None, respawn_idle=None,
   ) -> tp.Tuple[LearnerState, dict]:
     """Multi-epoch PPO update.
 
@@ -1109,7 +1224,14 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     # teacher, value, policy-gradient, and post-update evaluation passes.
     reward_config = self.get_reward_config()
     discount = self.current_discount()
-    trajectories = [self.prepare_rewards(t, stall_streaks) for t in trajectories]
+    # Count the acting learner only, before reward packets leave the host.
+    moves = ('peach_downsmash', 'marth_fsmash')
+    track = any(getattr(reward_config, m + '_penalty') or
+                any(r.get(m + '_penalty') for r in self._scenario_rewards) for m in moves)
+    smash = reward_lib.native_reward.SmashCounters() if track else None
+    if respawn_idle is not None:
+      respawn_idle.clear_counts()
+    trajectories = [self.prepare_rewards(t, stall_streaks, smash, respawn_idle) for t in trajectories]
     trajectories = [jax.device_put(t) for t in trajectories]
 
     if step < self._config.value_burnin_epochs:
@@ -1126,6 +1248,14 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
       final_state, metrics = self._ppo(
           trajectories, initial_state, num_epochs, jit=jit)
 
+    if respawn_idle is not None:
+      metrics['respawn_idle'] = dict(
+          occurrences=respawn_idle.occurrences, frames=respawn_idle.frames, cost=respawn_idle.cost)
+    if smash is not None:
+      metrics['smashes'] = {
+          move: dict(frames=row.frames, entries=row.entries, clanks=row.refunds,
+                     cost=row.cost, uses_per_minute=row.entries * 3600 / max(1, row.frames))
+          for move, row in zip(moves, smash)}
     metrics['damage_ratio'] = reward_config.damage_ratio
     metrics['reward_weights'] = {name: getattr(reward_config, name) or 0.
                                 for name in runtime_controls.REWARD_NAMES}
@@ -1202,7 +1332,13 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     override = self.live_values[runtime_controls.NAMES.index(name)]
     rate = jnp.where(override >= 0, override, initial)
     if not value:
-      rate = jnp.where(self.policy_optimizer.step[...] < config.optimizer_burnin_epochs, 0., rate)
+      # Only accepted actor steps advance the ramp, including across resumes.
+      step = self.policy_optimizer.step[...]
+      if config.policy_warmup_updates:
+        # NNX counts in uint32, so subtract only after casting.
+        update = step.astype(jnp.int32) - config.optimizer_burnin_epochs + 1
+        rate *= jnp.clip(update / config.policy_warmup_updates, 0., 1.)
+      rate = jnp.where(step < config.optimizer_burnin_epochs, 0., rate)
     return rate
 
   def current_kl_weight(self):
@@ -1216,10 +1352,11 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     discount = jnp.where(half == 0, 1., .5 ** (1 / (60 * jnp.maximum(half, 1e-6))))
     return jnp.where(half >= 0, discount, self.discount)
 
-  def prepare_rewards(self, trajectory, stall_streaks=None):
+  def prepare_rewards(self, trajectory, stall_streaks=None, smash_stats=None, respawn_idle=None):
     return update_rewards(trajectory, self.get_reward_config(), self._scenario_rewards,
         self._combo_scenarios if getattr(self.value_function, 'combo_context', False) else (),
-        stalling_grace_frames=self._config.stalling_grace_frames, stall_streaks=stall_streaks)
+        stalling_grace_frames=self._config.stalling_grace_frames, stall_streaks=stall_streaks,
+        smash_stats=smash_stats, respawn_idle=respawn_idle)
 
   def get_reward_config(self) -> reward_lib.RewardConfig:
     config = self._config
@@ -1260,7 +1397,11 @@ class Learner(nnx.Module, tp.Generic[ControllerType]):
     if restore_optimizers and 'lr_frames' in state_dict:
       raise ValueError('Frame-based LR decay is retired; use archived sources to resume training')
     if not restore_optimizers:
-      state_dict = {key: state_dict[key] for key in ('policy', 'value_function')}
+      # A policy-only teacher leaves the new critic at its initial weights.
+      weights = dict(policy=state_dict['policy'])
+      if 'value_function' in state_dict and not self._config.shared_critic:
+        weights['value_function'] = state_dict['value_function']
+      state_dict = weights
     if 'live_values' in state_dict:
       values = state_dict['live_values']
       if values.shape[0] < len(runtime_controls.NAMES):

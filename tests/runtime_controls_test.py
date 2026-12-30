@@ -14,6 +14,7 @@ from slippi_ai.jax import controller_heads, embed, jax_utils, networks, policies
 from slippi_ai.jax.rl import learner, runtime_controls
 from slippi_ai.jax import optimizers
 from slippi_ai.jax.agents import DType
+from slippi_ai.jax.experimental import matrix_optimizers
 
 
 class ControlsTest(unittest.TestCase):
@@ -181,7 +182,7 @@ class LiveLearningRateTest(unittest.TestCase):
   def test_default_updates_and_state_match_original_optimizers(self):
     params = {'matrix': jnp.arange(6, dtype=jnp.float32).reshape(2, 3),
               'bias': jnp.ones(3)}
-    for factory in (optax.adam, optimizers.muon):
+    for factory in (optax.adam, matrix_optimizers.rl_muon):
       for burnin in (None, 0, 2):
         schedule = .001 if burnin is None else learner.warmup_schedule(burnin, .001)
         unit = 1. if burnin is None else learner.warmup_schedule(burnin, 1.)
@@ -196,7 +197,7 @@ class LiveLearningRateTest(unittest.TestCase):
           jax.tree.map(np.testing.assert_array_equal, old_updates, new_updates)
 
   def test_live_rates_preserve_moments_burnin_and_jit_cache(self):
-    for factory, name in ((optax.adam, 'adam'), (optimizers.muon, 'muon')):
+    for factory, name in ((optax.adam, 'adam'), (matrix_optimizers.rl_muon, 'muon')):
       for dtype in (DType.FP16, DType.FP32):
         agent = self.make_agent(base=0., optimizer=name, dtype=dtype)
         references = [nnx.clone(agent.policy), nnx.clone(agent.value_function)]

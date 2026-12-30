@@ -69,14 +69,12 @@ the local development environment.
 ssh training-host
 cd /mnt/nvme-data/slippi-ai
 source .venv/bin/activate
-export PYTHONPATH=.:$HOME/git/melee-sim-light-decomp
-export MSL_DATA_DIR=$HOME/git/melee-sim-light-decomp/data
-export MSL_CORE_LIBRARY=$HOME/git/melee-sim-light-decomp/build/melee_core/python-release/libmelee_core.so
+source scripts/msl_env.sh
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 export TF_NUM_INTRAOP_THREADS=1 TF_NUM_INTEROP_THREADS=1 OMP_NUM_THREADS=1
 
 python scripts/with_discord_priority.py -- \
-  make -C "$HOME/git/melee-sim-light-decomp" -j24 python-release PY="$VIRTUAL_ENV/bin/python"
+  bash scripts/build_msl.sh
 python scripts/with_discord_priority.py -- \
   python scripts/convert_tf_checkpoint_to_jax.py \
   models/imitation_v17_2000k.pkl models/jax/imitation_v17_2000k.pkl

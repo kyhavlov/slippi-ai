@@ -17,6 +17,19 @@ from slippi_ai.jax.rl import learner, run_lib
 
 
 class JaxRlLearnerTest(unittest.TestCase):
+  def test_numbered_policy_saves(self):
+    config = run_lib.config_from_dict({'runtime': {
+        'save_at_policy_updates': [1000, 2000], 'save_every_policy_updates': 5000}})
+    save = config.runtime.should_save_policy
+    self.assertEqual([n for n in range(1, 15001) if save(n - 1, n)],
+                     [1000, 2000, 5000, 10000, 15000])
+    self.assertFalse(save(1000, 1000))  # Skipped step at a milestone.
+    self.assertFalse(save(5000, 5001))  # First step after resume.
+    self.assertTrue(save(1999, 2001))
+    self.assertFalse(run_lib.RuntimeConfig().should_save_policy(0, 1000))
+    self.assertTrue(run_lib.RuntimeConfig(save_every_policy_updates=1000)
+                    .should_save_policy(999, 1000))
+
   def test_dynamic_agent_config_restores_expanded_character_domain(self):
     characters = [melee.Character.FOX, melee.Character.SHEIK]
     config = run_lib.AgentConfig(name=['Darkatma'], name_allowlist='ALL:Darkatma')
@@ -26,6 +39,27 @@ class JaxRlLearnerTest(unittest.TestCase):
     self.assertEqual(restored, config)
     with self.assertRaisesRegex(ValueError, 'Number of characters'):
       run_lib.AgentConfig(name=['Darkatma'], char=characters)
+
+  def test_batched_lstm_gradients_only_on_trainable_networks(self):
+    embed_config = embed.EmbedConfig()
+    network_config = dict(name='lstm', lstm=dict(hidden_size=4),
+                          embed=dict(name='simple', simple={}))
+
+    def flags(model):
+      return [m.batch_weight_gradients for _, m in nnx.iter_graph(model)
+              if isinstance(m, networks.LSTM)]
+
+    for settings in ({}, {'batched_lstm_gradients': True}):
+      config = run_lib.config_from_dict({'learner': settings}).learner
+      network = networks.build_embed_network(nnx.Rngs(1), embed_config, 1, network_config)
+      policy = policies.Policy(network, controller_heads.Independent(
+          nnx.Rngs(2), network.output_size, embed_config.make_controller_embedding()))
+      critic = value_function.ValueFunction(nnx.Rngs(3), num_names=1,
+          embed_config=embed_config, network_config=network_config)
+      agent = learner.Learner(config, policy, nnx.clone(policy), critic)
+      self.assertEqual(flags(agent.policy), [bool(settings)])
+      self.assertEqual(flags(agent.value_function), [bool(settings)])
+      self.assertEqual(flags(agent.teacher), [False])
 
   def test_fp16_value_scaling_preserves_small_batched_gradients(self):
     class Critic(nnx.Module):
@@ -141,6 +175,33 @@ class JaxRlLearnerTest(unittest.TestCase):
       if step == 0:
         np.testing.assert_array_equal(shared.policy.kernel, policy_start)
     self.assertTrue(np.any(np.asarray(shared.policy.kernel) != policy_start))
+
+  def test_actor_warmup_ramps_after_burnin_and_resumes(self):
+    def make_agent():
+      policy = nnx.Linear(3, 5, rngs=nnx.Rngs(1))
+      policy.controller_head = type('Head', (), {'controller_embedding': None})()
+      config = learner.LearnerConfig(learning_rate=1e-5, value_learning_rate=2e-5,
+          value_burnin_epochs=1000, optimizer_burnin_epochs=2, policy_warmup_updates=128)
+      return learner.Learner(config, policy, nnx.clone(policy),
+          nnx.Linear(3, 1, rngs=nnx.Rngs(2)))
+
+    @nnx.jit
+    def rates(agent, step):
+      agent.policy_optimizer.step[...] = jnp.asarray(step, jnp.uint32)
+      return agent.current_learning_rate(), agent.current_learning_rate(value=True)
+
+    agent = make_agent()
+    values = np.array([rates(agent, i) for i in range(132)])
+    expected = 1e-5 * np.clip((np.arange(132) - 1) / 128, 0., 1.)
+    np.testing.assert_allclose(values[:, 0], expected, rtol=1e-6)
+    np.testing.assert_allclose(values[:, 1], 2e-5)
+    rates(agent, 65)
+    restored = make_agent()
+    restored.restore_from_imitation(agent.get_state())
+    np.testing.assert_allclose(restored.current_learning_rate(), 5e-6)
+    for value in (-1, 1.5, True):
+      with self.assertRaises(ValueError):
+        learner.LearnerConfig(policy_warmup_updates=value)
 
   def test_teacher_kl_schedule_excludes_burnin_and_resumes(self):
     def make_agent(scheduled=True):

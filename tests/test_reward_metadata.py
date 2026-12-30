@@ -15,6 +15,58 @@ from slippi_ai.types import Game
 
 
 class RewardMetadataTest(unittest.TestCase):
+  def test_needle_support_reaches_both_allies_from_each_port(self):
+    frames = np.zeros((5, 4), native_reward.FRAME_DTYPE)
+    frame = np.zeros(1, dtypes.gamestate_dtype())
+    frame['stage_id'] = 32
+    frame['is_teams'] = 1
+    slots = frame['slots']
+    slots['source_player'] = np.arange(4)
+    slots['team_id'] = TEAM_IDS[4]
+    slots['stocks'] = 4
+    slots['present'] = 1
+    slots['action_id'] = 14
+    events = np.zeros((1, 4), native_reward.EVENT_DTYPE)
+    write_reward_frames(frame, events, False, frames[0], 4, slice(0, 1))
+    for source in range(4):
+      events.fill(0)
+      events['needle_support'][0, source] = 1
+      write_reward_frames(frame, events, False, frames[source + 1], 4, slice(0, 1))
+    t = Trajectory(states=(), name=(), actions=(), rewards=(), is_resetting=np.zeros((5, 4), bool),
+        initial_state=(), delayed_actions=[], reward_data=frames)
+    teams = np.array(TEAM_IDS[4])
+    actual = update_rewards(t, reward.RewardConfig(needle_support_bonus=.02))
+    np.testing.assert_allclose(actual.rewards, .01 * (teams[:, None] == teams[None, :]))
+
+  def test_smash_costs_by_fighter_perspective_and_scenario(self):
+    frames = np.zeros((4, 4), native_reward.FRAME_DTYPE)
+    events = np.zeros((1, 4), native_reward.EVENT_DTYPE)
+    frame = np.zeros(1, dtypes.gamestate_dtype())
+    frame['stage_id'] = 32
+    frame['is_teams'] = 1
+    slots = frame['slots']
+    slots['source_player'] = np.arange(4)
+    slots['team_id'] = TEAM_IDS[4]
+    slots['stocks'] = 4
+    slots['present'] = 1
+    slots['char_id'] = [9, 18, 7, 1]
+    for i, actions in enumerate([[14]*4, [64, 60, 64, 60], [64, 60, 14, 14], [237, 80, 14, 14]]):
+      slots['action_id'] = actions
+      write_reward_frames(frame, events, False, frames[i], 4, slice(0, 1))
+    markers = np.zeros(frames.shape, bool)
+    t = Trajectory(states=(), name=(), actions=(), rewards=(), is_resetting=markers,
+        initial_state=(), delayed_actions=[], reward_data=frames,
+        scenario_id=np.ones(frames.shape, np.uint32))
+    stats = native_reward.SmashCounters()
+    settings = [{}, dict(peach_downsmash_penalty=.025, marth_fsmash_penalty=.015)]
+    actual = update_rewards(t, reward.RewardConfig(), settings, smash_stats=stats)
+    np.testing.assert_allclose(actual.rewards, np.outer([-.005, 0, .0125], [1, -1, -1, 1]),
+                               atol=1e-8)
+    self.assertEqual([(c.frames, c.entries, c.refunds) for c in stats], [(3, 1, 1), (3, 1, 0)])
+    self.assertAlmostEqual(stats[0].cost, 0)
+    self.assertAlmostEqual(stats[1].cost, .0075)
+    np.testing.assert_array_equal(update_rewards(t, reward.RewardConfig(), settings[::-1]).rewards, 0)
+
   def test_native_perspectives_preserve_fractional_damage_and_events(self):
     for count in (2, 3, 4):
       with self.subTest(players=count):
