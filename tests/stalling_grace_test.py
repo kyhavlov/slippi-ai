@@ -2,7 +2,7 @@
 
 import unittest
 import numpy as np
-from melee_sim import reward
+from slippi_ai.msl import reward
 
 
 class StallingGraceTest(unittest.TestCase):

@@ -6,7 +6,8 @@ import melee
 from melee_sim import dtypes, Stage
 import numpy as np
 
-from slippi_ai import dolphin, sim_env, utils
+from slippi_ai import dolphin, observations, sim_env, utils
+from slippi_ai.msl import packing
 from slippi_ai.match_rules import MATCH_FRAMES
 from slippi_ai.sim_env.observations import GameBatch, GameBatchBuffer
 from slippi_ai.types import FoDPlatforms, reify_tuple_type
@@ -98,6 +99,35 @@ def shared_game(game):
 
 
 class ObservationParityTest(unittest.TestCase):
+  def test_worker_mask_matches_stream_through_reset_and_ledge_transition(self):
+    # Only the second match belongs to this worker. Include all views,
+    # teammate/follower visibility and the raw self action.
+    batch = utils.map_single_structure(lambda t: np.zeros(8, t), reify_tuple_type(GameBatch))
+    buffer = GameBatchBuffer(batch, num_players=4)
+    config = observations.ObservationConfig()
+    native = packing.StartupFilter((config.animation, True, True), 4, slice(1, 2))
+    reference = observations.ObservationFilter(config, require_timing=True, require_status=True)
+    actions = [200]*6 + [14] + [186]*5 + [262]*2 + [263]*5 + [65535]
+    for tick, action in enumerate(actions):
+      batch.needs_reset.fill(tick in (0, 3))
+      for p in batch.game[:4]:
+        p.stocks_left.fill(3)
+        p.is_dead.fill(False)
+        p.timing.available.fill(True)
+        p.status.port.fill(1)
+        p.action.fill(action)
+        p.nana.action.fill(action)
+        p.nana.exists.fill(tick != 9)
+        p.nana.timing.available.fill(True)
+      expected = jax.tree.map(np.copy, reference.filter(batch.game, batch.needs_reset))
+      native.apply(buffer.writer)
+      for actual, want in zip(batch.game[:4], expected[:4]):
+        for a, b in ((actual, want), (actual.nana, want.nana)):
+          np.testing.assert_array_equal(a.action[1::2], b.action[1::2])
+          np.testing.assert_array_equal(a.timing.available[1::2], b.timing.available[1::2])
+          np.testing.assert_array_equal(a.action[::2], action)
+          self.assertTrue(a.timing.available[::2].all())
+
   def test_every_perspective_matches_independent_watcher_observations(self):
     perspectives = {
         2: ((1, 2), (2, 1)),

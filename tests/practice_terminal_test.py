@@ -10,9 +10,48 @@ from slippi_ai.evaluators import GameOutcome
 from slippi_ai.jax.rl.return_calibration import Calibration
 from slippi_ai.jax.value_function import combat_returns
 from slippi_ai.sim_env.observations import OUTCOME_DTYPE, TEAM_IDS, write_outcomes
+from slippi_ai.sim_env.replay_follow import FollowThrough, MAX_LIVE
+from slippi_ai.sim_env.replay_scores import Scores
 
 
 class PracticeTerminalTest(unittest.TestCase):
+  def test_marth_gimp_deadline_and_recovery_in_mixed_replay_lanes(self):
+    slots = np.zeros(3, dtypes.gamestate_dtype())['slots'][:, :2]
+    slots['action_id'] = 29  # Falling offstage, neither safe nor dead.
+    slots['pos_x'] = 110
+    slots['stocks'] = 2
+    slots['char_id'] = [1, 18]
+    combo = np.zeros((3, 2), np.uint8)
+    source = np.full_like(combo, 255)
+    scores = Scores(3, 2)
+    follow = FollowThrough(scores)
+
+    def reset(ids, tasks):
+      scores.reset(ids, [dict(name=task, stage=32) for task in tasks], slots, combo)
+      follow.reset(ids, slots)
+
+    def step():
+      active = ~scores.done
+      scores.advance(slots, source, combo, active)
+      return follow.advance(slots, active)
+
+    reset(np.arange(3), ['dair', 'marth_gimp', 'marth_gimp'])
+    scores.events['live_frames'][:] = follow.frames[:] = 419
+    np.testing.assert_array_equal(step(), [True, False, False])
+    reset(np.array([0]), ['marth_gimp'])
+    slots['action_id'][1, 0] = 252  # Fox reaches the ledge on frame 421.
+    np.testing.assert_array_equal(step(), [False, True, False])
+    self.assertEqual(scores.result(1)['escaped'], 421)
+    scores.events['live_frames'][[0, 2]] = follow.frames[[0, 2]] = 1798
+    self.assertFalse(step().any())
+    slots['action_id'][0, 0] = 0
+    scores.events['hit'][0] = 1790
+    np.testing.assert_array_equal(step(), [True, False, True])
+    self.assertTrue(scores.result(0)['success'])
+    self.assertFalse(scores.result(2)['success'])
+    self.assertEqual(scores.result(2)['live_frames'], 1800)
+    self.assertGreaterEqual(MAX_LIVE, 1800)
+
   def test_completed_match_overrides_every_practice_reason_and_reset_clears_it(self):
     # Each tuple is (team stocks, match ended, clock ended, adjudicate, result).
     cases = [

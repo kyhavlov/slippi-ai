@@ -21,8 +21,8 @@ import itertools
 import typing as tp
 
 import melee
-import melee_sim
-from melee_sim import reward as native_reward, punish
+from slippi_ai import msl as melee_sim
+from slippi_ai.msl import reward as native_reward, punish
 import numpy as np
 
 from slippi_ai import controller_nerfs as execution_lib
@@ -86,7 +86,7 @@ class SimBatchedEnvironment:
       frame_buffer_length: int = 128,
       stage: melee.Stage | tp.Sequence[melee.Stage] = melee.Stage.FINAL_DESTINATION,
       character_pool: CharacterPool | None = None,
-      max_frame_id: int = -1,
+      max_frame_id: int | None = None,
       data_dir: str | None = None,
       fake: bool = False,
       seed_offset: int = 0,
@@ -216,7 +216,7 @@ class SimBatchedEnvironment:
                 for character, team in zip(char_pair, TEAM_IDS[self._num_players])),
             is_teams=self._num_players != 2,
             friendly_fire=self._num_players != 2,
-            max_frame=self._max_frame_id,
+            max_frame=-1 if self._max_frame_id is None else self._max_frame_id,
             stocks=stocks,
             seed=seed_offset + i,
         )
@@ -295,11 +295,20 @@ class SimBatchedEnvironment:
   def _track_team_holds(self, active, resetting, terminal):
     if self._team_holds is None:
       return
-    punish.windows(self._env, self._hold_windows)
+    trace = self._env.window_trace
+    if trace is None:
+      punish.windows(self._env, self._hold_windows)
+      holders = self._hold_windows['previous_holder']
+    else:
+      holders = trace.holders[self._env.t - 1]
+      if (active | resetting).all() and self._team_holds.empty_frame(
+          self._env.current_frame['slots'], self._hold_slot_order, holders):
+        self.team_hold_counts.fill(0)
+        return
     actions = self._env.action_view[max(0, self._env.t - 1)]['players']
     self.team_hold_counts[:] = self._team_holds.step(
         self._env.current_frame['slots'][:, self._hold_slot_order],
-        self._hold_windows['previous_holder'], actions, active, resetting, terminal)
+        holders, actions, active, resetting, terminal)
 
   def _refresh_observation(self):
     self._observation_frame = self._scenario.observe()
@@ -448,7 +457,7 @@ class SimBatchedEnvironment:
         for env_id in range(self._num_envs)
     ]
 
-  def advance(self, controllers: Controllers):
+  def advance(self, controllers: Controllers, *, window=None):
     if self._stop_after_game and not self._evaluation_active.any():
       return np.zeros(self._num_envs, dtype=bool)
     if self._stop_after_game and self._env.t >= self._env.length:
@@ -472,7 +481,9 @@ class SimBatchedEnvironment:
     # frame (with the game-ending reward intact), then resets on the next
     # advance, publishing the new episode's entry frame flagged is_resetting.
     step_mask = None if hold is None or not np.any(hold) else ~hold
-    if self._stop_after_game:
+    if window is not None:
+      is_resetting, terminal = window.consume()
+    elif self._stop_after_game:
       self._env.step(step_mask)
       is_resetting = np.zeros(self._num_envs, dtype=bool)
       terminal = self._env.terminal_view[self._env.t - 1].copy()
@@ -483,6 +494,7 @@ class SimBatchedEnvironment:
       self._prepare_matchups(np.flatnonzero(self._last_step_info.terminal['done']))
       is_resetting, terminal = self._env.step_and_reset(step_mask)
       terminal = terminal.copy()
+
     self.team_pass_frames[:] = ~is_resetting if hold is None else ~is_resetting & ~hold
     self.team_passes[:] = self._env.buffers.team_passes[self._env.t - 1].sum(axis=1) * self.team_pass_frames
     self._scenario.finish_step(is_resetting, terminal)

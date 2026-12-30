@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 import melee
-from melee_sim import scenarios as native_scenarios
+from slippi_ai.msl import scenarios as native_scenarios
 import numpy as np
 
 from slippi_ai.sim_env.scenarios import CHARACTERS
@@ -28,18 +28,15 @@ def write_startup_inputs(actions, status, delay):
 
 
 class Attempts:
-  def __init__(self, env, trace_directory=None, action_delay=0, *, edgeguard=False,
-               team_save=False, objective=None):
+  def __init__(self, env, trace_directory=None, action_delay=0, *, edgeguard=False, objective=None):
     self.num_players = env.num_players
     self.action_delay = action_delay
     self.edgeguard = edgeguard
-    # Team saves trace every lane and keep each successful save for review.
-    self.team_save = team_save
     self.objective = objective
     self.trace_directory = None if trace_directory is None else Path(trace_directory)
     self.trace_count = 0
     self.traces = {}
-    trace_lanes = env.batch_size if team_save else min(8, env.batch_size)
+    trace_lanes = min(8, env.batch_size)
     self.trace_lanes = set(np.arange(trace_lanes) * env.batch_size // trace_lanes)
     self.status = np.empty(env.batch_size, native_scenarios.STATUS_DTYPE)
     self.starts = [None] * env.batch_size
@@ -99,7 +96,7 @@ class Attempts:
       for lane in ids:
         sampled = self.trace_count + len(self.traces) < 8
         if lane in self.trace_lanes and lane not in self.traces and (
-            sampled or self.edgeguard or self.team_save):
+            sampled or self.edgeguard):
           self.traces[int(lane)] = dict(sample=sampled,
               state=env.save(int(lane)), observations=[env.current_frame[lane].copy()],
               requested=[], executed=[], execution=None if execution is None else execution.snapshot(lane),
@@ -177,7 +174,7 @@ class Attempts:
         direction = ('bottom' if action == 0 else 'side' if action in (1, 2) else 'top') if ko else None
         rows.append(dict(self.starts[lane], env_id=int(lane), episode_id=int(episode_ids[lane]),
             mode=self.objective or ('combo_practice' if window['kind'] == native_scenarios.COMBO
-                                    else 'team_save' if self.team_save else 'edgeguard'),
+                                    else 'edgeguard'),
             end_reason=(native_scenarios.END_REASONS[reason] if reason else
                 'timeout' if terminal[lane]['max_frame_reached'] else 'attacker_team_out'),
             frames=int(window['elapsed']),
@@ -204,15 +201,13 @@ class Attempts:
         if lane in self.traces:
           trace = self.traces.pop(lane)
           sampled = trace.pop('sample')
-          saved = rows[-1]['end_reason'] in ('ledge_escape', 'ground_escape')
-          if self.team_save or self.objective:
-            saved = rows[-1].get('success', saved)
-            if not sampled and not saved:
+          if self.objective:
+            if not sampled and not rows[-1]['success']:
               continue
           elif not sampled and not (ko and not self.reached_ledge[lane] and rows[-1]['damage_after_launch'] < .01):
             continue
           # Several worker processes can share one scenario directory.
-          prefix = f'{os.getpid()}_' if self.team_save or self.objective else ''
+          prefix = f'{os.getpid()}_' if self.objective else ''
           directory = self.trace_directory / f'attempt_{prefix}{self.trace_count:03d}'
           directory.mkdir(parents=True, exist_ok=True)
           (directory / 'start.mslstate').write_bytes(trace.pop('state'))
@@ -337,7 +332,7 @@ class Metrics:
 
 def verify_trace(directory, data_dir=None):
   """Re-execute recorded intent and require exact native observations."""
-  from melee_sim import EnvBatch
+  from slippi_ai.msl import EnvBatch
   from slippi_ai import controller_nerfs, sim_env
   from slippi_ai.sim_env.endgames import copy_controller
 

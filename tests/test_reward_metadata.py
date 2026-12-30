@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 
 import numpy as np
-from melee_sim import dtypes, reward as native_reward
+from slippi_ai.msl import dtypes, reward as native_reward
 
 from slippi_ai import reward, utils
 from slippi_ai.evaluators import Trajectory

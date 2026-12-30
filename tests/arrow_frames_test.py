@@ -5,7 +5,7 @@ import unittest
 
 from flax import nnx
 import melee
-import melee_sim
+from slippi_ai import msl as melee_sim
 import numpy as np
 import pyarrow as pa
 import peppi_py

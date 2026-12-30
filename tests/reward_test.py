@@ -188,7 +188,6 @@ class RewardTest(unittest.TestCase):
     self.assertAlmostEqual(rewards_disabled[0], -0.05, places=5)
 
   def test_doubles_damage_matches_legacy(self):
-    length = 3
     p0 = make_player(
         percent=[0, 10, 10],
         action=[0xE, 0xE, 0xE],
@@ -559,7 +558,11 @@ class RewardReplayTest(unittest.TestCase):
         if name not in ('players', '_pad'):
           cls.frames[name] = recorded[name]
       for name in recorded['players'].dtype.names:
-        cls.frames['players'][name] = recorded['players'][name]
+        if name == 'is_zelda':
+          cls.frames['players']['character'] = np.where(
+              recorded['players'][name], melee.Character.ZELDA.value, melee.Character.UNKNOWN_CHARACTER.value)
+        else:
+          cls.frames['players'][name] = recorded['players'][name]
       cls.expected = fixture['expected_base']
       # Preserve the recorded fixture and damage goldens. These real KO rows
       # have no simultaneous damage; each now pays the fixed doubles stock price.

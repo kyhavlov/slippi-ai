@@ -1,6 +1,6 @@
 # Reward framework
 
-Reward arithmetic lives in `melee-sim-light/src/runtime/reward.c`. Slippi-AI's
+Reward arithmetic lives in `slippi_ai/msl/native/runtime/reward.c`. Slippi-AI's
 `RewardConfig` supplies coefficients; `slippi_ai/reward.py` packs recorded states
 and retains descriptive statistics. The previous NumPy formula exists only in
 `tests/reward_reference.py` for regression comparisons.
@@ -16,12 +16,43 @@ clears the streak. Native reward computation carries one counter per
 player in each learner perspective across rollout boundaries. The two
 critic objectives share this clock and require equal distance thresholds.
 
-Base rewards are zero-sum between the two teams. Optional teammate-hit credit
-belongs only to the helper and is not zero-sum.
+Base rewards are zero-sum between the two teams. Teammate-hit credit,
+Rest wake bonuses and respawn inactivity penalties apply to individual
+learners.
+
+### Respawn inactivity
+
+Set `respawn_idle_penalty = 0.1` in a scenario's reward table to charge the
+idling player 0.1 stocks per second. It defaults to zero. A stock costs 1 in
+singles or 0.5 in teams, multiplied by the mode and stock scales. No teammate
+or opponent receives a corresponding debit or credit.
+
+Only the uninterrupted sequence of 240 RebirthWait frames, normal Fall,
+normal Landing, then grounded Wait qualifies. The first 15 Wait frames are
+free. The first charge is on entering frame 16 of Wait. A different action,
+interruption, scripted input, inactive seat, terminal or reset clears the
+clock. Each learner perspective counts its own POSTs across rollout
+boundaries, once before PPO. A simulator reset starts fresh. For consecutive
+offline calls to `msl.reward.compute`, pass the same `respawn_idle` object
+created with `RespawnIdle(batch)`.
+
+`learner.respawn_idle` reports occurrences (first charged frame), frames
+(charged frames), and cost (positive undiscounted reward removed). These
+are per-update totals over learner seats in metrics.jsonl. W&B averages
+updates over the logging interval. This requires Slippi-AI adapter 3.
+
+### Other reward components
 
 - Each KO costs `1` in singles and `0.5` in team formats, before the configured
   mode scale. Percent, remaining stocks and player elimination do not change
   that price. An equal stock trade has zero immediate stock reward.
+- Team scenarios can set `peach_downsmash_penalty` and `marth_fsmash_penalty` as
+  fractions of a stock. Entering the move costs that fraction times the fixed
+  team stock price, even if a teammate has already been eliminated. A direct
+  transition into ReboundStop refunds it once. The two terms default to zero.
+  Use scenario overrides on both full doubles groups to leave practice unchanged.
+  `learner.smashes` counts only learner seats, once per actual entry. Cost is
+  the aggregate in raw reward units after clank refunds, before discounting.
 - Damage costs `damage_ratio * damage`. An eligible teammate handoff adds
   `handoff_damage_ratio * damage`; its default follows `damage_ratio`, while
   `0` disables the extra reward without disabling handoff statistics.
@@ -52,11 +83,12 @@ and linear falloff to zero at 200. Each teammate earns the pair score
 minus the opposing pair score, times the coefficient divided by 60.
 There is no extra division by team size or by the six-frame action chunk.
 
-Both teams must have two players with stocks. Death, sleep and revival
-coordinates are ignored. During a temporary 2v1 only the live pair scores,
-against the lone fighter. Fewer than three active fighters, elimination,
-recorded lead-ins and resets yield zero. This changes MSL’s native reward layout. Rebuild
-the native library and create practice banks with the exact deployment binary.
+All four fighters must be active. Both teams get zero coordination reward
+if anyone is eliminated, dying, in Sleep, respawning or waiting on the
+revival platform. Scoring resumes when they leave RebirthWait, even with
+respawn invincibility left. Recorded lead-ins and resets also yield zero.
+Stock and win rewards still apply normally. Rebuild replay banks with
+the exact native library used for training.
 
 ## Native JAX damage annealing
 
@@ -72,11 +104,34 @@ The schedule changes damage dealt and received, including friendly fire;
 other coefficients remain unchanged. `learner.damage_ratio` logs the applied
 value. Leaving `damage_final_ratio` unset preserves fixed rewards.
 
+## Rest wake bonus
+
+In native JAX RL, set `wake_bonus = 0.1` directly on a `2v2` scenario to
+reward the learner who interrupts a teammate’s Rest. Specify it on each
+self-play or frozen-opponent scenario that should pay. Ordinary games
+default to zero. The [Puff drill](sim_scenarios.md#generated-puff-wakeups)
+defaults to 0.1 and pays only for the first exit from the opening Rest.
+
+The actor uses the simulator’s single-source friendly hit event. The helper
+owns the event and the sleeping ally supplies the damage. Only a live
+transition into hitstun earns credit. Enemy hits, ordinary sleep, natural
+completion, competing attackers and non-flinching damage earn none.
+The actor records this on the input leading into that frame. The learner
+adds it before computing both policy and value targets.
+
+The amount is independent of `damage_ratio`. Up to 10% damage earns the
+full bonus. It declines linearly to half at 15% and stays there. At the
+standard price of 0.5 reward per doubles stock, a peak of 0.1 pays 0.05
+through 10% and 0.025 from 15% onward. The helper gets no extra credit for
+subsequent hits after Rest ends. The following damage refund is a separate
+term and can stack if both are explicitly enabled.
+
 ## Teammate-hit credit
 
 `config.learner.reward.teammate_hit_discount` is a damage-unit credit, disabled
-at its default `0`. The new run uses `10`: an accepted qualifying hit gives its
-helper `damage_ratio * 10 / team_size` in addition to normal damage accounting.
+at its default `0`. It has no effect when `damage_ratio = 0`. For example,
+setting the discount to `10` gives the helper `damage_ratio * 10 / team_size`
+on an accepted qualifying hit in addition to normal damage accounting.
 Thus a 1% hit yields `+.045`, a 10% hit is neutral, and a 12% hit yields `-.01`
 for the helper with damage ratio `.01` and two teammates. The recipient and
 enemies retain the normal team-relative damage reward and receive no extra
@@ -136,18 +191,14 @@ match owns tracker state, so reset/copy/save/restore preserve its lifecycle.
 
 ## Integration and requirements
 
-Use a native library and `melee-sim-light` Python package with matching
-2026-09-26 reward, event and configuration layouts for fixed stock values and
-teammate-hit credit. Rebuild the native library when updating these sources;
-an editable Python install alone does not rebuild it. Preserve the original
-pinned runtime for older native game-state snapshots.
-
-Install the matching Python package in the environment running Slippi-AI.
-For a local source checkout:
+Build [the adapter](../slippi_ai/msl/README.md) against the simulator
+source tree whenever either side changes. Preserve the original library
+and Python sources for older game-state snapshots.
 
 ```bash
 source .linuxvenv/bin/activate
-python -m pip install -e /mnt/nvme0/projects/melee-sim-light
+bash scripts/build_msl.sh
+source scripts/msl_env.sh
 ```
 
 Native JAX rollouts carry full-precision percent and exact handoff damage in a
@@ -164,7 +215,7 @@ The bonus is currently integrated into native JAX rollouts.
 Rollout metrics report `reward.damage_per_game_frame`,
 `reward.handoff_damage_per_game_frame`, and `reward.handoff_damage_fraction`,
 counting each physical game once. `compute_rewards(..., components=True)` and
-`melee_sim.reward.compute(..., components=True)` expose the component breakdown.
+`slippi_ai.msl.reward.compute(..., components=True)` expose the component breakdown.
 
 ## Verification (2026-09-07)
 
@@ -189,9 +240,10 @@ Run focused local tests with the updated native package installed:
 
 ```bash
 source .linuxvenv/bin/activate
-CUDA_VISIBLE_DEVICES='' JAX_PLATFORMS=cpu TF_CPP_MIN_LOG_LEVEL=3 PYTHONPATH=. \
+source scripts/msl_env.sh
+CUDA_VISIBLE_DEVICES='' JAX_PLATFORMS=cpu TF_CPP_MIN_LOG_LEVEL=3 \
   python -m unittest tests.reward_test tests.reward_approach_test tests.test_reward_metadata
-python -m unittest discover -s /mnt/nvme0/projects/melee-sim-light/tests -p test_reward.py
+python -m pytest tests/msl/test_reward.py
 ```
 
 Detailed audit, probes, and server logs are under
@@ -233,7 +285,7 @@ aggregate shaping multiplier. These objective weights are independent of FP16
 loss scaling or advantage normalization.
 
 Native rollouts carry full-precision `reward_data` and leave `Trajectory.rewards`
-empty until the learner invokes MSL's C reward kernel. PPO computes these rewards
+empty until the learner invokes the adapter's C reward kernel. PPO computes these rewards
 once per trajectory and reuses them across its passes. KO reporting remains a
 separate statistic. Stock scaling and the terminal bonus also run in
 C. [Explicit scenarios](sim_scenarios.md) can override the shared reward

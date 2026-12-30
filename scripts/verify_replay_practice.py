@@ -6,9 +6,10 @@ from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 import numpy as np
-from melee_sim import dtypes, replay, EnvBatch
+from slippi_ai.msl import dtypes, replay, EnvBatch
 from slippi_ai.sim_env.replay_bank import Bank, contacts
 from slippi_ai.sim_env.replay_scores import Scores
+from slippi_ai.sim_env.experimental import needles
 
 
 def init(path):
@@ -18,6 +19,19 @@ def init(path):
 
 def trial(group):
   entries, neutral = group
+  result = play(entries, neutral, replay_authority=True)
+  if entries[0]['name'] in (needles.EDGE, needles.FLOAT):
+    # The real fork no longer receives the human random seeds or stage events.
+    # Demand a working intervention and counterfactual in that same setting.
+    live = play(entries, neutral, replay_authority=False)
+    for row, branch in zip(result, live):
+      row['free'] = {k: branch[k] for k in (
+        'jump', 'needle_release', 'needle_ko', 'peach_float', 'joint', 'escaped', 'ko'
+      )}
+  return result
+
+
+def play(entries, neutral, replay_authority):
   n = len(entries)
   size = len(entries[0]['chars'])
   lengths = np.array([r['length'] for r in entries])
@@ -55,10 +69,10 @@ def trial(group):
       if env.t:
         env.reset_cursor()
       active = lengths > t
-      replay.step(env, tape[t], active, replay_authority=True)
+      replay.step(env, tape[t], active, replay_authority=replay_authority)
       frame = env.current_frame
       p = np.take_along_axis(frame['slots'], slots, axis=1)
-      if not neutral:
+      if not neutral and replay_authority:
         for f in [
           'action_id',
           'hitstun',
@@ -71,11 +85,13 @@ def trial(group):
           'stored',
         ]:
           valid &= ~active | np.all(frame['slots'][f] == ref[t]['slots'][f], axis=1)
+        if entries[0]['name'] in (needles.EDGE, needles.FLOAT):
+          valid &= ~active | np.all(frame['items'] == ref[t]['items'], axis=1)
       src, combo = contacts(env, order)
       current = np.array([r['hit'] == t + 1 for r in entries])
       target[current] = src[current, 0]
       source[current] = src[current, 1]
-      scoreboard.advance(p, src, combo, active)
+      scoreboard.advance(p, src, combo, active, frame['items'])
     return [
       dict(
         id=r['id'],

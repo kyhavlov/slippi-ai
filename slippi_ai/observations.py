@@ -1,6 +1,7 @@
 """Checkpoint-defined observation transforms shared by replay and live inputs."""
 
 import dataclasses
+import functools
 
 import numpy as np
 from melee.enums import Action
@@ -27,6 +28,10 @@ LEDGE_ACTIONS = tuple(a.value for a in (
     Action.EDGE_JUMP_1_QUICK, Action.EDGE_JUMP_2_QUICK,
 ))
 STARTUP_FRAMES = 4
+CONTINUATIONS = (
+    (Action.EDGE_JUMP_2_SLOW.value, Action.EDGE_JUMP_1_SLOW.value),
+    (Action.EDGE_JUMP_2_QUICK.value, Action.EDGE_JUMP_1_QUICK.value),
+)
 
 
 @dataclasses.dataclass
@@ -60,6 +65,19 @@ def config_from_checkpoint(config: dict) -> ObservationConfig:
   return flag_utils.dataclass_from_dict(ObservationConfig, observation)
 
 
+@functools.lru_cache(maxsize=4)
+def animation_targets(tech_chase, ledge):
+  # Action IDs are uint16. Zero means the action needs no startup mask.
+  table = np.zeros(1 << 16, dtype=np.uint16)
+  if tech_chase:
+    table[list(TECH_ACTIONS)] = Action.NEUTRAL_TECH.value
+    table[list(GETUP_ACTIONS)] = Action.NEUTRAL_GETUP.value
+  if ledge:
+    table[list(LEDGE_ACTIONS)] = Action.EDGE_GETUP_QUICK.value
+  table.flags.writeable = False
+  return table
+
+
 class ObservationFilter:
   def __init__(self, config: ObservationConfig, *, require_timing=False, require_status=False):
     self.require_status = require_status
@@ -80,12 +98,20 @@ class ObservationFilter:
               else (~np.asarray(player.is_dead) & (np.asarray(player.stocks_left) > 0)))
     actions = actions if time_major else actions[None]
     active = active if time_major else active[None]
+    config = self.config.animation
+    targets = animation_targets(config.mask_tech_chase, config.mask_ledge)
+    canonical = targets[actions]
+    # No masked action can continue across an inactive or unmasked
+    # interval. The borrowed bootstrap must not clear the actual history.
+    if not np.any(active & (canonical != 0)):
+      if advance and len(actions):
+        self._state.pop(key, None)
+      return {}
     resets = np.broadcast_to(resets, actions.shape)
     # Ledge jump's second action state continues the same startup window.
-    animation = np.where(actions == Action.EDGE_JUMP_2_SLOW.value,
-                         Action.EDGE_JUMP_1_SLOW.value, actions)
-    animation = np.where(animation == Action.EDGE_JUMP_2_QUICK.value,
-                         Action.EDGE_JUMP_1_QUICK.value, animation)
+    animation = actions
+    for second, first in CONTINUATIONS:
+      animation = np.where(animation == second, first, animation)
     animation = np.where(active, animation, -1)
     previous, count = self._state.get(key, (np.full(actions.shape[1:], -1),
                                           np.zeros(actions.shape[1:], dtype=np.int64)))
@@ -94,25 +120,13 @@ class ObservationFilter:
     indices = np.arange(len(actions)).reshape((-1,) + (1,) * (actions.ndim - 1))
     starts = np.maximum.accumulate(np.where(same, -count - 1, indices), axis=0)
     age = indices - starts
-    canonical = actions
-    hidden = np.zeros_like(active, dtype=bool)
-    if self.config.animation.mask_tech_chase:
-      tech = np.isin(actions, TECH_ACTIONS)
-      getup = np.isin(actions, GETUP_ACTIONS)
-      hidden |= tech | getup
-      canonical = np.where(tech, Action.NEUTRAL_TECH.value, canonical)
-      canonical = np.where(getup, Action.NEUTRAL_GETUP.value, canonical)
-    if self.config.animation.mask_ledge:
-      ledge = np.isin(actions, LEDGE_ACTIONS)
-      hidden |= ledge
-      canonical = np.where(ledge, Action.EDGE_GETUP_QUICK.value, canonical)
-    masked = np.where(active & (age < STARTUP_FRAMES), canonical, actions).astype(actions.dtype)
+    hidden = active & (canonical != 0) & (age < STARTUP_FRAMES)
+    masked = np.where(hidden, canonical, actions).astype(actions.dtype, copy=False)
     if advance and len(actions):
       self._state[key] = (animation[-1].copy(), age[-1].copy())
     fields = dict(action=masked if time_major else masked[0])
     if isinstance(player.timing, types.FighterTiming):
       # Also hide the canonical option itself, or its timing would identify it.
-      hidden &= active & (age < STARTUP_FRAMES)
       fields['timing'] = player.timing._replace(
           available=player.timing.available & ~(hidden if time_major else hidden[0]))
     return fields

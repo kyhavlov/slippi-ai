@@ -68,9 +68,9 @@ class Layout:
 
   @classmethod
   def allocate(cls, scenarios, num_envs, worker_size=1):
-    """Largest remainder in workers, or individual lanes for rare replay tasks."""
+    """Largest remainder in workers, or individual lanes for scripted openings."""
     scenarios = tuple(s for s in scenarios if s.weight > 0)
-    if any(s.bank for s in scenarios):
+    if any(s.scripted_chunks for s in scenarios):
       worker_size = 1
     if num_envs < 1 or worker_size < 1 or num_envs % worker_size:
       raise ValueError('num_envs must be positive and divisible by inner_batch_size')

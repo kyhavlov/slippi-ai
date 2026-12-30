@@ -19,7 +19,7 @@ from slippi_ai.discordbot.model_catalog import ModelCatalog
 @ray.remote(num_cpus=1, max_calls=1)
 def _check_session_imports() -> dict[str, str]:
     # Session dependencies must work in Ray's environment before Discord login.
-    from melee_sim import reward
+    from slippi_ai.msl import reward
     from slippi_ai.discordbot.session import runtime
 
     return {

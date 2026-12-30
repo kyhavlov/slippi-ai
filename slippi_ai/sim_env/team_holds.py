@@ -28,6 +28,16 @@ class Tracker:
     self.previous_frame = np.zeros(shape, np.float32)
     self.previous_hitlag = np.zeros(shape, np.float32)
 
+  def empty_frame(self, slots, order, holders):
+    """Fast path for an unpaused batch with no continuing or new captures."""
+    if (holders[:, :self.players] >= 0).any() or (self.holder >= 0).any():
+      return False
+    # The last holder transition has already closed and cleared each hold.
+    self.previous_action[:] = slots['action_id'][:, order]
+    self.previous_frame[:] = slots['action_frame'][:, order]
+    self.previous_hitlag[:] = slots['hitlag'][:, order]
+    return True
+
   def step(self, slots, holders, actions, active, resetting, terminal):
     """Read physical source-player order; returned counts belong to closed holds."""
     rows = self.rows

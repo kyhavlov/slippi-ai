@@ -1,7 +1,7 @@
 """Scenario setup and endings on the shared native environment lifecycle."""
 
 import melee
-from melee_sim import dtypes, scenarios as native_scenarios
+from slippi_ai.msl import dtypes, scenarios as native_scenarios
 import numpy as np
 
 from slippi_ai import utils
@@ -201,15 +201,6 @@ class Practice(Match):
                                  attackers=attackers, seed=o._seed_offset, input_delay=self.action_delay)
       self.practice = Attempts(o._env, self.trace_directory, self.action_delay, objective=self.spec.type)
       return
-    if self.spec.team_save is not None:
-      # The hogger is always Fox. Empty pools keep the caller's roster.
-      team_save = self.spec.team_save
-      o._env.match_config_view['players']['character'][:, 1] = melee.Character.FOX.value
-      native_scenarios.configure(o._env, kind=native_scenarios.TEAM_SAVE, seed=o._seed_offset,
-                                 defenders=team_save.recoverers, attackers=team_save.others,
-                                 input_delay=self.action_delay, stock_stealing=True)
-      self.practice = Attempts(o._env, self.trace_directory, self.action_delay, team_save=True)
-      return
     config = self.spec.combo or self.spec.edgeguard
     if self.spec.combo is not None:
       o._env.match_config_view['players']['character'][:, :3] = (1, 1, 7)
@@ -219,6 +210,7 @@ class Practice(Match):
         input_delay=self.action_delay, attacker_max_percent=config.attacker_max_percent,
         stock_stealing=True,
         allow_edgeguard=self.spec.combo.allow_edgeguard if self.spec.combo else False,
+        **({'platform_grabs': True} if self.spec.combo and self.spec.combo.platform_grabs else {}),
         high_percent_probability=config.high_percent_probability if self.spec.combo else 0,
         start=0 if self.spec.combo else ('mixed', 'launch', 'fall', 'throw').index(config.start))
     self.practice = Attempts(o._env, self.trace_directory, self.action_delay,
@@ -234,10 +226,22 @@ class Practice(Match):
   def write_inputs(self, output, env_slice):
     self.practice.write_inputs(output, self.owner._episode_frames, self.neutral, env_slice)
 
-  def controllers(self, controllers):
+  def write_commands(self, block):
+    # Native combo and edgeguard startups hold the defender's drawn
+    # stick for the full delay. The other seats receive neutral inputs.
+    remaining = np.maximum(self.action_delay - self.owner._episode_frames.astype(np.int32), 0)
+    block['count'] = remaining
+    if remaining.any():
+      pads = block['pads']
+      pads.fill(0)
+      for field in ('main_stick_x', 'main_stick_y', 'c_stick_x', 'c_stick_y'):
+        pads[field] = .5
+      pads[0]['main_stick_x'] = .5 + self.practice.status['startup_stick_x'][:, None] / 160
+
+  def controllers(self, controllers, offset=0):
     # Discard queued commands from the previous episode before the executor
     # can retain them as pending input.
-    cold = self.owner._episode_frames < self.action_delay
+    cold = self.owner._episode_frames < self.action_delay - offset
     if not np.any(cold):
       return controllers
     return {port: utils.map_nt(lambda current, neutral: np.where(cold, neutral, current),

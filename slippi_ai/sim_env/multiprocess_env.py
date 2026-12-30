@@ -18,7 +18,7 @@ import traceback
 import typing as tp
 
 import melee
-from melee_sim import reward as native_reward
+from slippi_ai.msl import packing, reward as native_reward
 import numpy as np
 
 from slippi_ai import utils
@@ -308,10 +308,9 @@ class MultiprocessSimEnvironment:
               group=group,
               endgame_bank=self.endgame_banks.get(group.scenario.source or group.name),
               controller_nerfs=controller_nerfs[start:stop],
-              # Review samples come from the first shard; team saves keep every save.
+              # Review samples come from the first shard.
               scenario_trace_dir=(str(Path(scenario_trace_dir) / group.name / 'traces')
-                                  if scenario_trace_dir and (start == group.start or
-                                                             group.scenario.type == 'team_save')
+                                  if scenario_trace_dir and start == group.start
                                   else None),
               replay_enabled=self._replay_raw is not None,
               game_capture=game_capture,

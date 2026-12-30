@@ -5,12 +5,12 @@ from pathlib import Path
 
 import jax.numpy as jnp
 import melee
-import melee_sim
+from slippi_ai import msl as melee_sim
 import numpy as np
 
 from slippi_ai.sim_env.scenarios import Scenario, Combo
 from slippi_ai.sim_env.layout import Layout
-from melee_sim import reward as native_reward, scenarios as native_scenarios
+from slippi_ai.msl import reward as native_reward, scenarios as native_scenarios
 
 from slippi_ai import controller_nerfs, dolphin, sim_env, utils
 from slippi_ai.evaluators import GameOutcome

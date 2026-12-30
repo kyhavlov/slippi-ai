@@ -3,7 +3,7 @@
 import ctypes
 import typing as tp
 
-from melee_sim import dtypes, scenarios as native_scenarios
+from slippi_ai.msl import dtypes, scenarios as native_scenarios
 import numpy as np
 
 from slippi_ai import controller_nerfs as execution_lib
@@ -46,11 +46,13 @@ class ExecutionReplay(tp.NamedTuple):
   config_ids: np.ndarray
 
 
+def controller(src):
+  return Controller(Stick(src['main_stick_x'], src['main_stick_y']),
+                    Stick(src['c_stick_x'], src['c_stick_y']), src['shoulder'],
+                    Buttons(*(src['buttons'][name].view(np.bool_) for name in Buttons._fields)))
+
+
 def replay_inputs(raw):
-  def controller(src):
-    return Controller(Stick(src['main_stick_x'], src['main_stick_y']),
-                      Stick(src['c_stick_x'], src['c_stick_y']), src['shoulder'],
-                      Buttons(*(src['buttons'][name].view(np.bool_) for name in Buttons._fields)))
   return ReplayInputs(raw['warmup'], raw['previous_forced'], raw['forced'],
                       controller(raw['previous']), controller(raw['future']),
                       raw['seed_forced'], controller(raw['seed']))

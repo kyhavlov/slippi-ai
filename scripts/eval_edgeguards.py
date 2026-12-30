@@ -16,7 +16,7 @@ import melee
 import numpy as np
 import tensorflow as tf
 
-from melee_sim import EnvBatch, dtypes, trace, _native
+from slippi_ai.msl import EnvBatch, dtypes, trace, _native
 from slippi_ai import controller_nerfs, dolphin, eval_lib
 from slippi_ai.sim_env import SUPPORTED_STAGES, DOUBLES_STAGES
 from slippi_ai.sim_env.jax_rollout import JaxSimRolloutWorker

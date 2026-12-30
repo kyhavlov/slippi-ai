@@ -67,9 +67,12 @@ starts at 0% with probability 20%, otherwise uniformly at 1–100%.
 `config.dolphin.stage=RANDOM_STAGE` selects Stadium, Yoshi's Story, Dream Land,
 Battlefield or Final Destination for drills and all ordinary team formats.
 Explicit Fountain of Dreams requests are rejected for teams; singles retain
-all six stages. Starts use the solid main floor, excluding pass-through platforms.
-The grabber is chosen equally between the two attackers; both start grounded,
-with an 8% stage-width ledge margin. The free teammate is sampled within 60%
+all six stages. By default the grab starts on the solid main floor with
+an 8% stage-width ledge margin. With `combo.platform_grabs = true`, the
+grabber and captive start on a side platform in 20% of resets (split between
+the sides) and the top platform in 10%. An unavailable level falls back to
+the main floor. This leaves the character, grabber and percent draws intact.
+The free teammate stays on the main floor and is sampled within 60%
 of the stage's full width from the grabber, clipped to valid ground. The held
 defender follows the native grab pose and may extend beyond the margin.
 

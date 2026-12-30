@@ -6,7 +6,7 @@ from typing import Optional, Sequence
 import numpy as np
 
 import melee
-from melee_sim import reward as native_reward
+from slippi_ai.msl import reward as native_reward
 from slippi_ai.types import Game, Player
 
 def is_dying(player_action: np.ndarray) -> np.ndarray:
@@ -164,9 +164,16 @@ class RewardConfig:
   escape_reward: float = 0
   coordination_per_second: float = 0  # Maximum zero-sum positioning reward in doubles.
 
+  peach_downsmash_penalty: float = 0  # Fraction of a team stock, once per entry.
+  marth_fsmash_penalty: float = 0
+  needle_support_bonus: float = 0  # Shared stocks per volley near a floating Peach.
+  respawn_idle_penalty: float = 0  # Focal stocks/sec after a timed-out respawn and idle landing.
+
   def __post_init__(self):
     if not all(np.isfinite(x) and x >= 0 for x in (
-        self.stock_scale, self.win_reward, self.escape_reward, self.coordination_per_second)):
+        self.stock_scale, self.win_reward, self.escape_reward, self.coordination_per_second,
+        self.peach_downsmash_penalty, self.marth_fsmash_penalty, self.needle_support_bonus,
+        self.respawn_idle_penalty)):
       raise ValueError('Reward weights must be finite and nonnegative')
 
 
@@ -186,7 +193,7 @@ def reward_frames(game: Game, is_resetting=None) -> np.ndarray:
                            ('invulnerable', 'invulnerable'), ('on_ground', 'on_ground')):
       dst[target] = getattr(player, source)
     dst['team'] = i // 2
-    dst['is_zelda'] = player.character == melee.Character.ZELDA.value
+    dst['character'] = player.character
     dst['present'] = 1
   return frames
 
@@ -209,6 +216,9 @@ def compute_rewards(
     win_reward: float = 0,
     escape_reward: float = 0,
     coordination_per_second: float = 0,
+    peach_downsmash_penalty: float = 0,
+    marth_fsmash_penalty: float = 0,
+    needle_support_bonus: float = 0, respawn_idle_penalty: float = 0,
     results=None,
     terminal=None,
     is_resetting=None,
@@ -229,8 +239,9 @@ def compute_rewards(
       singles_scale=singles_scale, doubles_scale=doubles_scale,
       handoff_damage_ratio=handoff_damage_ratio, teammate_hit_discount=teammate_hit_discount,
       stock_scale=stock_scale, win_reward=win_reward, escape_reward=escape_reward,
-      coordination_per_second=coordination_per_second,
-      results=results, terminal=terminal,
+      coordination_per_second=coordination_per_second, needle_support_bonus=needle_support_bonus,
+      peach_downsmash_penalty=peach_downsmash_penalty, marth_fsmash_penalty=marth_fsmash_penalty,
+      respawn_idle_penalty=respawn_idle_penalty, results=results, terminal=terminal,
       components=components)
 
 def ko_diff(game: Game) -> np.ndarray:

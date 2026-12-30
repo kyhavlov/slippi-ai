@@ -1,5 +1,0 @@
-[
-  {"type": "2v2", "name": "doubles", "weight": 3},
-  {"type": "team_save", "name": "team_save", "weight": 1,
-   "team_save": {"recoverers": ["fox", "falco", "cptfalcon", "sheik", "marth"]}}
-]

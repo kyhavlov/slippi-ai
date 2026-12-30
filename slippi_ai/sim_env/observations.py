@@ -16,10 +16,11 @@ from melee_sim import dtypes
 import numpy as np
 
 from slippi_ai import utils
+from slippi_ai.msl import packing
 from slippi_ai.controller_lib import neutral_controller
 
 from slippi_ai.types import (
-    Buttons, Controller, Game, Nana, Player, Randall,
+    Buttons, Controller, Game, Nana, Player,
     FIGHTER_SPEED_FIELDS, FighterStatus, FighterTiming, StoredFighterState, empty_stored, reify_tuple_type
 )
 
@@ -56,9 +57,7 @@ def perspective_sources(source: int, num_players: int):
   return (source, teammate, *opponents, *([None] * (2 - len(opponents))))
 
 
-OUTCOME_DTYPE = np.dtype([
-    ('result', np.float32), ('terminal', np.bool_), ('truncated', np.bool_),
-    ('episode_terminal', np.bool_)])
+OUTCOME_DTYPE = packing.OUTCOME_DTYPE
 
 
 def timeout_winners(frame, num_players):
@@ -86,62 +85,14 @@ def timeout_winners(frame, num_players):
 
 def write_outcomes(frame, terminal, needs_reset, output, num_players, env_slice,
                    adjudicate_timeouts=False):
-  needs_reset = np.asarray(needs_reset, np.bool_)
-  rows = output.reshape(num_players, -1)[:, env_slice]
-  rows.fill(0)
-  slots = _slots_by_source(frame['slots'], num_players)
-  alive = np.stack([
-      np.logical_or.reduce([slots[source]['stocks'] > 0
-                            for source, team in enumerate(TEAM_IDS[num_players])
-                            if team == target])
-      for target in (0, 1)])
-  # A practice ending can coincide with an actual match result. Preserve the
-  # incoming terminal reward instead of bootstrapping a completed state.
-  resolved = terminal['match_ended'].astype(bool) & ~(alive[0] & alive[1]) & ~needs_reset
-  draw = resolved & ~alive.any(axis=0)
-  timed_out = (terminal['max_frame_reached'].astype(bool) & ~needs_reset
-               if adjudicate_timeouts else np.zeros_like(needs_reset))
-  winners = (timeout_winners(frame, num_players) if np.any(timed_out)
-             else np.zeros_like(needs_reset, np.int32))
-  timed_out &= ~resolved
-  resolved |= timed_out
-  truncated = terminal['done'].astype(bool) & ~resolved & ~needs_reset
-  for source, row in enumerate(rows):
-    row['result'] = alive[TEAM_IDS[num_players][source]]
-    row['result'][draw] = .5
-    row['result'][timed_out] = winners[timed_out] == TEAM_IDS[num_players][source]
-    row['terminal'] = resolved
-    row['truncated'] = truncated
+  winners = (timeout_winners(frame, num_players)
+             if adjudicate_timeouts and terminal['max_frame_reached'].any() else None)
+  packing.outcomes(frame, terminal, needs_reset, output, env_slice, TEAM_IDS[num_players], winners)
 
 
 def write_reward_frames(frame, events, needs_reset, output, num_players, env_slice):
   """Pack native reward inputs without quantizing percent into model features."""
-  rows = output.reshape(num_players, -1)[:, env_slice]
-  rows.fill(0)
-  slots = _slots_by_source(frame['slots'], num_players)
-  for source, target in enumerate(rows):
-    target['is_teams'] = frame['is_teams']
-    target['is_resetting'] = needs_reset
-    for native_stage, melee_stage in _SIM_TO_MELEE_STAGE.items():
-      target['edge_x'][frame['stage_id'] == native_stage] = melee.stages.EDGE_POSITION[
-          melee.Stage(melee_stage)]
-    for index, observed_source in enumerate(perspective_sources(source, num_players)):
-      if observed_source is None:
-        if num_players != 3:
-          continue
-        observed_source = 3
-      slot = slots[observed_source]
-      player = target['players'][:, index]
-      for native_field, reward_field in (
-          ('percent', 'percent'), ('pos_x', 'x'), ('pos_y', 'y'),
-          ('action_id', 'action'), ('stocks', 'stocks'),
-          ('invulnerable', 'invulnerable'), ('on_ground', 'on_ground'),
-          ('present', 'present')):
-        player[reward_field] = slot[native_field]
-      player['team'] = index // 2
-      player['is_zelda'] = slot['char_id'] == melee.Character.ZELDA.value
-      for field in events.dtype.names:
-        player[field] = events[field][:, observed_source]
+  _REWARDS[num_players].fill(frame, events, needs_reset, output, env_slice)
 
 
 _SIM_TO_MELEE_STAGE = {
@@ -162,10 +113,15 @@ _RANDALL_POSITIONS = np.asarray([
 ], dtype=np.float32)
 
 
-def _randall(frame, phase):
-  xy = _RANDALL_POSITIONS[phase]
-  xy = np.where((frame['stage_id'] == int(melee_sim.Stage.YOSHIS_STORY))[:, None], xy, 0)
-  return Randall(x=xy[:, 0], y=xy[:, 1])
+_STAGES = np.zeros(256, np.uint8)
+_EDGES = np.zeros(256, np.float32)
+for _sim, _stage in _SIM_TO_MELEE_STAGE.items():
+  _STAGES[_sim] = _stage
+  _EDGES[_sim] = melee.stages.EDGE_POSITION[melee.Stage(_stage)]
+_REWARDS = {
+    n: packing.RewardWriter(n, [perspective_sources(p, n) for p in range(n)], _EDGES)
+    for n in TEAM_IDS
+}
 
 # melee_sim exposes native C buffers as NumPy structured-array views. Field
 # access like frame["slots"] or slot["percent"] selects dtype field views; these
@@ -305,40 +261,6 @@ def _empty_nana(
   )
 
 
-def _libmelee_jumps_left(slot: PlayerSlotView) -> np.ndarray:
-  raw = np.asarray(slot['jumps_left'], dtype=np.int16)
-  airborne_with_ground_jump_available = (np.asarray(slot['on_ground']) == 0) & (raw > 1)
-  values = np.where(airborne_with_ground_jump_available, raw - 1, raw)
-  return np.maximum(values, 0).astype(np.uint8)
-
-
-_ABSENT_PLAYER = utils.map_nt(lambda x: x[0], _empty_player(1))
-
-
-def _clear_absent_player(player, slot, target=slice(None)):
-  # The native API owns fighter presence. Encode absent slots exactly as
-  # parse_libmelee.get_game does for ports omitted by Slippi.
-  indices = np.flatnonzero(slot['present'] == 0)
-  if indices.size:
-    indices += target.start or 0
-    def clear(array, value):
-      array[indices] = value
-    utils.map_nt(clear, player, _ABSENT_PLAYER)
-
-
-def _canonical_items(items: ItemsView) -> ItemsView:
-  # Native item slots are storage slots. Sort into a stable policy-facing order
-  # so observations do not depend on item allocator history.
-  exists_key = -items['exists'].astype(np.int16)
-  type_key = -items['type'].astype(np.int32)
-  index_key = np.broadcast_to(
-      np.arange(items.shape[1], dtype=np.int16),
-      items.shape,
-  )
-  order = np.lexsort((index_key, type_key, exists_key), axis=1)
-  return np.take_along_axis(items, order, axis=1)
-
-
 class GameBatchBuffer:
   """Reusable Game storage for batched policy calls.
 
@@ -382,20 +304,21 @@ class GameBatchBuffer:
     self.game_batch = game_batch
     self.game = game_batch.game
     self.needs_reset = game_batch.needs_reset
-    self._item_arrays = self.game.items
 
     if num_players not in TEAM_IDS:
       raise ValueError('num_players must be 2, 3, or 4')
     self.num_players = total_players
     self.players_per_env = num_players
     if physical_ports:
-      self._perspectives = (tuple(range(4 if num_players == 3 else num_players)),)
+      self._perspectives = (tuple(range(4)) if num_players >= 3 else (0, 1, None, None),)
     else:
       self._perspectives = tuple(perspective_sources(source, num_players) for source in range(num_players))
     self.num_envs, remainder = divmod(total_players, len(self._perspectives))
     if remainder:
       raise ValueError('Game batch size must be divisible by num_players')
     self._players = (self.game.p0, self.game.p1, self.game.p2, self.game.p3)
+    self.writer = packing.ObservationWriter(
+        leaves, num_players, self.num_envs, self._perspectives, _STAGES, _RANDALL_POSITIONS)
     # Workers attach independently. A sibling may already have published
     # its initial observation in the same shared buffer.
     owned = env_slice if env_slice is not None else slice(0, self.num_envs)
@@ -424,132 +347,7 @@ class GameBatchBuffer:
       env_slice: slice,
       controllers: tp.Mapping[int, Controller] | None = None,
   ):
-    slots = _slots_by_source(frame['slots'], self.players_per_env)
-    followers = {}
-    if 'followers' in frame.dtype.fields:
-      for index in range(frame['slots'].shape[1]):
-        source = frame['slots'][:, index]['source_player']
-        if source[0] != 255 and np.all(source == source[0]):
-          followers[int(source[0])] = frame['followers'][:, index]
-    items = _canonical_items(frame['items'])
-    for view, sources in enumerate(self._perspectives):
-      target = self._target(view, env_slice)
-      self.needs_reset[target] = needs_reset
-      for player, observed_source in zip(self._players, sources):
-        if observed_source is None:
-          if self.players_per_env != 3:
-            continue
-          observed_source = 3
-        self._fill_player(player, target, slots[observed_source])
-        self._fill_nana(player.nana, target, followers.get(observed_source))
-        if controllers is not None:
-          if observed_source + 1 in controllers:
-            copy_controller_slice(player.controller, controllers[observed_source + 1], target)
-        _clear_absent_player(player, slots[observed_source], target)
-        # Eliminated teammates still count toward timeout LGL adjudication.
-        ledges = slots[observed_source]['ledge_grabs']
-        player.ledge_remaining[target] = np.maximum(60 - ledges.astype(np.int64), 0) / 60
-        player.ledge_exceeded[target] = ledges > 60
-      self._fill_stage_like(frame, target)
-      self._fill_items(items, target)
-
-  def _fill_player(self, dst: Player, target: slice, slot: PlayerSlotView):
-    np.clip(slot['percent'], 0, np.iinfo(np.uint16).max, out=dst.percent[target], casting='unsafe')
-    dst.facing[target] = slot['facing']
-    dst.x[target] = slot['pos_x']
-    dst.y[target] = slot['pos_y']
-    dst.action[target] = slot['action_id']
-    dst.invulnerable[target] = slot['invulnerable']
-    dst.character[target] = slot['char_id']
-    dst.jumps_left[target] = _libmelee_jumps_left(slot)
-    dst.shield_strength[target] = slot['shield_hp']
-    dst.on_ground[target] = slot['on_ground']
-    dst.stocks_left[target] = slot['stocks']
-    dst.is_dead[target] = np.logical_or(slot['present'] == 0, slot['stocks'] == 0)
-    for name in FIGHTER_SPEED_FIELDS:
-      getattr(dst, name)[target] = slot[name]
-    self._fill_stored(dst.stored, target, slot)
-    self._fill_timing(dst.timing, target, slot)
-    self._fill_status(dst.status, target, slot)
-
-  @staticmethod
-  def _fill_status(dst, target, slot):
-    if 'state_flags' not in slot.dtype.fields:
-      return
-    present = slot['present'] != 0
-    flags = slot['state_flags']
-    packed = flags[:, 0].astype(np.uint32)
-    for i in range(1, 4):
-      packed |= flags[:, i].astype(np.uint32) << (8 * i)
-    for field, values in zip(dst, (packed, flags[:, 4], slot['ground_id'],
-                                   slot['hurtbox_state'], slot['source_player'] + 1)):
-      field[target] = np.where(present, values, 0)
-
-  @staticmethod
-  def _fill_timing(dst, target, slot):
-    present = slot['present'] != 0
-    dst.available[target] = present
-    dst.animation[target] = np.where(present, slot['action_frame'], 0)
-    dst.hitlag[target] = np.where(present, slot['hitlag'], 0)
-    dst.hitstun[target] = np.where(present, slot['hitstun'], 0)
-
-  @staticmethod
-  def _fill_stored(dst, target, slot):
-    if 'stored' not in slot.dtype.fields:
-      return
-    stored = slot['stored']
-    dst.available[target] = slot['present'] != 0
-    for name in dst._fields[1:]:
-      getattr(dst, name)[target] = stored[name]
-
-  def _fill_nana(self, dst, target, slot):
-    if slot is None:
-      return
-    present = slot['present'] != 0
-    dst.exists[target] = present
-    for field, name in (
-        ('percent', 'percent'), ('facing', 'facing'), ('x', 'pos_x'), ('y', 'pos_y'),
-        ('action', 'action_id'), ('invulnerable', 'invulnerable'), ('character', 'char_id'),
-        ('shield_strength', 'shield_hp'), ('on_ground', 'on_ground')):
-      getattr(dst, field)[target] = np.where(present, slot[name], 0)
-    dst.jumps_left[target] = np.where(present, _libmelee_jumps_left(slot), 0)
-    for name in FIGHTER_SPEED_FIELDS:
-      getattr(dst, name)[target] = np.where(present, slot[name], 0)
-    self._fill_stored(dst.stored, target, slot)
-    self._fill_timing(dst.timing, target, slot)
-    self._fill_status(dst.status, target, slot)
-
-  def _fill_stage_like(self, frame: FrameView, target: slice):
-    stage = self.game.stage[target]
-    stage[:] = 0
-    for sim_stage, melee_stage in _SIM_TO_MELEE_STAGE.items():
-      stage[frame['stage_id'] == sim_stage] = melee_stage
-    phase = np.mod(frame['frame_id'] + frame['stage']['randall']['phase_offset'],
-                   len(_RANDALL_POSITIONS))
-    randall = _randall(frame, phase)
-    self.game.randall.x[target] = randall.x
-    self.game.randall.y[target] = randall.y
-    self.game.randall_phase[target] = phase
-    self.game.is_teams[target] = frame['is_teams']
-    self.game.match_time[target] = frame['match_time']
-    self.game.fod_platforms.left[target] = frame['stage']['fod_platforms']['left']
-    self.game.fod_platforms.right[target] = frame['stage']['fod_platforms']['right']
-
-  def _fill_items(self, items: ItemsView, target: slice):
-    for i, arrays in enumerate(self._item_arrays):
-      src = items[:, i]
-      arrays.exists[target] = src['exists']
-      arrays.type[target] = src['type']
-      arrays.state[target] = src['state']
-      arrays.x[target] = src['pos_x']
-      arrays.y[target] = src['pos_y']
-      motion = arrays.motion
-      motion.vx[target] = src['vel_x']
-      motion.vy[target] = src['vel_y']
-      motion.spawn_id[target] = src['spawn_id']
-      owned = (src['exists'] != 0) & (src['owner'] >= 0) & (src['owner'] < 4)
-      motion.owner[target] = np.where(owned, src['owner'] + 1, 0)
-      motion.face[target] = np.where(src['type'] == 99, src['misc1'], 0)
+    self.writer.fill(frame, needs_reset, env_slice, controllers)
 
 
 T = tp.TypeVar('T')
@@ -572,6 +370,17 @@ class TrajectoryBuffer(tp.NamedTuple, tp.Generic[T]):
 
   def __len__(self):
     return len(self.slots)
+
+def observation_dtype(batch):
+  """A whole timestep is contiguous. Its fields are contiguous player arrays."""
+  types = jax.tree.leaves(reify_tuple_type(GameBatch))
+  return np.dtype([(f'f{i}', dtype, (batch,)) for i, dtype in enumerate(types)], align=True)
+
+
+def observation_views(rows):
+  structure = jax.tree.structure(reify_tuple_type(GameBatch))
+  return jax.tree.unflatten(structure, [rows[name] for name in rows.dtype.names])
+
 
 def trajectory_buffer_from_struct(struct: T) -> TrajectoryBuffer[T]:
   """Initialize from an existing time-major struct."""

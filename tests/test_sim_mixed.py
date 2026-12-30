@@ -30,7 +30,7 @@ class MixedLayoutTest(unittest.TestCase):
       validate_checkpoint_observations(config)
 
   def test_native_practice_outcomes_once_per_lane(self):
-    from melee_sim.reward import FRAME_DTYPE
+    from slippi_ai.msl.reward import FRAME_DTYPE
     from slippi_ai.sim_env.observations import OUTCOME_DTYPE, TEAM_IDS
     from slippi_ai.sim_env.scenarios import NATIVE_OBJECTIVE_TEAMS
 

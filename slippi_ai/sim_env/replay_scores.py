@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from slippi_ai.sim_env.experimental import needles
 from slippi_db.replay_situations import (
   EDGE_BOUNDS,
   HELD,
@@ -16,16 +17,23 @@ from slippi_db.replay_situations import (
   OFFSCREEN_DAMAGE,
 )
 
-SINGLES = ('armada_shine', 'fox_shine_gimp', 'marth_gimp', 'dair', 'up_b')
+SINGLES = ('armada_shine', 'fox_shine_gimp', 'marth_gimp', 'dair', 'up_b', needles.EDGE)
 DOUBLES = (
   'rest',
   'shield_break',
   'teammate_save_candidate',
   'grab_break_ko',
   'throw_body_candidate',
+  needles.FLOAT,
 )
 SUPPORT = DOUBLES[:3]
-MAX_FRAMES = 420
+DEFAULT_MAX_FRAMES = 420
+# A spacie can make several recovery attempts before reaching safety.
+TASK_MAX_FRAMES = {
+  'marth_gimp': 30 * 60,
+  needles.EDGE: 30 * 60,
+}
+MAX_FRAMES = max(DEFAULT_MAX_FRAMES, *TASK_MAX_FRAMES.values())
 
 
 def between(x, a, b):
@@ -78,11 +86,13 @@ class Scores:
     self.n = n
     self.rows = np.arange(n)
     self.prev = None
+    self.needles = None
     self.combo = np.zeros((n, players), np.uint8)
     self.edge = np.zeros(n)
     self.floor = np.zeros(n)
     self.target = np.zeros(n, int)
     self.kind = np.empty(n, object)
+    self.frame_limit = np.empty(n, np.int32)
     self.events = {
       f: np.zeros(n, np.int32)
       for f in (
@@ -123,11 +133,21 @@ class Scores:
     for field in self.events.values():
       field[ids] = 0
     self.kind[ids] = [r['name'] for r in entries]
+    if self.needles is None and np.isin(self.kind[ids], (needles.EDGE, needles.FLOAT)).any():
+      self.needles = needles.NeedleEvents(self.n)
+    if self.needles is not None:
+      self.needles.reset(ids)
+    self.frame_limit[ids] = [
+      needles.float_frame_limit(r)
+      if r['name'] == needles.FLOAT
+      else TASK_MAX_FRAMES.get(r['name'], DEFAULT_MAX_FRAMES)
+      for r in entries
+    ]
     self.target[ids] = np.where(np.isin(self.kind[ids], SUPPORT), 2, 0)
     self.edge[ids], self.floor[ids] = np.array([EDGE_BOUNDS[r['stage']] for r in entries]).T
     self.success[ids] = self.done[ids] = False
 
-  def advance(self, p, source, combo, active):
+  def advance(self, p, source, combo, active, items=None):
     active = active & ~self.done
     if not active.any():
       return np.zeros(self.n, bool)
@@ -165,6 +185,8 @@ class Scores:
       (abs(before['pos_x']) > self.edge) | (before['pos_y'] < self.floor)
     )
     mark('intercept', own & off)
+    if self.needles is not None:
+      self.needles.advance(self, p, items, active, hit, own, off)
     shine = own & off & hitlag & (actor['hitlag'] > 0) & np.isin(actor['action_id'], SHINE_START)
     shine &= (kind != 'armada_shine') | (old == 354)
     ev['shine'][active & hit] = 0
@@ -235,6 +257,9 @@ class Scores:
         & (ev['thrown'] == 0),
       )
       mark('escaped', wake & ~still & (ev['contact'] == 0))
+    # The float task starts in neutral. Its targets are already safe.
+    if self.needles is not None:
+      safe &= kind != needles.FLOAT
     mark(
       'recovered', safe & ~body & (~grab | (ev['release'] > 0)) & (~rescue | (ev['contact'] > 0))
     )
@@ -263,12 +288,18 @@ class Scores:
       | died
       | lost
       | (ev['escaped'] > 0)
-      | (t >= MAX_FRAMES)
+      | (t >= self.frame_limit)
       | (body & (ev['thrown'] > 0) & (t - ev['thrown'] > 65))
       | (grab & (ev['broke'] > 0) & (t - ev['broke'] >= 300))
       | (wake & (ev['contact'] > 0) & (span >= 120))
       | (save & (ev['contact'] > 0) & (span >= 180))
     )
+    if self.needles is not None and p.shape[1] == 4:
+      pair = active & (kind == needles.FLOAT)
+      # A single stock loss must not move the next drill into the middle
+      # of a rollout. ReplayPractice still honors actual match endings.
+      self.success[pair] = self.needles.times['joint'][pair] > 0
+      end[pair] = t[pair] >= self.frame_limit[pair]
     self.done |= end
     self.combo[active] = combo[active]
     self.prev[active] = p[active]
@@ -283,4 +314,6 @@ class Scores:
       and log['shine']
       and log['ko'] - log['shine'] <= 90
     )
+    if self.kind[i] in (needles.EDGE, needles.FLOAT):
+      log.update(self.needles.result(i, log))
     return log

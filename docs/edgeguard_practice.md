@@ -8,8 +8,8 @@ policy. Default roles instead train the attackers against the configured opponen
 
 ## Starts
 
-MSL owns the sampler in `src/runtime/scenario.c` and setup/boundaries in
-`src/runtime/edgeguard.c`. It invokes the source damage, fall, capture and throw
+The adapter samples starts in `slippi_ai/msl/native/runtime/scenario.c` and
+sets up the match and checks boundaries in the adjacent `edgeguard.c`. It invokes the source damage, fall, capture and throw
 entry callbacks. The default family mix is 60% launched hitstun, 30% actionable
 falling, and 10% low-percent throws. This is a first curriculum choice informed
 by the [human replay profile](research/edgeguard_replay_profile_2026_09_28.md),

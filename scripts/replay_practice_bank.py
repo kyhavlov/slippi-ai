@@ -13,13 +13,15 @@ from tempfile import NamedTemporaryFile
 from zipfile import ZipFile
 
 import numpy as np
-from melee_sim import replay, EnvBatch
+from slippi_ai.msl import replay, EnvBatch
 import zstandard
 from peppi_py import _read_slippi
 from tools.validation import admission
 from tools.validation.slpz import decompress_slpz
 from tools.validation.validate_replay import load_native
 
+from scripts.experimental.needle_openings import edge_opening, float_opening
+from slippi_ai.sim_env.experimental import needles
 from slippi_ai.sim_env.replay_bank import HISTORY, library_sha256
 from slippi_db.replay_situations import (
   UP_B_CHARGE,
@@ -36,15 +38,19 @@ from slippi_db.replay_situations import (
 # Each bank member stores the state immediately BEFORE the first live input.
 # The history includes six previous commands for the first recurrent decision.
 CHARACTERS = {1, 2, 5, 7, 9, 14, 15, 17, 18, 22}
-CATEGORIES = (
+SINGLES_CATEGORIES = (
   'fox_shine_gimp',
   'marth_gimp',
   'marth_finisher_ko',
   'armada_shine',
+  needles.EDGE,
+)
+CATEGORIES = SINGLES_CATEGORIES + (
   'teammate_wake',
   'teammate_save_candidate',
   'grab_break_ko',
   'throw_body_candidate',
+  needles.FLOAT,
 )
 SQL = """
 SELECT r.key, r.stage, r.archive, r.member, r.first_frame, r.players, r.mode, r.frames,
@@ -69,7 +75,10 @@ def candidates(db, roots, seed, seen, limit, tasks=()):
   paths = {}
   pools = defaultdict(list)
   for category in CATEGORIES:
-    mode = 'singles' if category in CATEGORIES[:4] else 'doubles'
+    # Preserve the default bank and its seeded draw order.
+    if category in (needles.EDGE, needles.FLOAT) and category not in tasks:
+      continue
+    mode = 'singles' if category in SINGLES_CATEGORIES else 'doubles'
     for row in db.execute(SQL, (category, mode)):
       r = dict(row)
       r['evidence'] = json.loads(r['evidence'])
@@ -272,7 +281,7 @@ def extract(r):
   start = (
     min(
       r['start'],
-      r['anchor'] - 110,
+      r['anchor'] - (200 if name == needles.EDGE else 110),
       ev.get('setup_frame', r['first_frame'] + r['start']) - r['first_frame'],
     )
     - HISTORY
@@ -327,11 +336,26 @@ def extract(r):
     if name == 'throw_body_candidate' and r['players'][order[3]] != ev['thrown_port']:
       raise ValueError('wrong captive')
   frame0 = r['first_frame'] + start
-  fork, setup = find_fork(r, p, h, frame0)
+  markers = {}
+  if name == needles.EDGE:
+    reason, fork, markers = edge_opening(r, frames, p, h)
+    if reason:
+      return reason, None
+    setup = fork + markers['human_jump']
+  elif name == needles.FLOAT:
+    if r['players'][order[2]] != r['ports'][1]:
+      raise ValueError('wrong float partner')
+    reason, fork, markers = float_opening(r, frames, p, h)
+    if reason:
+      return reason, None
+    setup = fork + markers['human_setup']
+  else:
+    fork, setup = find_fork(r, p, h, frame0)
   if not HISTORY <= fork < h:
     return 'no_time', None
   if n == 2:
-    if p[fork, 1]['char_id'] != (1 if name in ('fox_shine_gimp', 'armada_shine') else 18):
+    attacker = {'fox_shine_gimp': 1, 'armada_shine': 1, needles.EDGE: 7}
+    if p[fork, 1]['char_id'] != attacker.get(name, 18):
       return 'character', None
     if (
       name in ('up_b', 'dair', 'marth_gimp')
@@ -386,6 +410,7 @@ def extract(r):
     setup=setup - fork,
     hit=h - fork,
     length=end - start - fork - 1,
+    **markers,
   )
   return 'ok', (meta, [compressor.compress(buf) for buf in (snapshot, history, pads, suffix, ref)])
 

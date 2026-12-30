@@ -5,7 +5,7 @@ import json
 from functools import lru_cache
 from zipfile import ZipFile
 
-from melee_sim import _native, dtypes, replay
+from slippi_ai.msl import _native, dtypes, replay
 import numpy as np
 import zstandard
 
@@ -115,6 +115,11 @@ class RecordedBlock:
           encode_selected(agent.embed_controller, replay_inputs(self.history).future, mask),
           mask.copy(),
         )
-    self.history[self.cursor] = frame
+    # Copy records in bulk. Structured assignment walks every nested field.
+    dst = self.history[self.cursor]
+    if frame.dtype == dst.dtype and frame.flags.c_contiguous:
+      np.copyto(dst.view(np.uint8), frame.view(np.uint8))
+    else:
+      dst[:] = frame
     self.cursor = (self.cursor + 1) % 6
     return block

@@ -9,4 +9,4 @@ fi
 export MSL_ROOT
 export PYTHONPATH=".:$MSL_ROOT"
 export MSL_DATA_DIR="$MSL_ROOT/data"
-export MSL_CORE_LIBRARY="$MSL_ROOT/build/melee_core/python-release/libmelee_core.so"
+export MSL_CORE_LIBRARY="$PWD/build/msl/python-release/libmelee_core.so"

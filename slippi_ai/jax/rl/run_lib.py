@@ -791,9 +791,8 @@ def run(config: Config):
         if not required <= {c.value for c in characters}:
           raise ValueError(f'{spec.name}: missing practice character in policy pool')
       practice = spec.combo or spec.edgeguard
-      if practice is not None or spec.team_save is not None:
-        required = (set(practice.defenders) | set(practice.attackers or (1, 7)) if practice else
-                    set(spec.team_save.recoverers) | set(spec.team_save.others) | {1})
+      if practice is not None:
+        required = set(practice.defenders) | set(practice.attackers or (1, 7))
         if not required <= {c.value for c in characters}:
           raise ValueError(f'{spec.name}: practice characters must belong to its character pool')
       assignments = rng.integers(len(characters), size=(group.num_envs, group.num_players))
@@ -953,7 +952,6 @@ def run(config: Config):
     if sim_layout is not None:
       practice = dict(combo_practice=learner_manager.actor.combo_interval(),
                       edgeguard_practice=learner_manager.actor.edgeguard_interval(),
-                      team_save_practice=learner_manager.actor.team_save_interval(),
                       team_holds=learner_manager.actor.team_hold_interval())
       objectives = {g.name for g in sim_layout.groups
                     if g.scenario.type in scenario_lib.OBJECTIVE_TEAMS}
@@ -964,7 +962,7 @@ def run(config: Config):
       with open(os.path.join(expt_dir, 'practice_metrics.jsonl'), 'a') as f:
         f.write(_json_metrics(dict(step=epoch, time=time.time(), **practice)))
       extras['team_holds'] = practice['team_holds']
-      for kind in ('combo_practice', 'edgeguard_practice', 'team_save_practice'):
+      for kind in ('combo_practice', 'edgeguard_practice'):
         extras[kind] = {key: values for key, values in practice[kind].items()
                         if key == 'all' or key.startswith('defender_policy/')}
     if learner_manager.win_calibration is not None:

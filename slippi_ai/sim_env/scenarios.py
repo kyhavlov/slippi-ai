@@ -14,10 +14,10 @@ from slippi_ai.sim_env.observations import TEAM_IDS
 # Team that earns the terminal reward when the objective is met.
 NATIVE_OBJECTIVE_TEAMS = {
     'armada_shine': 1, 'tech_chase': 1, 'rest_punish': 1, 'rest_wake': 0}
-OBJECTIVE_TEAMS = {**NATIVE_OBJECTIVE_TEAMS, 'replay_1v1': 1, 'replay_2v2': 1}
+OBJECTIVE_TEAMS = {**NATIVE_OBJECTIVE_TEAMS, 'replay_1v1': 1, 'replay_2v2': 1, 'target_switch': 1, 'ledge_save': 1, 'puff_wake': 1}
 PLAYER_COUNTS = {'1v1': 2, '2v1': 3, '2v2': 4, 'combo': 3, 'edgeguard_1v1': 2, 'edgeguard_2v1': 3,
-                 'team_save': 4, 'armada_shine': 2, 'tech_chase': 2, 'rest_punish': 2,
-                 'rest_wake': 4, 'replay_1v1': 2, 'replay_2v2': 4}
+                 'armada_shine': 2, 'tech_chase': 2, 'rest_punish': 2,
+                 'rest_wake': 4, 'replay_1v1': 2, 'replay_2v2': 4, 'target_switch': 4, 'ledge_save': 3, 'puff_wake': 4}
 CHARACTERS = (1, 22, 7, 18, 2, 9, 15, 14)
 POLICIES = ('main', 'opponent', 'teacher')
 
@@ -25,6 +25,7 @@ POLICIES = ('main', 'opponent', 'teacher')
 @dataclasses.dataclass(frozen=True)
 class Combo:
   allow_edgeguard: bool = False
+  platform_grabs: bool = False
   defenders: tuple[int, ...] = (1, 22, 7, 18, 2, 9, 15, 14)
   attackers: tuple[int, ...] = ()  # Empty preserves the Fox/Sheik pair.
   attacker_max_percent: int = 0
@@ -61,29 +62,6 @@ class Edgeguard:
       raise ValueError('Edgeguard start must be mixed, launch, fall, or throw')
 
 
-# Characters whose committed up-B the team-save recovery script supports.
-TEAM_SAVE_RECOVERERS = (1, 22, 2, 7, 18)
-
-
-@dataclasses.dataclass(frozen=True)
-class TeamSave:
-  """A teammate (player 0) recovering with up-B toward a ledge an opponent
-  (player 1, Fox) is hogging; player 3 can save them with a refreshing hit
-  while player 2 starts out of the way.
-
-  Each reset samples the recoverer from `recoverers` and the free opponent and
-  saver from `others`. An empty pool keeps the caller's character there.
-  """
-  recoverers: tuple[int, ...] = TEAM_SAVE_RECOVERERS
-  others: tuple[int, ...] = CHARACTERS
-
-  def __post_init__(self):
-    if not set(self.recoverers) <= set(TEAM_SAVE_RECOVERERS):
-      raise ValueError('Team save recoverers must be spacies, Falcon, Sheik or Marth')
-    if not set(self.others) <= set(CHARACTERS):
-      raise ValueError('Team save savers and free opponents must be supported practice characters')
-
-
 @dataclasses.dataclass(frozen=True)
 class Capture:
   capacity: int = 32
@@ -92,6 +70,18 @@ class Capture:
   def __post_init__(self):
     if self.capacity < 1 or self.warmup < 1:
       raise ValueError('Endgame capture capacity and warmup must be positive')
+
+
+@dataclasses.dataclass(frozen=True)
+class LedgeOpening:
+  type: str
+  probability: float
+
+  def __post_init__(self):
+    if self.type not in ('shine', 'occupied'):
+      raise ValueError(f'Unknown ledge opening: {self.type}')
+    if type(self.probability) not in (int, float) or not 0 <= self.probability <= 1:
+      raise ValueError('Ledge opening probabilities must be in [0, 1]')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -110,20 +100,61 @@ class Scenario:
   capture: Capture | None = None
   combo: Combo | None = None
   edgeguard: Edgeguard | None = None
-  team_save: TeamSave | None = None
   bank: str = ''
   tasks: tuple[str, ...] = ()
   balance_demonstrations: bool = False
+  live_armada_defender: bool = False
+  ledge_openings: tuple[LedgeOpening, ...] | None = None
+  wake_bonus: float | None = None  # Peak credit in stocks for the helper only.
+  ledge_max_percent: int = 0  # Zero keeps the original undamaged start.
 
   def __post_init__(self):
     if self.type not in PLAYER_COUNTS:
       raise ValueError(f'Unknown scenario type: {self.type}')
-    if self.type.startswith('replay_'):
+    if self.type == 'puff_wake':
+      if not self.bank or self.tasks or self.characters or self.balance_demonstrations:
+        raise ValueError('Puff wake requires its generated bank and full character pool')
+      if self.max_frames is not None:
+        raise ValueError('Puff wake uses the Rest practice stopping conditions')
+      if self.stocks not in (0, 4) or (self.policies and self.policies != ('main',) * 4):
+        raise ValueError('Puff wake uses four stocks and the current policy for all players')
+      if self.wake_bonus is None:
+        object.__setattr__(self, 'wake_bonus', .1)
+    if self.wake_bonus is not None:
+      if self.type not in ('puff_wake', '2v2'):
+        raise ValueError('Only puff_wake and 2v2 accept wake_bonus')
+      if not math.isfinite(self.wake_bonus) or self.wake_bonus < 0:
+        raise ValueError('Wake bonus must be finite and nonnegative')
+    if self.type == 'target_switch':
+      if not self.bank or self.tasks or self.balance_demonstrations:
+        raise ValueError('Target switching requires a start bank without task filters')
+      if self.stocks not in (0, 4) or self.max_frames is not None:
+        raise ValueError('Target switching uses four stocks and a 360-frame live continuation')
+    elif self.type.startswith('replay_'):
       from slippi_ai.sim_env.replay_scores import SINGLES, DOUBLES
       if not self.bank or not set(self.tasks) <= set(SINGLES if self.num_players == 2 else DOUBLES):
         raise ValueError('Replay practice requires a bank and compatible tasks')
-    elif self.bank or self.tasks or self.balance_demonstrations:
+    elif self.type != 'puff_wake' and (self.bank or self.tasks or self.balance_demonstrations):
       raise ValueError('Only replay scenarios accept bank or tasks')
+    if self.ledge_openings is not None:
+      if self.type != 'ledge_save':
+        raise ValueError('Only ledge_save accepts ledge_openings')
+      if len({entry.type for entry in self.ledge_openings}) != len(self.ledge_openings):
+        raise ValueError('Duplicate ledge opening type')
+      if not math.isclose(math.fsum(entry.probability for entry in self.ledge_openings), 1.):
+        raise ValueError('Ledge opening probabilities must sum to 1')
+    elif self.type == 'ledge_save':
+      object.__setattr__(self, 'ledge_openings', (LedgeOpening('shine', 1.),))
+    if type(self.ledge_max_percent) is not int or (self.ledge_max_percent and (
+        self.type != 'ledge_save' or not 5 <= self.ledge_max_percent <= 150)):
+      raise ValueError('ledge_max_percent must be 0 or 5..150 for ledge_save')
+    if self.type == 'ledge_save':
+      if self.stocks not in (0, 1) or self.characters:
+        raise ValueError('Ledge saves use the generated roster and one stock per ally')
+      if self.policies and self.policies != ('main',) * 3:
+        raise ValueError('Ledge saves train all three players after their handoffs')
+    if self.live_armada_defender and (self.type != 'replay_1v1' or self.tasks != ('armada_shine',)):
+      raise ValueError('Live Armada defense requires a dedicated Armada shine replay group')
     if not self.name:
       object.__setattr__(self, 'name', self.type)
     if not self.name or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-' for c in self.name):
@@ -131,15 +162,16 @@ class Scenario:
     if not math.isfinite(self.weight) or self.weight < 0:
       raise ValueError('Scenario weight must be finite and nonnegative')
     if self.stocks == 0:
-      object.__setattr__(self, 'stocks', 1 if self.type in ('2v1', 'combo', 'edgeguard_2v1', 'armada_shine') else 4)
+      object.__setattr__(self, 'stocks', 1 if self.type in ('ledge_save', '2v1', 'combo', 'edgeguard_2v1', 'armada_shine') else 4)
     if type(self.stocks) is not int or not 1 <= self.stocks <= 255:
       raise ValueError('Scenario stocks must be an integer in 1..255')
     if self.max_frames is not None and (type(self.max_frames) is not int or self.max_frames < -1):
       raise ValueError('Scenario max_frames must be -1 or a nonnegative frame limit')
     if not self.policies:
-      # Save and wake drills train both teams. Scripted inputs are excluded.
+      # These drills can run a single policy on every seat. The rollout worker
+      # separately masks scripted frames and any inference-only seats.
       main_team = int(self.is_practice)
-      object.__setattr__(self, 'policies', ('main',) * 4 if self.type in ('team_save', 'rest_wake') else tuple(
+      object.__setattr__(self, 'policies', ('main',) * self.num_players if self.type in ('rest_wake', 'target_switch', 'ledge_save', 'puff_wake') else tuple(
           'main' if team == main_team else 'opponent' for team in TEAM_IDS[self.num_players]))
     if len(self.policies) != self.num_players or not set(self.policies) <= set(POLICIES):
       raise ValueError('Scenario policies must assign main, opponent, or teacher to every player')
@@ -157,14 +189,6 @@ class Scenario:
         object.__setattr__(self, 'edgeguard', Edgeguard())
     elif self.edgeguard is not None:
       raise ValueError('Edgeguard setup requires an edgeguard scenario')
-    if self.type == 'team_save':
-      if self.team_save is None:
-        object.__setattr__(self, 'team_save', TeamSave())
-      # A save is worth one stock (a team-format stock is 0.5 per perspective).
-      if 'escape_reward' not in self.reward:
-        object.__setattr__(self, 'reward', dict(self.reward, escape_reward=.5))
-    elif self.team_save is not None:
-      raise ValueError('Team save setup requires a team_save scenario')
     if self.type in ('rest_punish', 'rest_wake') and not set(self.characters) <= set(CHARACTERS):
       raise ValueError('Rest practice requires supported practice characters')
     if self.type in NATIVE_OBJECTIVE_TEAMS:
@@ -186,15 +210,33 @@ class Scenario:
     return PLAYER_COUNTS[self.type]
 
   @property
+  def learning_players(self):
+    """Main-policy seats contributing losses after the scripted opening."""
+    return 1 if self.type == 'puff_wake' else self.policies.count('main')
+
+  @property
   def is_practice(self):
-    return (self.type in OBJECTIVE_TEAMS or self.type in ('combo', 'team_save')
+    return (self.type in OBJECTIVE_TEAMS or self.type == 'combo'
             or self.type.startswith('edgeguard_'))
+
+  @property
+  def scripted_chunks(self):
+    return bool(self.bank) or self.type == 'ledge_save'
 
   @property
   def replay_inputs(self):
     return self.is_practice or bool(self.source) or self.capture is not None
 
   def make_runtime(self, owner, bank, action_delay, trace_directory):
+    if self.type == 'puff_wake':
+      from slippi_ai.sim_env.experimental.puff_wake import PuffWake
+      return PuffWake(owner, self, bank, action_delay, trace_directory)
+    if self.type == 'ledge_save':
+      from slippi_ai.sim_env.experimental.ledge_training import LedgeSave
+      return LedgeSave(owner, self, bank, action_delay, trace_directory)
+    if self.type == 'target_switch':
+      from slippi_ai.sim_env.target_switch import TargetSwitch
+      return TargetSwitch(owner, self, bank, action_delay, trace_directory)
     if self.bank:
       from slippi_ai.sim_env.replay_runtime import ReplayPractice
       return ReplayPractice(owner, self, bank, action_delay, trace_directory)
@@ -203,6 +245,9 @@ class Scenario:
     return runtime(owner, self, bank, action_delay, trace_directory)
 
   def make_metrics(self, directory):
+    if self.type == 'ledge_save':
+      from slippi_ai.sim_env.experimental.ledge_training import LedgeSaveMetrics
+      return LedgeSaveMetrics(directory, self.ledge_openings)
     if self.type in OBJECTIVE_TEAMS:
       from slippi_ai.sim_env.practice import ObjectiveMetrics
       return ObjectiveMetrics(directory)
@@ -219,6 +264,15 @@ def _characters(values):
 
 def from_dict(values):
   values = dict(values)
+  # Older checkpoints serialized this null field even for ordinary matches.
+  if values.get('team_save') is None:
+    values.pop('team_save', None)
+  if values.get('ledge_openings') is not None:
+    entries = values['ledge_openings']
+    if not isinstance(entries, list) or not all(
+        isinstance(entry, dict) and entry.keys() == {'type', 'probability'} for entry in entries):
+      raise ValueError('ledge_openings requires a list of type and probability pairs')
+    values['ledge_openings'] = tuple(LedgeOpening(**entry) for entry in entries)
   if values.get('combo') is not None:
     combo = dict(values['combo'])
     for name in ('defenders', 'attackers'):
@@ -231,12 +285,6 @@ def from_dict(values):
       if name in edgeguard:
         edgeguard[name] = _characters(edgeguard[name])
     values['edgeguard'] = Edgeguard(**edgeguard)
-  if values.get('team_save') is not None:
-    team_save = dict(values['team_save'])
-    for name in ('recoverers', 'others'):
-      if name in team_save:
-        team_save[name] = _characters(team_save[name])
-    values['team_save'] = TeamSave(**team_save)
   if values.get('capture') is not None:
     values['capture'] = Capture(**values['capture'])
   if 'tasks' in values:

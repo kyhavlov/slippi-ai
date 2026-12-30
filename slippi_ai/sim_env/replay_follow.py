@@ -7,8 +7,9 @@ from slippi_db.replay_situations import HELD, HOLDING, SHIELD_BREAK, PUFF_REST
 
 AFTERMATH = 60
 TIMEOUT = 360
+TRIGGER_LIMIT = 240
 # Leave up to four seconds to establish the key event, then six for follow-up.
-MAX_LIVE = max(MAX_FRAMES, 240 + TIMEOUT + AFTERMATH)
+MAX_LIVE = max(MAX_FRAMES, TRIGGER_LIMIT + TIMEOUT + AFTERMATH)
 
 
 class FollowThrough:
@@ -35,7 +36,29 @@ class FollowThrough:
       x[ids] = 0
     self.stock[ids] = slots[ids, self.scores.target[ids]]['stocks']
 
+  def safe_steps(self, live):
+    """Number of inputs until the earliest possible scripted stop.
+
+    Only drills that use the aftermath clock have a guaranteed interval.
+    An unknown trigger, safety or death cannot predate the next frame.
+    """
+    if not np.isin(self.scores.kind[live], (
+        'grab_break_ko', 'rest', 'shield_break', 'teammate_save_candidate',
+        'fox_shine_gimp', 'armada_shine')).all():
+      return 1
+    t = self.frames
+    trigger = np.minimum(np.where(self.trigger > 0, self.trigger, t + 1), TRIGGER_LIMIT)
+    death = np.where(self.death > 0, self.death, t + 1)
+    safe = np.where(self.safe > 0, self.safe, t + 1)
+    deadline = np.minimum(trigger + TIMEOUT, np.minimum(death, safe) + AFTERMATH)
+    return max(1, int(np.min((deadline - t)[live])))
+
   def advance(self, slots, active):
+    end, _ = self._advance(slots, active)
+    return end
+
+  def _advance(self, slots, active):
+    """Return the normal boundary and current safety, distinct from first safety."""
     scores = self.scores
     t = self.frames
     t[active] += 1
@@ -67,15 +90,16 @@ class FollowThrough:
       | (shine & ((scores.events['hit'] > 0) | (t >= 120))),
     )
     safe = recovery_safe(target, dead, active, scores.edge, scores.floor, self.ground, self.center)
-    mark(self.safe, safe & (self.death == 0) & (shine | save | (wake & ~disabled)))
+    safe &= (self.death == 0) & (shine | save | (wake & ~disabled))
+    mark(self.safe, safe)
     # A stock loss during the recovery tail takes precedence over earlier safety.
-    deadline = np.minimum(np.where(self.trigger > 0, self.trigger, 240), 240) + TIMEOUT
+    deadline = np.minimum(np.where(self.trigger > 0, self.trigger, TRIGGER_LIMIT), TRIGGER_LIMIT) + TIMEOUT
     end = np.where(
       self.death > 0,
       t >= self.death + AFTERMATH,
       np.where(self.safe > 0, t >= self.safe + AFTERMATH, t >= deadline),
     )
-    return active & np.where(grab | wake | save | shine, end, scores.done)
+    return active & np.where(grab | wake | save | shine, end, scores.done), safe
 
   def result(self, i):
     return dict(

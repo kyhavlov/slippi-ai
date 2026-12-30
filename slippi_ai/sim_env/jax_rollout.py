@@ -11,7 +11,7 @@ import typing as tp
 import jax
 import jax.numpy as jnp
 import melee
-from melee_sim import reward as native_reward
+from slippi_ai.msl import reward as native_reward
 import numpy as np
 
 from slippi_ai import observations, controller_nerfs
@@ -306,9 +306,6 @@ class JaxSimRolloutWorker:
         g.scenario.type == 'combo' for g in self.layout.groups) else None)
     self._edgeguard_metrics = (PracticeMetrics(edgeguard=True) if any(
         g.scenario.edgeguard is not None for g in self.layout.groups) else None)
-    # Team saves: the recoverer is the "defender", so ko_rate is the failure rate.
-    self._team_save_metrics = (PracticeMetrics() if any(
-        g.scenario.team_save is not None for g in self.layout.groups) else None)
     self._hold_metrics = team_holds.Metrics()
     self._scenario_metrics = {}
     for group in self.layout.groups:
@@ -802,8 +799,6 @@ class JaxSimRolloutWorker:
         [game for game in completed if game.get('mode') == 'combo_practice']))
     if self._edgeguard_metrics is not None:
       self._edgeguard_metrics.record([game for game in completed if game.get('mode') == 'edgeguard'])
-    if self._team_save_metrics is not None:
-      self._team_save_metrics.record([game for game in completed if game.get('mode') == 'team_save'])
     return trajectories, {
         'modes': mode_stats,
         'combo_practice': combo_stats,
@@ -854,12 +849,6 @@ class JaxSimRolloutWorker:
 
   def edgeguard_interval(self):
     return {} if self._edgeguard_metrics is None else self._edgeguard_metrics.flush()
-
-  def team_save_summary(self):
-    return {} if self._team_save_metrics is None else self._team_save_metrics.summary()
-
-  def team_save_interval(self):
-    return {} if self._team_save_metrics is None else self._team_save_metrics.flush()
 
   def scenario_summary(self):
     return {name: metrics.summary() for name, metrics in self._scenario_metrics.items()}
