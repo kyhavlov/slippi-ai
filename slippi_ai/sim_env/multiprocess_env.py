@@ -10,7 +10,7 @@ import dataclasses
 import math
 import multiprocessing as mp
 from multiprocessing.process import BaseProcess
-from multiprocessing.synchronize import Event
+from multiprocessing.synchronize import Event, Semaphore
 from multiprocessing import shared_memory
 import queue
 from pathlib import Path
@@ -28,6 +28,8 @@ from slippi_ai.sim_env.matchmaking import ASSIGNMENT_DTYPE
 from slippi_ai.sim_env.observations import (
     GameBatchBuffer,
     GameBatch,
+    observation_dtype,
+    observation_views,
     trajectory_buffer_from_struct,
 )
 from slippi_ai.types import Controller, reify_tuple_type
@@ -168,6 +170,46 @@ def _safe_close(process: BaseProcess, timeout: float = 5):
   process.join(timeout=timeout)
   process.close()
 
+def _project_ports(rows, starts, count):
+  """View just this worker's columns as a single structured assignment.
+
+  Each field covers count consecutive lanes of one perspective. NumPy
+  pairs fields by name even when source and destination strides differ.
+  No field includes another worker's columns or alignment padding.
+  """
+  names, formats, offsets = [], [], []
+  for name, (field, offset) in rows.dtype.fields.items():
+    dtype, _ = field.subdtype
+    for port, start in enumerate(starts):
+      names.append(f'{name}_{port}')
+      formats.append((dtype, (count,)))
+      offsets.append(offset + int(start) * dtype.itemsize)
+  return rows.view(np.dtype(dict(names=names, formats=formats, offsets=offsets,
+                                 itemsize=rows.dtype.itemsize)))
+
+
+class PracticeCommands:
+  """Known inputs at a decision, in the same ring as the published POST.
+
+  Store only practice seats. A worker writes the committed queue and
+  the scripted prefix of the next prediction before releasing its slot.
+  """
+
+  def __init__(self, context, size, depth, delay, skip):
+    from slippi_ai.msl import dtypes
+    self.skip = skip
+    self.dtype = np.dtype([('count', 'u1'), ('pads', dtypes.controller_player_dtype(), (delay + skip,))])
+    self.size = size
+    self.storage = context.RawArray('B', depth * size * self.dtype.itemsize)
+
+  def view(self):
+    return np.frombuffer(self.storage, self.dtype).reshape(-1, self.size)
+
+  def shard(self, group, start, lanes):
+    rows = self.view()[:, start:start + group.num_players * group.num_envs]
+    return rows.reshape(len(rows), group.num_players, group.num_envs)[:, :, lanes]
+
+
 class MultiprocessSimEnvironment:
   """Process-sharded `SimBatchedEnvironment` wrapper for JAX rollout."""
 
@@ -179,14 +221,20 @@ class MultiprocessSimEnvironment:
       players: tp.Sequence[sim_env.PlayerConfigs],
       stage: tp.Sequence[melee.Stage],
       frame_buffer_length: int = 128,
+      queued_delay: int = 0,
+      sim_window: int = 1,
+      trajectory=None,
+      view_columns=None,
       runahead: int = 0,  # number of extra actions that can be pushed
-      max_frame_id: int = -1,
+      max_frame_id: int | None = None,
       data_dir: str | None = None,
       fake: bool = False,
       seed_offset: int = 0,
       stocks: int | tp.Sequence[int] = 4,
       layout: Layout | None = None,
       action_delay: int = 0,
+      practice_skip: int = 0,
+      handoff_only: bool = False,
       collect_combat_stats: bool = False,
       collect_team_holds: bool = False,
       stop_after_game: bool = False,
@@ -215,6 +263,10 @@ class MultiprocessSimEnvironment:
     # same blocks and fill only their shard, so rollout can read one global
     # GameBatch without gathering per-worker Python objects every frame.
 
+    if type(sim_window) is not int or sim_window < 1 or (sim_window > 1 and (
+        trajectory is None or sim_window >= runahead or sim_window > queued_delay
+        or game_capture is not None or stop_after_game or fake)):
+      raise ValueError('Native training windows require sufficient queued inputs and a trajectory')
     self._env_runahead = runahead + 1
     self.layout = layout or Layout.from_players(players, stocks)
     self.layout.validate_players(players)
@@ -233,13 +285,20 @@ class MultiprocessSimEnvironment:
         for i, port in enumerate(self._ports)
     }
 
-    self._obs_alloc = allocate(GameBatch, (self._env_runahead, num_players))
-    self._obs_buffer = trajectory_buffer_from_struct(self._obs_alloc.arrays)
+    self._misc_owner = SharedArrayOwner()
+    if trajectory is None:
+      rows = self._misc_owner.array((self._env_runahead,), observation_dtype(num_players))
+      self._frame = 0
+    else:
+      # The first observation is also the previous rollout's bootstrap.
+      # Advance the observation cursor independently of the shorter input ring.
+      rows = trajectory.rows(num_players)
+      self._frame = len(rows) - 1
+    self._obs_buffer = trajectory_buffer_from_struct(observation_views(rows))
 
     self._action_alloc = allocate(Controller, (self._env_runahead, num_players))
     self._action_buffer = trajectory_buffer_from_struct(self._action_alloc.arrays)
 
-    self._misc_owner = SharedArrayOwner()
     self._episode_ids = self._misc_owner.array((self._num_envs,), np.int64)
     self._reward_buffer = self._misc_owner.array(
         (self._env_runahead, num_players), native_reward.FRAME_DTYPE)
@@ -250,17 +309,18 @@ class MultiprocessSimEnvironment:
     self._assignment_buffer = self._misc_owner.array(
         (self._env_runahead, num_players), ASSIGNMENT_DTYPE)
 
-    # Parent sets the target trajectory frame before releasing workers. Workers
-    # fill their shard of that frame, then parent marks it current after the
-    # observation barrier completes.
+    # Inputs, metadata and semaphores always use the short ring. Only
+    # observation storage can span the full trajectory.
     self._obs_index = 0
     self._action_index = 0
     self._pushed_minus_popped = 1
 
-    # Each ring slot has events for publishing actions and completed observations.
+    # Each slot has a single writer and reader. One semaphore token hands
+    # off the entire shard. A peek returns the token for the following pop.
     self._context = mp.get_context('spawn')
     self.endgame_banks = {}
     self._replay_raw = None
+    self._replay_buffer = None
     self.replay_inputs = None
     if self.layout.uses_replay:
       from slippi_ai.sim_env.endgames import EndgameBank, REPLAY_DTYPE, replay_inputs
@@ -269,14 +329,27 @@ class MultiprocessSimEnvironment:
         if capture is not None:
           self.endgame_banks[group.name] = EndgameBank(
               self._context, capture.capacity, capture.warmup, controller_nerfs=execution_enabled)
-      self._replay_raw = self._misc_owner.array((self._env_runahead, num_players), REPLAY_DTYPE)
-      self._replay_buffer = trajectory_buffer_from_struct(replay_inputs(self._replay_raw))
+      dtype = np.uint16 if handoff_only else REPLAY_DTYPE
+      self._replay_raw = self._misc_owner.array((self._env_runahead, num_players), dtype)
+      if not handoff_only:
+        self._replay_buffer = trajectory_buffer_from_struct(replay_inputs(self._replay_raw))
+    self.practice_commands = None
+    if practice_skip:
+      self.practice_index = np.full(num_players, -1, np.int32)
+      size = 0
+      for group in self.layout.groups:
+        if group.scenario.is_practice:
+          end = size + group.num_players * group.num_envs
+          self.practice_index[group.player_slice] = np.arange(size, end)
+          size = end
+      self.practice_commands = PracticeCommands(
+          self._context, size, self._env_runahead, action_delay, practice_skip)
     self._obs_written_events = [
-        [self._context.Event() for _ in range(self._num_workers)]
+        [self._context.Semaphore(0) for _ in range(self._num_workers)]
         for _ in range(self._env_runahead)
     ]
     self._action_written_events = [
-        [self._context.Event() for _ in range(self._num_workers)]
+        [self._context.Semaphore(0) for _ in range(self._num_workers)]
         for _ in range(self._env_runahead)
     ]
     self._stop_event = self._context.Event()
@@ -293,6 +366,11 @@ class MultiprocessSimEnvironment:
     # remains global: [all port-1 perspectives, all port-2 perspectives].
     for worker_id, (group, start, stop) in enumerate(shards):
 
+      # Passing per-seat maps to each subprocess can fill the spawn
+      # pipe, serializing Python imports across the entire worker pool.
+      starts = (() if trajectory is None else
+                tuple(map(int, view_columns[group.player_slice][::group.num_envs])))
+      commands = self.practice_commands if group.scenario.is_practice else None
       obs_events = [event[worker_id] for event in self._obs_written_events]
       action_events = [event[worker_id] for event in self._action_written_events]
 
@@ -312,7 +390,10 @@ class MultiprocessSimEnvironment:
               scenario_trace_dir=(str(Path(scenario_trace_dir) / group.name / 'traces')
                                   if scenario_trace_dir and start == group.start
                                   else None),
-              replay_enabled=self._replay_raw is not None,
+              replay_dtype=None if self._replay_raw is None else self._replay_raw.dtype,
+              practice_commands=commands,
+              practice_start=int(self.practice_index[group.player_start]) if commands else 0,
+              view_starts=starts,
               game_capture=game_capture,
               action_delay=action_delay,
               collect_combat_stats=collect_combat_stats,
@@ -324,10 +405,13 @@ class MultiprocessSimEnvironment:
               stages=stage[start:stop],
               frame_buffer_length=frame_buffer_length,
               env_runahead=self._env_runahead,
+              queued_delay=queued_delay,
+              sim_window=sim_window,
+              trajectory=trajectory,
               max_frame_id=max_frame_id,
               data_dir=data_dir,
               fake=fake,
-              obs_specs=self._obs_alloc.specs,
+              num_players=num_players,
               action_specs=self._action_alloc.specs,
               misc_specs=self._misc_owner.specs,
               obs_written_events=obs_events,
@@ -349,7 +433,7 @@ class MultiprocessSimEnvironment:
       raise RuntimeError('Forced adjudication requires a consumed one-game observation')
     self._finish_event.set()
     for event in self._action_written_events[self._action_index]:
-      event.set()
+      event.release()
     for event in self._finish_ack:
       while not event.wait(timeout=.1):
         self._check_worker_errors()
@@ -364,13 +448,11 @@ class MultiprocessSimEnvironment:
     for events in self._action_written_events:
       for process, event in zip(self._processes, events):
         if process.is_alive():
-          event.set()
+          event.release()
     for process in self._processes:
       _safe_close(process, timeout=60 if self._game_capture is not None else 5)
-    self._obs_alloc.close()
     self._action_alloc.close()
     self._misc_owner.close()
-    self._obs_alloc.unlink()
     self._action_alloc.unlink()
     self._misc_owner.unlink()
 
@@ -380,14 +462,12 @@ class MultiprocessSimEnvironment:
     Workers run up to `runahead` steps behind the pushed actions, so a slot
     may not have been written yet even though its action has been consumed.
     """
-    # TODO: is there a more efficient way to do this? A semaphore could work
-    # but it doesn't allow you to acquire N at once.
     self._check_worker_errors()
     for event in self._obs_written_events[index]:
-      while not event.wait(timeout=0.1):
+      while not event.acquire(timeout=0.1):
         self._check_worker_errors()
-      if clear:
-        event.clear()
+      if not clear:
+        event.release()
 
   def pop(self) -> GameBatch:
     self._check_worker_errors()
@@ -398,15 +478,19 @@ class MultiprocessSimEnvironment:
 
     self._wait_obs_written(self._obs_index, clear=True)
 
-    game_batch = self._obs_buffer.slots[self._obs_index]
+    game_batch = self._obs_buffer.slots[self._frame]
+    self._frame = (self._frame + 1) % len(self._obs_buffer)
     self.reward_data = self._reward_buffer[self._obs_index]
     self.outcome = self._outcome_buffer[self._obs_index]
     self.assignments = self._assignment_buffer[self._obs_index]
     self.team_pass_data = self._team_pass_buffer[self._obs_index]
     self.team_hold_data = self._team_hold_buffer[self._obs_index]
     if self._replay_raw is not None:
-      self.replay_inputs = self._replay_buffer.slots[self._obs_index]
+      if self._replay_buffer is not None:
+        self.replay_inputs = self._replay_buffer.slots[self._obs_index]
       self.replay_frame = self._replay_raw[self._obs_index]
+    if self.practice_commands is not None:
+      self.commands = self.practice_commands.view()[self._obs_index]
     self._obs_index = (self._obs_index + 1) % self._env_runahead
     return game_batch
 
@@ -429,14 +513,35 @@ class MultiprocessSimEnvironment:
             controller, self._action_buffer.slots[self._action_index])
 
     for event in self._action_written_events[self._action_index]:
-      event.set()
+      event.release()
 
     self._action_index = (self._action_index + 1) % self._env_runahead
+
+  def push_window(self, count, blocks):
+    """Publish a committed block directly into shared physical seat order."""
+    if count < 1 or self._pushed_minus_popped + count > self._env_runahead:
+      raise RuntimeError('Action window exceeds the shared ring')
+    self._check_worker_errors()
+    start = self._action_index
+    stop = start + count
+    for cols, controls in blocks:
+      def write(dst, src):
+        if stop <= self._env_runahead:
+          dst[start:stop, cols] = src
+        else:
+          n = self._env_runahead - start
+          dst[start:, cols] = src[:n]
+          dst[:count-n, cols] = src[n:]
+      fast_map(write, self._action_buffer.time_major, controls)
+    self._pushed_minus_popped += count
+    for i in range(start, stop):
+      for event in self._action_written_events[i % self._env_runahead]:
+        event.release()
+    self._action_index = stop % self._env_runahead
 
   def peek(self) -> GameBatch:
     if not (self._pushed_minus_popped > 0):
       raise RuntimeError('no observations available')
-    # Don't clear the events so that a subsequent pop() also completes.
     self._wait_obs_written(self._obs_index, clear=False)
     self.reward_data = self._reward_buffer[self._obs_index]
     self.outcome = self._outcome_buffer[self._obs_index]
@@ -444,9 +549,10 @@ class MultiprocessSimEnvironment:
     self.team_pass_data = self._team_pass_buffer[self._obs_index]
     self.team_hold_data = self._team_hold_buffer[self._obs_index]
     if self._replay_raw is not None:
-      self.replay_inputs = self._replay_buffer.slots[self._obs_index]
+      if self._replay_buffer is not None:
+        self.replay_inputs = self._replay_buffer.slots[self._obs_index]
       self.replay_frame = self._replay_raw[self._obs_index]
-    return self._obs_buffer.slots[self._obs_index]
+    return self._obs_buffer.slots[self._frame]
 
   def active_games(self) -> list[dict[str, int | str]]:
     return [
@@ -502,7 +608,10 @@ def _worker_main(
     endgame_bank,
     controller_nerfs,
     scenario_trace_dir,
-    replay_enabled,
+    replay_dtype,
+    practice_commands,
+    practice_start,
+    view_starts,
     game_capture,
     action_delay: int,
     collect_combat_stats: bool,
@@ -514,14 +623,17 @@ def _worker_main(
     stages: tp.Sequence[melee.Stage],
     frame_buffer_length: int,
     env_runahead: int,
-    max_frame_id: int,
+    queued_delay: int,
+    sim_window: int,
+    trajectory,
+    max_frame_id: int | None,
     data_dir: str | None,
     fake: bool,
-    obs_specs: GameBatch,
+    num_players: int,
     action_specs: Controller,
     misc_specs: tp.Sequence[SharedArraySpec],
-    obs_written_events: list[Event],
-    action_written_events: list[Event],
+    obs_written_events: list[Semaphore],
+    action_written_events: list[Semaphore],
     stop_event: Event,
     finish_event: Event,
     finish_ack: Event,
@@ -529,20 +641,35 @@ def _worker_main(
     completed_counts,
     error_queue: mp.Queue,
 ):
-  obs_alloc = alloc_from_specs(obs_specs)
   action_alloc = alloc_from_specs(action_specs)
   misc_attacher = SharedArrayAttacher(misc_specs)
   env = None
   recorder = None
   try:
-    obs_buffer = trajectory_buffer_from_struct(obs_alloc.arrays)
-    assert len(obs_buffer) == env_runahead
+    rows = (misc_attacher.array((env_runahead,), observation_dtype(num_players))
+            if trajectory is None else trajectory.rows(num_players))
     assert len(obs_written_events) == env_runahead
 
     group_slice = slice(offset - group.start, offset - group.start + batch_size)
+    target = group_slice
+    view_slice = group.player_slice
+    scatter = None
+    storage = rows
+    if trajectory is not None:
+      if np.all(np.diff(view_starts) == group.num_envs):
+        view_slice = slice(view_starts[0], view_starts[-1] + group.num_envs)
+      else:
+        # The native writer and its animation filter use one regular
+        # stride across perspectives. Only mixed teams need staging.
+        storage = np.zeros(1, observation_dtype(batch_size * group.num_players))
+        starts = np.asarray(view_starts) + group_slice.start
+        scatter = _project_ports(rows, starts, batch_size)
+        source = _project_ports(storage, np.arange(group.num_players) * batch_size, batch_size)
+        target = slice(0, batch_size)
+        view_slice = slice(None)
+    obs_buffer = trajectory_buffer_from_struct(observation_views(storage))
     game_batch_buffers = [
-        GameBatchBuffer(slice_map(group.player_slice, game_batch), group.num_players,
-                        env_slice=group_slice)
+        GameBatchBuffer(slice_map(view_slice, game_batch), group.num_players, env_slice=target)
         for game_batch in obs_buffer.slots]
 
     action_buffer = trajectory_buffer_from_struct(action_alloc.arrays)
@@ -551,18 +678,25 @@ def _worker_main(
 
     episode_ids = misc_attacher.array((total_envs,), np.int64)
     reward_slots = misc_attacher.array(
-        (env_runahead, obs_buffer.slots[0].needs_reset.size), native_reward.FRAME_DTYPE)
+        (env_runahead, num_players), native_reward.FRAME_DTYPE)
     outcome_slots = misc_attacher.array(
-        (env_runahead, obs_buffer.slots[0].needs_reset.size), sim_env.OUTCOME_DTYPE)
+        (env_runahead, num_players), sim_env.OUTCOME_DTYPE)
     team_pass_slots = misc_attacher.array((env_runahead, total_envs, 2), np.uint32)
     team_hold_slots = misc_attacher.array((env_runahead, total_envs, *team_holds.SHAPE), np.uint32)
     assignment_slots = misc_attacher.array(
-        (env_runahead, obs_buffer.slots[0].needs_reset.size), ASSIGNMENT_DTYPE)
+        (env_runahead, num_players), ASSIGNMENT_DTYPE)
     replay_slots = None
-    if replay_enabled:
-      from slippi_ai.sim_env.endgames import REPLAY_DTYPE, replay_inputs
-      raw = misc_attacher.array((env_runahead, obs_buffer.slots[0].needs_reset.size), REPLAY_DTYPE)
-      replay_slots = trajectory_buffer_from_struct(replay_inputs(raw[:, group.player_slice])).slots
+    handoff = None
+    if replay_dtype is not None:
+      raw = misc_attacher.array((env_runahead, num_players), replay_dtype)[:, group.player_slice]
+      if replay_dtype == np.uint16:
+        # Generated startups are known at reset, but never delay the
+        # first decision. Their supervision starts with the fresh game.
+        if group.scenario.scripted_chunks:
+          handoff = raw.reshape(env_runahead, group.num_players, group.num_envs)[:, :, group_slice]
+      else:
+        from slippi_ai.sim_env.endgames import replay_inputs
+        replay_slots = trajectory_buffer_from_struct(replay_inputs(raw)).slots
     env = sim_env.SimBatchedEnvironment(
         num_envs=batch_size,
         players=players,
@@ -600,17 +734,39 @@ def _worker_main(
     # first policy inference sees valid observations.
     local_reset = np.ones(batch_size, dtype=np.bool_)
     episode_ids[env_slice] = 0
+    if queued_delay:
+      neutral = sim_env.neutral_controllers(batch_size)
+      discard = np.zeros(batch_size, np.int32)
 
-    index = 0
+    # Bind the physical port views once. A worker may read an action
+    # only after acquiring the semaphore for that exact ring slot.
+    pads = [{port: slice_map(s, slot) for port, s in port_slices.items()}
+            for slot in action_buffer.slots]
+    window = None
+    if sim_window > 1:
+      from slippi_ai.sim_env.temporal import TemporalSteps
+      if TemporalSteps.supports(env):
+        window = TemporalSteps(env)
+        # Practice applies its startup mask in both the preview and the
+        # chronological pass, including replacements within a window.
+        if window.practice and queued_delay == action_delay:
+          queued_delay = 0
+
+    index = frame = tick = 0
+    if practice_commands is not None:
+      commands = practice_commands.shard(group, practice_start, group_slice)
+    if trajectory is not None:
+      frame = len(rows) - 1
+      startup = packing.StartupFilter(trajectory.filter_config, group.num_players, target)
 
     while not stop_event.is_set():
-      # The trajectory buffer knows the full batch size, and so can figure out
-      # where to write p2's data just from p1's slice.
-      env.write_current_game(
-          game_batch_buffers[index],
-          local_reset,
-          env_slice=group_slice,
-      )
+      buffer = game_batch_buffers[frame if scatter is None else 0]
+      env.write_current_game(buffer, local_reset, env_slice=target)
+      if trajectory is not None:
+        startup.apply(buffer.writer)
+        if scatter is not None:
+          np.copyto(scatter[frame:frame+1], source)
+      frame = (frame + 1) % len(rows)
       env.write_reward_data(
           reward_slots[index, group.player_slice], local_reset,
           group_slice)
@@ -625,27 +781,53 @@ def _worker_main(
       if replay_slots is not None:
         env.write_replay_inputs(replay_slots[index],
                                 group_slice)
+      if handoff is not None:
+        handoff[index] = env._scenario.remaining_script()
+      if practice_commands is not None and tick % practice_commands.skip == 0:
+        env._scenario.write_commands(commands[index])
+      tick += 1
       # Notify the parent env that obs have been written
-      obs_written_events[index].set()
+      obs_written_events[index].release()
 
       # The parent has already copied actions into shared_action. This worker
       # consumes only its port-1 and port-2 slices, steps its local EnvBatch, and
       # writes results back into the same global GameBatch buffers.
 
-      action_written_events[index].wait()
-      action_written_events[index].clear()
-
-      if stop_event.is_set():
-        break
-
-      controllers = {
-          port: slice_map(s, action_buffer.slots[index])
-          for port, s in port_slices.items()
-      }
+      if window is None or not window.pending:
+        # The parent peeks at row T before enqueuing the next rollout.
+        # Never wait across that boundary, or past the committed lead.
+        width = (1 if window is None else
+                 window.capacity(min(sim_window, len(rows) - (tick - 1) % len(rows))))
+        queued = []
+        for j in range(width):
+          slot = (index + j) % env_runahead
+          action_written_events[slot].acquire()
+          if stop_event.is_set():
+            return
+          queued.append(pads[slot])
+        if width > 1 and queued_delay:
+          discard[local_reset] = queued_delay
+          for j, block in enumerate(queued):
+            invalid = discard > j
+            if invalid.any():
+              for pad in block.values():
+                fast_map(lambda dst, src: np.copyto(dst, src, where=invalid), pad, neutral)
+        if width > 1:
+          window.stage(queued)
+      controllers = pads[index]
       if finish_event.is_set():
         env.finish_games()
       else:
-        local_reset = env.advance(controllers)
+        if queued_delay:
+          # Actions are published before the parent has seen this reset.
+          # Flush the entire old queue, also across rollout boundaries.
+          discard[local_reset] = queued_delay
+          invalid = discard > 0
+          if invalid.any():
+            for pad in controllers.values():
+              fast_map(lambda dst, src: np.copyto(dst, src, where=invalid), pad, neutral)
+            discard[invalid] -= 1
+        local_reset = env.advance(controllers) if window is None else window.advance(controllers)
 
       episode_ids[env_slice] = env.episode_ids
       completed_games = env.pop_completed_games()
@@ -674,6 +856,5 @@ def _worker_main(
         error_queue.put(traceback.format_exc())
     if env is not None:
       env.stop()
-    obs_alloc.close()
     action_alloc.close()
     misc_attacher.close()

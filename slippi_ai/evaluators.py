@@ -30,8 +30,13 @@ class LossWeights(tp.NamedTuple):
 
 
 class PolicyChunkContext(tp.NamedTuple):
-  previous_actions: tp.Any  # [decisions, B, frame_skip]
+  previous_actions: tp.Any  # [decisions, B, controller history]
   is_resetting: np.ndarray  # [decisions, B], includes resets between decisions
+  prefix: tp.Any = ()  # Filtered POSTs immediately before this rollout.
+  device_states: tp.Any = ()  # Already transferred for inference. Consumed before PPO.
+  available: tp.Any = ()  # [decisions, B, history], masks missing and pre-reset POSTs.
+  features: tp.Any = ()  # On-device actor features for the shared critic.
+  scripted: tp.Any = ()  # [T, B] forced decoder slots in prediction order.
 
 
 class GameOutcome(tp.NamedTuple):
@@ -62,6 +67,7 @@ class Trajectory(tp.NamedTuple):
 
   teammate_name: np.ndarray | tuple = ()  # [T+1, B]
   policy_chunks: PolicyChunkContext | tuple = ()
+  practice_credit: np.ndarray | tuple = ()  # Host-only [T,B], personal bonus in doubles stocks
 
   @classmethod
   def batch(cls, trajectories: list['Trajectory']) -> 'Trajectory':
@@ -90,6 +96,7 @@ class Trajectory(tp.NamedTuple):
         combo_rewards=1,
         teammate_name=1,
         policy_chunks=1,
+        practice_credit=1,
     )
 
 
