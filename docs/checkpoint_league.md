@@ -27,6 +27,46 @@ the older `v21-step1000` anchor are documented in
 has unmeasured combat statistics, represented as null in its summary and
 absent keys in the game-stat JSON; these are not zero-damage observations.
 
+## Large fixed matchups with delayed actors
+
+For a complete single-device panel with a common observation filter and
+`custom_v1`, use `slippi_ai.sim_env.fixed_evaluation.evaluate_fixed`.
+The frame-by-frame league CLI and the batched learner have separate reset and
+scheduling requirements. They do not opt in automatically.
+
+* Construct fresh, packed `JaxDelayedAgent` instances on the target device with
+  `batch_steps=0`, the actual name codes and seed for each side, and the
+  checkpoint-specific precision and temperature. Set `stride=4` to mix
+  19/4 looped actors with legacy 18/6 actors. For looped 18/6 use 6.
+  All looped actors in one panel must share their decision stride. The
+  delay must cover two control pages minus the first visible frame.
+* Give each actor a pair of arrays `(port, lane)` in exactly the same order
+  as its names and sampling rows. Both indices start at zero. Use contiguous
+  blocks of assignments where possible. Lanes are global across shards.
+  Preserve the panel, actor order, side swap, simulator seeds, and RNG seeds.
+* Pass one `SimBatchedEnvironment` keyword dict per CPU shard, including
+  `num_envs`, the assigned players and stages, `stop_after_game=True`,
+  `max_frame_id`, `collect_combat_stats=True` and the intended execution
+  settings. Pass the native match seed for every global lane as `seeds`.
+  The evaluator checks the seed array after resetting each worker.
+* Use the `on_game` callback to persist completed records and attach the
+  schedule's labels, names, and winning side. Preserve the schedule and the
+  model hashes with results. The return list is ordered by global lane. By default, the last 1% of
+  each actor matchup are adjudicated on stocks and percent at the next
+  barrier. Both sides and all shards share one limit. Keep each shard within
+  one matchup. Include the tail fraction in the league profile, retain each
+  flagged result and report the count. Explicit zero requests a full clock.
+  An optional worker observer gets the decoded action labels in port-major
+  order before every step, then a local result to extend before it is sent.
+  The first POST is tick zero. A worker must never recycle a lane.
+
+The single inference process consumes prefiltered time-major views while
+workers write the next page. Workers decode controller labels using lookup
+tables derived from the actual models. Only entire finished actors retire.
+The progress callback distinguishes wait, controls and submission seconds.
+GPU work is asynchronous. Use elapsed wall time and the sum of actual game
+frames for throughput, and distinguish simulation from replayed-input timing.
+
 ## Mixed and specialist tags
 
 Include a direct tag comparison when evaluating name-conditioned policies.
@@ -45,13 +85,11 @@ Use `.linuxvenv`, the canonical simulator checkout, and a current native build:
 
 ```bash
 source .linuxvenv/bin/activate
-export PYTHONPATH=.
-export MSL_DATA_DIR=/mnt/nvme0/projects/melee-sim-light/data
-export MSL_CORE_LIBRARY=/mnt/nvme0/projects/melee-sim-light/build/melee_core/python-release/libmelee_core.so
+source scripts/msl_env.sh
 ```
 
-After changing simulator code, build with `make -j16 python-release` in the
-simulator checkout. The league copies that library into its artifact directory
+After changing simulator or adapter code, run `bash scripts/build_msl.sh`
+from the Slippi-AI root. The league copies that library into its artifact directory
 and records its SHA-256, the raw data digest, Python source digest, package
 versions, character/stage pools, and policy settings. A different evaluation
 protocol gets separate ratings so incompatible measurements are not pooled.
@@ -228,7 +266,7 @@ denominators, rather than averaging game-level ratios.
 python -m unittest tests.checkpoint_league_test
 ```
 
-Native `make native-smoke` covers punish continuity, exact passes, release
+`make -f tests/msl/native.mk check-adapter` covers punish continuity, exact passes, release
 boundaries, KO closure, and friendly-fire interruption. Simulator environment
 tests cover terminal statistics before reset. The initial comparison and its
 provenance are retained in the bank, independently of training checkpoints.

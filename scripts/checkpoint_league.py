@@ -26,7 +26,7 @@ def tree_hash(paths):
   digest = hashlib.sha256()
   for root in paths:
     root = Path(root)
-    files = (sorted(p for p in root.rglob('*') if p.suffix in ('.py', '.c', '.so', '.pyd'))
+    files = (sorted(p for p in root.rglob('*') if p.suffix in ('.py', '.c', '.h', '.so', '.pyd'))
              if root.is_dir() else [root])
     for path in files:
       digest.update(str(path.relative_to(root) if root.is_dir() else path.name).encode())
