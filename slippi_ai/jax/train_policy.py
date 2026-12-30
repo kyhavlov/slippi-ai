@@ -31,7 +31,7 @@ from slippi_ai import (
 )
 from slippi_ai.policies import Platform
 
-from slippi_ai.jax.experimental import matrix_optimizers
+from slippi_ai.jax.experimental import keygap as keygap_lib, keygap_cache, matrix_optimizers
 from slippi_ai.jax import (
     networks, controller_heads,
     jax_utils, saving,
@@ -39,6 +39,12 @@ from slippi_ai.jax import (
     policy_learner as learner_lib,
     policies as policies_lib,
 )
+
+
+def normuon_rates(schedule, completed):
+  """Rates used by the most recent successful update, indexed from zero."""
+  base = float(schedule(max(0, int(completed) - 1))) if callable(schedule) else schedule
+  return base, 3 * base
 
 
 def get_experiment_tag():
@@ -83,6 +89,19 @@ class WinMetrics:
             for name, (known, total, bce, brier) in self.sums.items()}
 
 
+def _packed_transfer():
+  """Stage a fixed replay batch in one buffer per dtype, then rebuild its tree on the GPU."""
+  packer = jax_utils.ArgPacker()
+  unpack = jax.jit(packer.unpack)
+
+  def transfer(frames):
+    if not packer.needs_init and jax.tree.structure(frames) != packer.structure:
+      raise ValueError('Prefetched replay batch structure changed')
+    return unpack(jax.device_put(packer.pack(frames)))
+
+  return transfer
+
+
 class TrainManager:
 
   def __init__(
@@ -94,11 +113,17 @@ class TrainManager:
       rngs: tp.Optional[nnx.Rngs] = None,
       data_sharding: tp.Optional[jax.sharding.NamedSharding] = None,
       epoch_offset: float = 0,
+      overlap_updates: bool = False,
+      pack_prefetch: bool = False,
   ):
     self.learner = learner
     self.data_source = data_source
     self.rngs = rngs or nnx.Rngs(0)
     self.step_kwargs = step_kwargs
+    self.overlap_updates = overlap_updates
+    self._pending_stats = None
+    self.score_batch = None
+    self.save_scores = None
     self.data_profiler = utils.Profiler()
     self.step_profiler = utils.Profiler()
     self.data_sharding = data_sharding
@@ -113,6 +138,9 @@ class TrainManager:
 
     self._encode_state_action = learner.policy.encode_state_action
 
+    if pack_prefetch and (prefetch <= 0 or data_sharding is not None):
+      raise ValueError('pack_prefetch requires single-device prefetch')
+    self._transfer = _packed_transfer() if pack_prefetch else None
     self.prefetch = prefetch
 
     def iter_batches():
@@ -142,14 +170,31 @@ class TrainManager:
             batch.is_resetting.shape),
     )
 
+    if batch.attention_history:
+      history, seen = batch.attention_history
+      frames = frames._replace(attention_history=(self.learner.policy.encode_game(history), seen))
+
     if self.prefetch > 0:
-      frames = jax_utils.device_put(frames, self.data_sharding)
+      frames = (self._transfer(frames) if self._transfer is not None
+                else jax_utils.device_put(frames, self.data_sharding))
 
     return (batch_with_meta, epoch, frames)
 
+  def finish_update(self) -> float:
+    """Drain the last dispatched step at a boundary and return the extra wait."""
+    if self._pending_stats is None:
+      return 0.
+    start = time.perf_counter()
+    pending, self._pending_stats = self._pending_stats, None
+    jax.block_until_ready(pending)
+    return time.perf_counter() - start
+
   def stop(self):
-    for fn in self.cleanup_fns:
-      fn()
+    try:
+      self.finish_update()
+    finally:
+      for fn in self.cleanup_fns:
+        fn()
 
   def step(self) -> tuple[dict, data_lib.Batch]:
     stats = {}
@@ -160,9 +205,19 @@ class TrainManager:
     self.last_epoch = epoch
 
     with self.step_profiler:
+      if self.score_batch is not None:
+        frames = self.score_batch(frames, batch)
       learner_stats, self.hidden_state = self.learner.step(
           frames, self.hidden_state, **self.step_kwargs)
-      jax.block_until_ready(learner_stats)
+      if self.overlap_updates:
+        # JAX dependencies serialize parameter updates. Let Python enqueue
+        # this step before waiting on the last one, with at most one pending.
+        self.finish_update()
+        self._pending_stats = learner_stats
+      else:
+        jax.block_until_ready(learner_stats)
+      if self.save_scores is not None:
+        self.save_scores(batch, frames.gap)
       stats.update(learner_stats)
 
     if 'win' in stats['policy']:
@@ -198,6 +253,7 @@ class RuntimeConfig:
   max_step: tp.Optional[int] = None  # maximum number of training steps
   save_interval: int = 300
   save_every_n_steps: int = 0
+  extra_save_steps: tuple[int, ...] = ()
   log_interval: int = 10  # seconds between logging
 
   num_evals_per_epoch: float = 1  # number evaluations per training epoch
@@ -209,14 +265,21 @@ class RuntimeConfig:
   compile: bool = True  # whether to JIT compile the training step
   multi_device: bool = True  # whether to use multi-device data parallelism
   prefetch: int = 1  # number of batches to prefetch in data loader
+  overlap_updates: bool = False  # overlap host dispatch with the previous training step
+  pack_prefetch: bool = False  # batch single-device transfers by dtype
 
   profile_server_port: tp.Optional[int] = None
   profile_trace_dir: tp.Optional[str] = None
+
+  def save_numbered(self, step: int) -> bool:
+    return step in self.extra_save_steps or (
+        self.save_every_n_steps > 0 and step % self.save_every_n_steps == 0)
 
 
 @dataclasses.dataclass
 class Config:
   runtime: RuntimeConfig = _field(RuntimeConfig)
+  keygap: keygap_lib.Config = _field(keygap_lib.Config)
 
   dataset: data_lib.DatasetConfig = _field(data_lib.DatasetConfig)
   data: data_lib.DataConfig = _field(data_lib.DataConfig)
@@ -271,6 +334,9 @@ def train(config: Config):
 
 def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, corpus_run=None):
   offline = config.policy.offline_rl
+  if config.policy.multi_horizon_awr and (
+      not config.keygap.student_reference or config.runtime.multi_device):
+    raise ValueError('Multi-horizon AWR requires live Keygap on one device')
   if offline.enabled and (corpus_run is None or make_learner is None):
     raise ValueError('HAL offline objectives require the Arrow imitation trainer')
   if offline.return_conditioning and offline.inference_return is None:
@@ -336,7 +402,12 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
           f'Changing delay from {restore_config.policy.delay} to {config.policy.delay}.')
       best_eval_loss = float('inf')
 
+    keygap_lib.validate_restore(config, restore_config, step)
     matrix_optimizers.validate_restore(config.learner, restore_config.learner)
+    if config.learner.policy_optimizer == 'normuon':
+      previous_decay = restore_config.learner.lr_decay
+      if previous_decay.steps is not None and previous_decay != config.learner.lr_decay:
+        raise ValueError('Keep the saved NorMuon decay schedule on resume')
 
     keys = ['network', 'controller_head', 'embed', 'max_names']
     if hasattr(config, 'value_function'):
@@ -347,6 +418,18 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
         config.policy.win_probability != restore_config.policy.win_probability or
         config.policy.win_probability_state != restore_config.policy.win_probability_state or
         config.policy.opponent_pooling != restore_config.policy.opponent_pooling or
+        config.policy.multi_horizon_awr != restore_config.policy.multi_horizon_awr or
+        config.policy.awr_trunk_gradient_scale != restore_config.policy.awr_trunk_gradient_scale or
+        config.policy.doubles_adapter_width != restore_config.policy.doubles_adapter_width or
+        config.policy.future_objective != restore_config.policy.future_objective or
+        config.policy.future_loss_weight != restore_config.policy.future_loss_weight or
+        config.policy.latent_loss_weight != restore_config.policy.latent_loss_weight or
+        config.policy.outcome_loss_weight != restore_config.policy.outcome_loss_weight or
+        config.policy.movement_feedback != restore_config.policy.movement_feedback or
+        config.policy.movement_loss_weight != restore_config.policy.movement_loss_weight or
+        config.policy.interaction_width != restore_config.policy.interaction_width or
+        config.policy.temporal_interactions != restore_config.policy.temporal_interactions or
+        config.policy.hide_teammate != restore_config.policy.hide_teammate or
         config.policy.teammate_name_conditioning != restore_config.policy.teammate_name_conditioning):
       raise ValueError('Policy architecture must match the restored checkpoint')
     for key in keys:
@@ -420,6 +503,13 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
   if restored:
     assert isinstance(combined_state, dict)
     jax_utils.set_module_state(learner, combined_state['state'])
+    if config.learner.policy_optimizer == 'normuon' and config.learner.lr_decay.steps:
+      optimizer = learner.policy_optimizer
+      if not step == int(optimizer.step[...]) == int(optimizer.opt_state[0].count[...]):
+        raise ValueError('Restored NorMuon count does not match training step')
+      logging.info('NorMuon decay from %d over %d updates. Next base LR %.9g, matrix LR %.9g',
+                   config.learner.lr_decay.start_step, config.learner.lr_decay.steps,
+                   *normuon_rates(learner.learning_rate, step + 1))
     logging.info('Restored optimizer and weights at step %d.', step)
 
   ### Dataset Creation ###
@@ -463,6 +553,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
     exit_stack.callback(train_data.close)
     if restored:
       same_schedule = combined_state['counters'].get('corpus_schedule_id') == train_data.schedule_id
+      if not same_schedule and config.keygap.reference and config.keygap.start_with_adam_reset_after:
+        raise ValueError('Cannot change the data schedule at a frozen Keygap branch')
       train_epoch = train_data.resume(train_epoch, same_schedule)
       if not same_schedule:
         best_eval_loss = float('inf')
@@ -490,8 +582,19 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
   train_manager = TrainManager(
       learner, train_data, dict(train=True, compile=runtime.compile),
       epoch_offset=train_epoch if corpus_run is None else 0.,
-      prefetch=runtime.prefetch, **manager_kwargs)
+      prefetch=runtime.prefetch, overlap_updates=runtime.overlap_updates,
+      pack_prefetch=runtime.pack_prefetch, **manager_kwargs)
   train_manager.last_epoch = train_epoch
+  if config.keygap != keygap_lib.Config():
+    if corpus_run is None:
+      raise ValueError('Keygap requires the Arrow corpus trainer')
+    cache = keygap_cache.open_cache(config, train_data.schedule_id, step, exit_stack)
+    score_batch = keygap_lib.scorer(config, train_data.schedule_id, cache, completed=step)
+    boundary = config.keygap.start_with_adam_reset_after
+    if not boundary or step > boundary:
+      train_manager.score_batch = score_batch
+    if config.keygap.save_scores:
+      train_manager.save_scores = cache.write
   test_manager = TrainManager(
       learner, test_data, dict(train=False, compile=runtime.compile),
       prefetch=min(runtime.prefetch, 1) if corpus_run is not None else runtime.prefetch,
@@ -500,8 +603,16 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
   exit_stack.callback(train_manager.stop)
   exit_stack.callback(test_manager.stop)
 
+  def flush_train():
+    nonlocal train_time
+    # A drain completes a step already counted by the profiler.
+    waited = train_manager.finish_update()
+    train_manager.step_profiler.cumtime += waited
+    train_time += waited
+
   def save(eval_loss=None, path=pickle_path):
     nonlocal best_eval_loss
+    flush_train()
     state = jax_utils.get_module_state(learner)
 
     counters = dict(
@@ -539,6 +650,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
   @utils.periodically(runtime.log_interval)
   def maybe_log(train_stats: dict):
     """Do a test step, then log both train and test stats."""
+    flush_train()
     test_stats, _ = test_manager.step()
 
     elapsed_time = log_tracker.update(time.time())
@@ -564,7 +676,11 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
     )
 
     learning_rate = learner.learning_rate
-    if callable(learning_rate):
+    matrix_lr = None
+    if config.learner.policy_optimizer == 'normuon':
+      learning_rate, matrix_lr = normuon_rates(
+          learning_rate, learner.policy_optimizer.opt_state[0].count[...])
+    elif callable(learning_rate):
       is_schedule = lambda state: isinstance(state, optax.ScaleByScheduleState)
       schedule_state = next(
           state for state in jax.tree.leaves(learner.policy_optimizer.opt_state, is_leaf=is_schedule)
@@ -580,6 +696,8 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
         train_time=train_time,
         learning_rate=learning_rate,
     )
+    if matrix_lr is not None:
+      all_stats['normuon_learning_rate'] = matrix_lr
     if train_manager.win_metrics.sums:
       all_stats['train_win'] = train_manager.win_metrics.report()
       train_manager.win_metrics = WinMetrics()
@@ -610,13 +728,14 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
     print(f'step={total_steps} epoch={epoch:.3f}')
     print(f'sps={sps:.2f} mps={mps:.2f} eph={eph:.2e}')
     print(f'losses: train={train_loss:.4f} test={test_loss:.4f}')
-    if corpus_run is not None:
+    if corpus_run is not None and 'value' in train_stats:
       value = train_stats['value']
       print(f'value: loss={reduced["train"]["value"]["loss"]:.4f} '
             f'recorded_returns={np.sum(value["recorded_return"]) / max(1, np.sum(value["valid"])):.1%}')
     print(f'timing:'
           f' data={data_time:.3f}'
-          f' step={step_time:.3f} lr={learning_rate:.6g}')
+          f' step={step_time:.3f} lr={learning_rate:.9g}'
+          + (f' normuon_lr={matrix_lr:.9g}' if matrix_lr is not None else ''))
     print()
 
   allowed_characters = data_lib.chars_from_string(
@@ -637,6 +756,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
            (train_epoch - last_train_epoch_evaluated) * runtime.num_evals_per_epoch >= 1)
     if not due and not needs_initial_eval:
       return
+    flush_train()
     last_train_epoch_evaluated = train_epoch
     needs_initial_eval = False
 
@@ -790,6 +910,14 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
     maybe_eval()
   while (time.time() - start_time < runtime.max_runtime
          and (runtime.max_step is None or step < runtime.max_step)):
+    # The numbered boundary checkpoint stays pre-reset. Restoring that
+    # checkpoint repeats the transition, later checkpoints already include it.
+    if step and step == config.keygap.start_with_adam_reset_after:
+      flush_train()
+      keygap_lib.reset_student_adam(learner, step)
+      train_manager.score_batch = score_batch
+      logging.info('%s Keygap enabled after %d steps, Adam reset, AWR step preserved.',
+                   'Student' if config.keygap.student_reference else 'Frozen', step)
     with train_profiler:
       train_stats, _ = train_manager.step()
 
@@ -800,7 +928,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
     maybe_log(train_stats)
     maybe_eval()
     maybe_save()
-    if runtime.save_every_n_steps and step % runtime.save_every_n_steps == 0:
+    if runtime.save_numbered(step):
       save(path=os.path.join(expt_dir, f'step_{step:09d}.pkl'))
 
     if config.runtime.max_step is not None and step >= config.runtime.max_step:
@@ -808,6 +936,7 @@ def _train(config: Config, exit_stack: contextlib.ExitStack, make_learner=None, 
       break
 
   if config.runtime.profile_trace_dir is not None:
+    flush_train()
     jax.profiler.stop_trace()
 
   save()

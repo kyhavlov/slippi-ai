@@ -1,5 +1,6 @@
 import dataclasses
 import unittest
+from unittest import mock
 
 import fancyflags as ff
 from absl import flags
@@ -36,6 +37,65 @@ def make_frames(policy):
 
 
 class ImitationJaxTest(unittest.TestCase):
+  def test_packed_prefetch_keeps_batch_values_and_layout(self):
+    transfer = train_policy._packed_transfer()
+    pending = []
+    for i in range(3):
+      x = np.arange(14, dtype=np.float32).reshape(2, 7) + i
+      buttons = np.where(x % 2, 0xffffffff, 0).astype(np.uint32)
+      frames = data.Frames(
+          state_action=data.StateAction(state=x[:, ::-1], action=buttons, name=()),
+          is_resetting=x == 0, reward=x[:, 1:],
+          outcome=np.broadcast_to(np.array([[1], [-1]], np.float32), x.shape),
+          value_targets=np.where(x == 1, np.nan, x))
+      pending.append((transfer(frames), jax.device_put(frames)))
+    for staged, expected in pending:
+      self.assertEqual(jax.tree.structure(staged), jax.tree.structure(expected))
+      for a, b in zip(jax.tree.leaves(staged), jax.tree.leaves(expected), strict=True):
+        self.assertIsInstance(a, jax.Array)
+        self.assertEqual(a.dtype, b.dtype)
+        np.testing.assert_array_equal(a, b)
+    with self.assertRaisesRegex(ValueError, 'structure changed'):
+      transfer(frames._replace(action_valid=x > 0))
+    with self.assertRaisesRegex(ValueError, 'Expected shape'):
+      transfer(frames._replace(reward=x))
+
+  def test_training_dispatch_waits_one_step_and_drains_on_stop(self):
+    for overlap in (False, True):
+      events = []
+
+      def step(frame, state):
+        self.assertEqual(frame, state)
+        events.append(('step', frame))
+        return {'policy': {'step': frame}}, state + 1
+
+      def wait(stats):
+        events.append(('wait', stats['policy']['step']))
+
+      model = mock.Mock()
+      model.initial_state.return_value = 0
+      model.step.side_effect = step
+      manager = train_policy.TrainManager(model, mock.Mock(batch_size=1),
+                                         overlap_updates=overlap)
+      manager.batch_iterator = iter((None, i / 10., i) for i in range(3))
+      with mock.patch.object(jax, 'block_until_ready', side_effect=wait):
+        for i in range(2):
+          stats, _ = manager.step()
+          self.assertEqual(stats['policy']['step'], i)
+        if overlap:
+          self.assertEqual(events, [('step', 0), ('step', 1), ('wait', 0)])
+        else:
+          self.assertEqual(events, [('step', 0), ('wait', 0), ('step', 1), ('wait', 1)])
+        manager.finish_update()
+        self.assertEqual(events[-1], ('wait', 1))
+        self.assertEqual(manager.finish_update(), 0.)
+        manager.step()
+        manager.stop()
+        self.assertEqual(events[-2:], [('step', 2), ('wait', 2)])
+        self.assertEqual(len(events), 6)
+        self.assertEqual(manager.last_epoch, .2)
+        self.assertEqual(manager.hidden_state, 3)
+
   def test_cosine_updates_both_optimizers_and_resumes_at_same_rate(self):
     config = learner_lib.LearnerConfig(
         learning_rate=0.02, use_shard_map=False,
@@ -177,7 +237,7 @@ class ImitationJaxTest(unittest.TestCase):
             self.assertEqual(leaf.dtype, jnp.float32)
 
   def test_batched_lstm_gradient_preserves_outputs_and_resets(self):
-    for dtype, tolerance in ((jnp.float32, 2e-6), (jnp.bfloat16, .005)):
+    for dtype, tolerance in ((jnp.float32, 2e-6), (jnp.float16, .001), (jnp.bfloat16, .005)):
       with self.subTest(dtype=dtype):
         model = networks.LSTM(nnx.Rngs(4), 8, 16)
         model = jax_utils.cast_params_to_dtype(model, dtype)

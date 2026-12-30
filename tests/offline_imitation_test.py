@@ -457,6 +457,48 @@ class OfflineJaxTest(unittest.TestCase):
     expected_loss += value_loss.sum() / eligible.sum()
     np.testing.assert_allclose(loss.mean(), expected_loss, rtol=1e-6)
 
+  def test_unconditioned_policy_only_keeps_awr_warmup(self):
+    base = config_for(awr=True)
+    config = train_lib.Config(
+      policy=base.policy, embed=base.embed, network=base.network,
+      controller_head=base.controller_head, max_names=0,
+    )
+    config.value_function.enabled = False
+    config.learner.use_shard_map = False
+    config.learner.bf16 = True
+    config.learner.batched_lstm_gradients = True
+    policy = make_policy(config)
+    with patch.object(train_policy, '_train') as train:
+      train_lib.train(config)
+    trainer = train.call_args.kwargs['make_learner'](
+      policy=policy, config=config.learner, mesh=None)
+    self.assertNotIn('value_function', jax_utils.get_module_state(trainer))
+    self.assertFalse(hasattr(trainer, 'value_optimizer'))
+    shape = (2, 108)
+    raw = types._zeros_for_type(types.Game, shape)
+    frames = data.Frames(
+      policy.encode_state_action(data.StateAction(raw, raw.p0.controller, np.zeros(shape, np.int32))),
+      np.broadcast_to(np.arange(108) == 0, shape),
+      np.zeros((2, 107), np.float32),
+      action_valid=np.ones(shape, bool),
+      offline_returns=offline_returns.Labels(
+        np.broadcast_to(np.array([[-1.], [1.]], np.float32), (2, 14)), (), ()),
+    )
+    states = trainer.initial_state(2, nnx.Rngs(9))
+    trainer.policy_optimizer.step[...] = jnp.array(
+      offline_rl.AWR_WARMUP - 1, trainer.policy_optimizer.step.dtype)
+    warm, states = trainer.step(frames, states)
+    self.assertEqual(set(warm), {'policy'})
+    np.testing.assert_array_equal(warm['policy']['awr']['weight'], 1.)
+    weighted, states = trainer.step(frames, states)
+    weights = np.asarray(weighted['policy']['awr']['weight'])
+    self.assertTrue(weighted['policy']['awr']['active'].all())
+    self.assertGreater(weights[1].mean(), weights[0].mean())
+    np.testing.assert_allclose(weights.mean(), 1., atol=1e-6)
+    evaluated, _ = trainer.step(frames, states, train=False)
+    np.testing.assert_array_equal(evaluated['policy']['awr']['weight'], 1.)
+    self.assertFalse(evaluated['policy']['awr']['active'].any())
+
   def test_combined_bf16_update_boundary_and_checkpoint_serving(self):
     config = config_for(awr=True, condition=True)
     train_config = train_lib.Config(

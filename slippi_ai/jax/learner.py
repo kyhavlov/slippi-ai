@@ -12,7 +12,7 @@ from flax import nnx
 from slippi_ai.data import Frames
 from slippi_ai.reward import RewardConfig
 from slippi_ai.jax.policies import Policy
-from slippi_ai.jax.networks import LSTM, RecurrentState
+from slippi_ai.jax.networks import RecurrentState, enable_batched_lstm_gradients
 from slippi_ai.jax import value_function as vf_lib
 from slippi_ai.jax import jax_utils, offline_rl, optimizers
 from slippi_ai.jax.policy_learner import (
@@ -42,6 +42,8 @@ class Learner(nnx.Module):
       mesh: tp.Optional[jax.sharding.Mesh] = None,
       compile: bool = True,
   ):
+    if config.reject_grad_norm:
+      raise ValueError('Gradient protection requires the policy-only IL learner')
     self.policy = policy
     self.value_function = value_function
     self.discount = 0.5 ** (1 / (config.reward_halflife * 60))
@@ -52,9 +54,7 @@ class Learner(nnx.Module):
     if config.value_bf16:
       self.value_loss_fn = jax_utils.with_compute_dtype(self.value_loss_fn, jnp.bfloat16)
     if config.batched_lstm_gradients:
-      for _, module in nnx.iter_graph((self.policy, self.value_function)):
-        if isinstance(module, LSTM):
-          module.batch_weight_gradients = True
+      enable_batched_lstm_gradients(self.policy, self.value_function)
 
     schedule = learning_rate_schedule(config.lr_decay, config.learning_rate)
     self.learning_rate = schedule

@@ -1,4 +1,4 @@
-"""Imitation learning with a separate shaped value function."""
+"""Imitation learning with an optional separate value function."""
 
 import contextlib
 import dataclasses
@@ -6,7 +6,7 @@ import dataclasses
 from flax import nnx
 
 from slippi_ai import utils
-from slippi_ai.jax import networks, train_policy
+from slippi_ai.jax import networks, policy_learner, train_policy
 from slippi_ai.jax import learner as learner_lib
 from slippi_ai.jax import value_function as vf_lib
 from slippi_ai.jax import opponent_pooling as opponent_pooling_lib
@@ -21,6 +21,7 @@ class ValueFunctionConfig:
       opponent_pooling_lib.OpponentPoolingConfig)
   win_probability: bool = False
   combo_context: bool = False
+  enabled: bool = True
 
 
 @dataclasses.dataclass
@@ -51,6 +52,10 @@ def value_function_from_config(
 
 def train(config: Config, *, corpus_run=None):
   def make_learner(policy, mesh, **kwargs):
+    if not config.value_function.enabled:
+      if config.learner.batched_lstm_gradients:
+        networks.enable_batched_lstm_gradients(policy)
+      return policy_learner.PolicyLearner(policy=policy, mesh=mesh, **kwargs)
     return learner_lib.Learner(
         policy=policy, mesh=mesh,
         value_function=value_function_from_config(config, nnx.Rngs(config.seed + 1)),
