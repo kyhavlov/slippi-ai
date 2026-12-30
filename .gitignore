@@ -131,6 +131,7 @@ dmypy.json
 
 # mainly tf checkpoints
 experiments/
+!/slippi_ai/msl/native/runtime/experiments/
 /runs/imitation/
 /runs/rl/
 
