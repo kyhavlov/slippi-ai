@@ -1,3 +1,5 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import types
 import unittest
 from unittest import mock
@@ -10,14 +12,76 @@ from slippi_ai import dolphin, eval_lib
 from slippi_ai.controller_lib import neutral_controller
 
 
+class LocalWeightsTest(unittest.TestCase):
+  def test_ema_and_raw_ports_use_separate_groups_without_changing_checkpoint(self):
+    raw, ema = dict(w=1), dict(w=2)
+    checkpoint = dict(config={}, step=100, state=dict(policy=raw, actor_ema=ema))
+    players = {port: types.SimpleNamespace(value=dict(ai=dict(
+        path='same.pkl', use_ema=port in (1, 4)))) for port in eval_doubles.PORTS}
+    with (mock.patch.object(eval_doubles, 'PLAYERS', players),
+          mock.patch.object(eval_lib, 'load_state', return_value=checkpoint)):
+      groups = eval_doubles._group_ai_ports(list(eval_doubles.PORTS))
+      self.assertEqual(groups, [[1, 4], [2, 3]])
+      for ports, expected in zip(groups, (ema, raw)):
+        config = eval_doubles._load_agent_config(ports)
+        self.assertIs(config['state']['state']['policy'], expected)
+        self.assertNotIn('use_ema', config)
+    self.assertIs(checkpoint['state']['policy'], raw)
+
+  def test_single_policy_checkpoint_is_used_as_saved(self):
+    checkpoint = dict(config={}, state=dict(policy={}))
+    player = types.SimpleNamespace(value=dict(ai=dict(tag='older', use_ema=True)))
+    with (mock.patch.object(eval_doubles, 'PLAYERS', {1: player}),
+          mock.patch.object(eval_lib, 'load_state', return_value=checkpoint) as load):
+      config = eval_doubles._load_agent_config([1])
+    load.assert_called_once_with(path=None, tag='older')
+    self.assertIs(config['state'], checkpoint)
+
+
+class QueuedInferenceTest(unittest.TestCase):
+  def test_only_the_due_input_can_block_and_rematches_clear_the_queue(self):
+    release = threading.Event()
+
+    def predict(frame, reset):
+      if frame == 1 and not release.wait(3):
+        raise TimeoutError('Waited for inference before its deadline')
+      return frame
+
+    actor = types.SimpleNamespace(
+        delay=19, dummy_sample_outputs=None, step_undelayed=predict)
+    queue = eval_doubles._QueuedInference(actor)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+      try:
+        for frame in range(20):
+          output = queue.pop(new_game=frame == 0)
+          self.assertEqual(output, None if frame < 19 else 0)
+          queue.submit(worker, frame, frame == 0)
+        self.assertEqual(len(queue.pending), 19)
+      finally:
+        release.set()
+      self.assertEqual(queue.pop(new_game=False), 1)
+      # Rematch comes mid-chunk. No previous input may leak into it.
+      for frame in range(20):
+        output = queue.pop(new_game=frame == 0)
+        self.assertEqual(output, None if frame < 19 else 100)
+        queue.submit(worker, 100 + frame, frame == 0)
+
+
 class FusedBackendTest(unittest.TestCase):
+  def test_nan_controller_logits_identify_the_failing_group(self):
+    logits = dict(buttons=np.zeros((2, 728)), main_stick=np.zeros((2, 85)))
+    eval_doubles._check_controller_logits(logits, [2, 3], -104)
+    logits['main_stick'][1, 0] = np.nan
+    with self.assertRaisesRegex(FloatingPointError, r'ports \[2, 3\] at frame -104.*bfloat16'):
+      eval_doubles._check_controller_logits(logits, [2, 3], -104)
+
   def test_fused_worker_uses_detected_backend(self):
     for params, platform in (({}, 'jax'), ([], 'tf')):
       with self.subTest(platform=platform):
         state = dict(config={}, state=dict(policy=params))
         flags = {port: types.SimpleNamespace(value=dict(ai=dict(
             path='checkpoint.pkl', name=f'player{port}', platform='auto',
-            async_inference=False))) for port in (1, 2, 3, 4)}
+            async_inference=False, movement_profile=None))) for port in (1, 2, 3, 4)}
         agent = types.SimpleNamespace(batch_steps=1, delay=1)
         stop = RuntimeError('stop before starting Dolphin')
         with (mock.patch.object(eval_doubles, 'PLAYERS', flags),
@@ -34,7 +98,7 @@ class FusedBackendTest(unittest.TestCase):
         self.assertEqual(build.call_args.kwargs['threaded_inference'], platform == 'tf')
         self.assertEqual(build.call_args.kwargs['batch_size'], 4)
 
-  def test_fused_groups_honor_observation_compatibility(self):
+  def test_fused_mixed_agents_keep_observations_and_overlap_delayed_push(self):
     game = melee.GameState()
     game.frame = 500
     game.stage = melee.Stage.YOSHIS_STORY
@@ -50,20 +114,36 @@ class FusedBackendTest(unittest.TestCase):
         position=types.SimpleNamespace(x=3.0, y=4.0))]
     flags = {port: types.SimpleNamespace(value=dict(ai=dict(
         path='checkpoint.pkl', name=f'player{port}', platform='auto',
-        async_inference=False, legacy_observation_compat=port in (1, 4))))
+        async_inference=False, movement_profile=None, legacy_observation_compat=port in (1, 4))))
         for port in (1, 2, 3, 4)}
     agents = []
+    events = []
+    next_step = threading.Event()
+    main = threading.get_ident()
+
+    def push(game, reset):
+      # A synchronous push would block Dolphin from flushing this frame.
+      events.append(('push', threading.get_ident() != main, next_step.wait(2)))
 
     def build(**kwargs):
       controller = neutral_controller([kwargs['batch_size']])
-      agent = mock.Mock(batch_steps=1, delay=21)
-      agent.step.return_value = types.SimpleNamespace(controller_state=controller)
+      output = types.SimpleNamespace(controller_state=controller)
+      agent = mock.Mock(spec=eval_lib.JaxDelayedAgent, batch_steps=1, delay=19,
+                        embed_controller=mock.Mock())
+      agent.policy.frame_skip = 1 if not agents else 4
+      agent.step.return_value = output
+      agent.dummy_sample_outputs = output
+      agent.step_undelayed.side_effect = push
       agent.embed_controller.decode.side_effect = lambda value: value
       agents.append(agent)
       return agent
 
+    def frames():
+      yield game
+      next_step.set()
+
     console = mock.Mock()
-    console.step.side_effect = [game, StopIteration('finished test frame')]
+    console.step.side_effect = frames()
     console.controllers = {port: mock.Mock() for port in (1, 2, 3, 4)}
     with (mock.patch.object(eval_doubles, 'PLAYERS', flags),
           mock.patch.object(eval_doubles, 'DOLPHIN', types.SimpleNamespace(value=dict(online_delay=0))),
@@ -75,7 +155,13 @@ class FusedBackendTest(unittest.TestCase):
           mock.patch('builtins.print')):
       eval_doubles._run_fused_loop({p: dolphin.AI() for p in (1, 2, 3, 4)})
     self.assertEqual(len(agents), 2)
-    legacy, modern = [agent.step.call_args.args[0] for agent in agents]
+    sync, delayed = agents
+    sync.step_undelayed.assert_not_called()
+    delayed.step.assert_not_called()
+    delayed.step_undelayed.assert_called_once()
+    self.assertEqual(events, [('push', True, True)])
+    legacy = sync.step.call_args.args[0]
+    modern = delayed.step_undelayed.call_args.args[0]
     np.testing.assert_array_equal(legacy.items.item_0.exists, [False, False])
     np.testing.assert_array_equal(legacy.randall.x, [0, 0])
     np.testing.assert_array_equal(modern.items.item_0.exists, [True, True])

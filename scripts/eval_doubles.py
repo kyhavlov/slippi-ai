@@ -22,8 +22,11 @@ python scripts/eval_two.py \
 
 """
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
+import time
 
 from absl import app
 from absl import flags
@@ -40,6 +43,10 @@ PORTS = (1, 2, 3, 4)
 
 player_flags = utils.map_nt(lambda x: x, eval_lib.PLAYER_FLAGS)
 player_flags['ai']['async_inference'] = ff.Boolean(True)
+player_flags['ai']['use_ema'] = ff.Boolean(
+    True, 'Prefer actor EMA weights when available. Set false to use the saved policy.')
+player_flags['ai']['movement_profile'] = ff.String(
+    None, 'For movement-guided models, select Generalist or Doubles Specialist per port.')
 player_flags['ai']['return_target'] = ff.String(
     None, 'Override the checkpoint return target with a number or "absent".')
 
@@ -95,7 +102,7 @@ def _is_game_over(game, gamestate) -> bool:
 
 
 def _fused_agent_key(agent_config: dict) -> tuple[tuple[str, str], ...]:
-  ignored = {'async_inference', 'name', 'name_change_mode'}
+  ignored = {'async_inference', 'name', 'name_change_mode', 'movement_profile'}
   return tuple(
       sorted(
           (key, repr(value))
@@ -112,6 +119,63 @@ def _group_ai_ports(ai_ports: list[int]) -> list[list[int]]:
   return list(groups_by_key.values())
 
 
+def _load_agent_config(ports: list[int]) -> dict:
+  config = dict(PLAYERS[ports[0]].value['ai'])
+  path = config.pop('path', None)
+  tag = config.pop('tag', None)
+  use_ema = config.pop('use_ema', True)
+  state = eval_lib.load_state(path=path, tag=tag)
+  weights = 'saved policy'
+  if state['state'].get('actor_ema') is not None:
+    if use_ema:
+      from slippi_ai.jax.experimental.looped import ema_checkpoint
+      state = ema_checkpoint(state)
+      weights = 'actor EMA'
+    else:
+      weights = 'raw policy'
+  logging.info('Local eval ports=%s checkpoint=%s step=%s weights=%s',
+               ports, path or tag, state.get('step', 'unknown'), weights)
+  return dict(config, state=state)
+
+
+def _check_controller_logits(logits, ports, frame):
+  # NaNs can sample the neutral command indefinitely without an exception.
+  def check(x):
+    if np.isnan(np.asarray(x)).any():
+      flags = ' '.join(f'--p{p}.ai.jax_param_dtype=bfloat16' for p in ports)
+      raise FloatingPointError(
+          f'NaN controller logits on ports {ports} at frame {frame}. '
+          f'For FP16 JAX actors, retry with {flags}')
+  utils.map_single_structure(check, logits)
+
+
+class _QueuedInference:
+  """A prediction from observation t is needed only on t + agent.delay."""
+
+  def __init__(self, agent):
+    self.agent = agent
+    self.pending = deque()
+    self.waits = 0
+
+  def pop(self, new_game):
+    if new_game:
+      # The local game resets every port together. Finish the previous
+      # history in order and discard its outstanding inputs on rematch.
+      while self.pending:
+        self.pending.popleft().result()
+    if len(self.pending) < self.agent.delay:
+      return self.agent.dummy_sample_outputs
+    due = self.pending.popleft()
+    if not due.done():
+      self.waits += 1
+    return due.result()
+
+  def submit(self, worker, game, reset):
+    # This FIFO owns the delay. Only the worker touches observation history,
+    # model state and device outputs. Even logits are on the host when due.
+    self.pending.append(worker.submit(self.agent.step_undelayed, game, reset))
+
+
 def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
   ai_ports = [
       port for port in PORTS
@@ -123,15 +187,15 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
   teammate_ports = dict(zip(PORTS, reversed(PORTS)))
   agent_groups = []
   for group_ports in _group_ai_ports(ai_ports):
-    agent_config = dict(PLAYERS[group_ports[0]].value['ai'])
-    path = agent_config.pop('path', None)
-    tag = agent_config.pop('tag', None)
+    agent_config = _load_agent_config(group_ports)
     agent_config.pop('name', None)
+    profiles = [PLAYERS[p].value['ai']['movement_profile'] for p in group_ports]
+    agent_config['movement_profile'] = profiles if any(p is not None for p in profiles) else None
     agent_config.pop('name_change_mode', None)
     legacy_observation_compat = agent_config.pop('legacy_observation_compat', True)
 
     requested_async_inference = agent_config.pop('async_inference', False)
-    state = eval_lib.load_state(path=path, tag=tag)
+    state = agent_config['state']
     if eval_lib.requires_item_motion(state['config']):
       legacy_observation_compat = False
     agent_config['platform'] = eval_lib.resolve_platform(
@@ -147,7 +211,6 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
         for port in group_ports
     ]
     agent = eval_lib.build_delayed_agent(
-        state=state,
         batch_size=len(group_ports),
         console_delay=DOLPHIN.value['online_delay'],
         name=names,
@@ -159,6 +222,8 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
         threaded_inference=threaded_inference,
         **agent_config,
     )
+    if agent_config['movement_profile'] is not None:
+      logging.info('Movement profiles by port %s', dict(zip(group_ports, agent.movement_profiles)))
     if agent.batch_steps > agent.delay + 1:
       raise ValueError(
           f'agent.batch_steps={agent.batch_steps} exceeds delay slack '
@@ -167,13 +232,16 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
     for port in group_ports:
       eval_lib.update_character(players[port], state['config'])
 
+    overlap = (isinstance(agent, eval_lib.JaxDelayedAgent)
+               and agent.delay > 0 and agent.policy.frame_skip > 1)
     logging.info(
-        'Fused local eval group ports=%s batch_size=%d path=%s tag=%s '
-        'jit_compile=%s threaded_inference=%s',
-        group_ports, len(group_ports), path, tag,
-        agent_config.get('jit_compile'), threaded_inference)
+        'Fused local eval group ports=%s batch_size=%d '
+        'jit_compile=%s threaded_inference=%s overlap=%s',
+        group_ports, len(group_ports),
+        agent_config.get('jit_compile'), threaded_inference, overlap)
     senders = {p: ControllerSender.from_checkpoint(state['config'], port=p) for p in group_ports}
     agent_groups.append(dict(ports=group_ports, agent=agent, senders=senders,
+                             queue=_QueuedInference(agent) if overlap else None,
                              legacy_observation_compat=legacy_observation_compat))
 
   dolphin = dolphin_lib.Dolphin(
@@ -188,7 +256,12 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
   }
   dead_frames = {port: 0 for port in ai_ports}
   pressed_start = {port: False for port in ai_ports}
-  step_timer = utils.Profiler()
+  # One ordered worker for both teams. Only the main thread touches Dolphin.
+  worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='DoublesInference')
+  queues = [g['queue'] for g in agent_groups if g['queue'] is not None]
+  previous = None
+  gaps = []
+  responses = []
 
   import traceback
 
@@ -197,7 +270,18 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
       group['agent'].start()
     while True:
       gamestate = dolphin.step()
+      received = time.perf_counter()
       new_game = gamestate.frame == -123
+      # Exclude menu and pregame frames, including first-use compilation.
+      if new_game or gamestate.frame == 0:
+        for queue in queues:
+          queue.waits = 0
+        gaps.clear()
+        responses.clear()
+      if gamestate.frame > 0 and previous is not None:
+        gaps.append(received - previous)
+      previous = received
+      observations = []
       canonical_games = {
           compat: get_game(gamestate, ports=PORTS, legacy_observation_compat=compat)
           for compat in {g['legacy_observation_compat'] for g in agent_groups}
@@ -215,8 +299,15 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
         batched_game = utils.batch_nest_nt(games)
         needs_reset = np.full([len(group_ports)], new_game, dtype=np.bool_)
 
-        with step_timer:
+        queue = group['queue']
+        if queue is not None:
+          sample_outputs = queue.pop(new_game)
+          observations.append((queue, batched_game, needs_reset))
+        else:
           sample_outputs = agent.step(batched_game, needs_reset)
+        # Check the first delayed prediction and periodically during play.
+        if gamestate.frame == -123 + agent.delay or gamestate.frame % 300 == 0:
+          _check_controller_logits(sample_outputs.logits, group_ports, gamestate.frame)
         # Decode and select ports on the host before sending scalars to Dolphin.
         controller_state = utils.map_single_structure(
             np.asarray, sample_outputs.controller_state)
@@ -252,11 +343,29 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
           else:
             dead_frames[port] = 0
 
-      if gamestate.frame > 0 and gamestate.frame % (5 * 60) == 0:
-        logging.info(f'step_time: {step_timer.mean_time():.3f}')
+      # The next dolphin.step() flushes all four queued controllers. Run
+      # predictions for future inputs concurrently with waiting for its POST.
+      for queue, game, reset in observations:
+        queue.submit(worker, game, reset)
+      if gamestate.frame > 0:
+        responses.append(time.perf_counter() - received)
+      if len(gaps) == 300:
+        logging.info(
+            'Dolphin %.1f fps, frame gap p95 %.1f ms, controller response '
+            'mean %.1f ms p95 %.1f ms, inference waits %d',
+            1 / np.mean(gaps), 1000 * np.percentile(gaps, 95),
+            1000 * np.mean(responses), 1000 * np.percentile(responses, 95),
+            sum(queue.waits for queue in queues))
+        for queue in queues:
+          queue.waits = 0
+        gaps.clear()
+        responses.clear()
+  except FloatingPointError:
+    raise
   except BaseException as e:
     print(f"exception: {repr(e)}\n{traceback.format_exc()}")
   finally:
+    worker.shutdown(wait=True)
     for group in agent_groups:
       group['agent'].stop()
     dolphin.stop()
@@ -279,7 +388,7 @@ def _run_unfused_loop(players: dict[int, dolphin_lib.Player]):
           opponent_port=2 if port == 1 or port == 4 else 1,
           console_delay=DOLPHIN.value['online_delay'],
           teammate_name=teammate_name,
-          **PLAYERS[port].value['ai'],
+          **_load_agent_config([port]),
       )
       agent.start()
       agents.append(agent)
