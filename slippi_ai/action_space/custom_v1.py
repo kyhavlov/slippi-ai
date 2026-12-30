@@ -24,6 +24,7 @@ counts [1, 4, 16, 64] for each radius, totaling 85 buckets.
 """
 import dataclasses
 import enum
+import functools
 import typing as tp
 
 import numpy as np
@@ -237,19 +238,35 @@ class PolarStickBucketer:
     radius_bucket, angle_bucket = self.cartesian_to_polar(stick)
     return self.ragged_cartesian.to_label(radius_bucket, angle_bucket)
 
+  @functools.cached_property
+  def _decode_table(self) -> Stick:
+    """Keep polar centers unless the game would change their action label."""
+    from slippi_ai import controller_lib, controller_nerfs
+
+    radii = self.radius_table[self.ragged_cartesian.label_to_outer]
+    centers = radii[:, None] * np.column_stack((
+        np.cos(self.angle_table), np.sin(self.angle_table)))
+    values = stick_from_raw(centers)
+    # Integer rounding, the radial clamp and the per-axis deadzone can turn a
+    # diagonal into a cardinal. Match the controller path before rebucketing.
+    processed = controller_nerfs.processed_stick(stick_to_raw(values))
+    actual = self.bucket(Stick(*stick_from_raw(processed).T))
+    missed = np.flatnonzero(actual != np.arange(self.num_labels))
+    if missed.size:
+      valid = np.asarray(controller_lib.VALID_RAW_STICKS)
+      labels = self.bucket(Stick(*stick_from_raw(valid).T))
+      for label in missed:
+        candidates = valid[labels == label]
+        if not len(candidates):
+          # No game-valid input has this label. Keep its historical output.
+          continue
+        distance = np.sum((candidates - centers[label]) ** 2, axis=1)
+        values[label] = stick_from_raw(candidates[distance.argmin()])
+    return Stick(*values.T)
+
   def decode(self, label: UInt16Array[S]) -> Stick[S]:
-    radius_bucket, _ = self.ragged_cartesian.from_label(label)
-
-    raw_radius = self.radius_table[radius_bucket]
-    angle = self.angle_table[label]
-
-    raw_x = raw_radius * np.cos(angle)
-    raw_y = raw_radius * np.sin(angle)
-
-    x = stick_from_raw(raw_x)
-    y = stick_from_raw(raw_y)
-
-    return Stick(x, y)
+    table = self._decode_table
+    return Stick(table.x[label], table.y[label])
 
 @dataclasses.dataclass
 class PolarStickConfig:
