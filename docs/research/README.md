@@ -4,12 +4,18 @@ Start with the [current experiment index](../experiment_journal.md).
 Each report retains its original question, evidence, limitations and dated
 corrections. Historical recipes and proposals are not active defaults.
 
-V58 is the current recorded continuation. V55–V57 and A–K are historical;
-K was abandoned and its implementation removed. Combo replay remains a
-deferred design. Macro evaluation remains exploratory.
+For the transition from imitation V92b to RL V73, see the
+[December 29 record](../experiment_history/2026-12-29.md).
+The shared critic in V73 is separate from the retired K experiment.
 
 | Report | Record |
 | --- | --- |
+| Reviewing human target-switch opportunities | [Review criteria and corrections](target_switch_review.md) |
+| Exploration proposals | [Research notes](exploration_ideas.md) |
+| Offline singles intent experiments | [Trajectory clustering](../../scripts/intent_pilot/README.md), [comparison](../../scripts/intent_pilot/sweep/README.md), [event codes](../../scripts/intent_pilot/events/README.md) |
+| V64 paired RL comparison and focused Bowser and Luigi checks, December 17, 2026 | [v64_paired_rl_2026_12_17](v64_paired_rl_2026_12_17.md) |
+| V38 decay and V40 round robin, December 16, 2026 | [v38_decay_2026_12_16](v38_decay_2026_12_16.md) |
+| V40 checkpoint comparison and V38 observation correction, December 16, 2026 | [v40_checkpoints_2026_12_16](v40_checkpoints_2026_12_16.md) |
 | Architecture search — 2026-09-17 | [architecture_search_2026_09_17](architecture_search_2026_09_17.md) |
 | Cody execution calibration — September 14, 2026 | [cody_execution_calibration](cody_execution_calibration.md) |
 | Combo replay design for later implementation | [combo_replay_design_2026_10_08](combo_replay_design_2026_10_08.md) |

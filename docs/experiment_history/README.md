@@ -54,3 +54,18 @@ the linked research reports; ignored artifact paths may be machine-local.
 | [2026-10-19](2026-10-19.md) | V58 continuation: 120k KL halving accepted; 117k progression assessment completed |
 | [2026-10-23](2026-10-23.md) | V58 continuation: immediate KL halving verified at 202,684 |
 | [2026-10-25](2026-10-25.md) | Discordbot restored after outage; user-stopped V58 training left stopped |
+| [2026-12-early](2026-12-early.md) | Early Arrow imitation runs and RL through V63, including the October V58 stop |
+| [2026-12-16](2026-12-16.md) | V38 decay, V40–V41, V64 and human target-switch openings |
+| [2026-12-17](2026-12-17.md) | V42 checkpoints and paired V64 trials |
+| [2026-12-18](2026-12-18.md) | V42 target selection, human replay reviews and offline intent analysis |
+| [2026-12-19](2026-12-19.md) | V49 and V58 switching, V65–V68, practice and reward comparisons |
+| [2026-12-20](2026-12-20.md) | V69–V72 RL, historical opponents and team saves |
+| [2026-12-21](2026-12-21.md) | V72 resumes, recovery and ledge-save variations |
+| [2026-12-22](2026-12-22.md) | V72 40k, Puff wakeups and needle-float setup |
+| [2026-12-23](2026-12-23.md) | V72 and V72b assessment, Fox/Sheik imitation baselines |
+| [2026-12-24](2026-12-24.md) | Imitation controls, Keygap, interactions and movement supervision |
+| [2026-12-25](2026-12-25.md) | Value and prediction heads, temporal pairs and expanded comparisons |
+| [2026-12-26](2026-12-26.md) | Sequence and live Keygap, V79 and looped policy trials |
+| [2026-12-27](2026-12-27.md) | V80–V90 ablations, NorMuon and V91 launch |
+| [2026-12-28](2026-12-28.md) | V91 recovery, V91b decay and V92b cautious weight decay |
+| [2026-12-29](2026-12-29.md) | V92b 600k comparison and the V73 RL transition through 10k |
