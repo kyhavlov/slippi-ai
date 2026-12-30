@@ -1,4 +1,4 @@
-"""Run a local workload only while the Discordbot activity endpoint is idle.
+"""Pause a local workload while the Discordbot reports active sessions.
 
 The workload and its multiprocessing workers share a dedicated process group.
 SIGSTOP pauses that group without discarding model, optimizer, or simulator state.
@@ -87,7 +87,7 @@ def main(argv=None) -> int:
         blocked = count > 0
         reason = f'{count} active sessions' if blocked else 'idle'
       except (OSError, ValueError, KeyError, TypeError) as exc:
-        blocked = True
+        blocked = False
         reason = f'activity unavailable: {exc}'
 
       if blocked:
@@ -101,13 +101,13 @@ def main(argv=None) -> int:
         if process is None:
           process = subprocess.Popen(command, start_new_session=True)
           running_since = time.monotonic()
-          event('started', pid=process.pid)
+          event('started', pid=process.pid, reason=reason)
         elif paused_at is not None:
           duration = time.monotonic() - paused_at
           paused_seconds += duration
           paused_at = None
           signal_group(process, signal.SIGCONT)
-          event('resumed', paused_seconds=duration)
+          event('resumed', paused_seconds=duration, reason=reason)
         state = 'running'
       stop.wait(args.poll_interval)
   finally:

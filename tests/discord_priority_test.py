@@ -67,22 +67,22 @@ class DiscordPriorityTest(unittest.TestCase):
             self.assertFalse(beats.exists())
             Activity.active = 0
             until(lambda: beats.exists() and beats.stat().st_size > 2)
-            for failure in (False, True):
-              Activity.fail = failure
-              Activity.active = 0 if failure else 1
-              expected_pauses = 2 if failure else 1
-              until(lambda: sum(r['event'] == 'paused' for r in records())
-                    == expected_pauses)
-              time.sleep(0.05)
-              size = beats.stat().st_size
-              time.sleep(0.08)
-              self.assertEqual(beats.stat().st_size, size)
-              Activity.fail = False
-              Activity.active = 0
-              until(lambda: beats.stat().st_size > size)
-            # Shutdown must also work while the workload is stopped.
             Activity.active = 1
-            until(lambda: sum(r['event'] == 'paused' for r in records()) == 3)
+            until(lambda: any(r['event'] == 'paused' for r in records()))
+            time.sleep(0.05)
+            size = beats.stat().st_size
+            time.sleep(0.08)
+            self.assertEqual(beats.stat().st_size, size)
+
+            # A stopped or unreachable bot releases the workload even if
+            # its last successful response reported an active session.
+            Activity.fail = True
+            until(lambda: any(r['event'] == 'resumed' for r in records()))
+            until(lambda: beats.stat().st_size > size)
+
+            # Shutdown must also work while the workload is stopped.
+            Activity.fail = False
+            until(lambda: sum(r['event'] == 'paused' for r in records()) == 2)
           finally:
             process.terminate()
             process.wait(timeout=15)
