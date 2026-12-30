@@ -100,7 +100,8 @@ class SamplingConfig:
           or not math.isclose(sum(shares.values()), 1)):
         raise ValueError(f'{char} human singles source shares must sum to 1')
     for name, situation in config.hand_picked_scenarios.items():
-      if 'repeats' not in situation or set(situation) - {'repeats', 'max_draws'}:
+      allowed = {'repeats', 'max_draws', 'max_lead_frames'}
+      if 'repeats' not in situation or set(situation) - allowed:
         raise ValueError(f'{name} requires repeats and accepts an optional max_draws')
       for key, value in situation.items():
         nonnegative_int(value, f'{name}.{key}')
@@ -137,13 +138,25 @@ def index_pools(db, dataset, config, unroll, delay, test, frame_skip=1):
   roster = {melee.Character[name.upper()].value: name for name in dataset['allowed_characters']}
   if not roster or len(roster) != len(dataset['allowed_characters']):
     raise ValueError('allowed_characters must contain distinct characters')
+  excluded = set()
+  if 'button_repairs' in dataset:
+    from slippi_db import button_repairs
+    excluded = button_repairs.exclusions(db, dataset['button_repairs'])
   ratio = dataset['test_ratio']
   if not 0 <= ratio < 1:
     raise ValueError('test_ratio must be in [0, 1)')
-  opponents = dataset.get('allowed_opponents', 'all')
-  opponents = None if opponents == 'all' else {
-      melee.Character[name.strip().upper()].value
-      for name in (opponents.split(',') if isinstance(opponents, str) else opponents)}
+
+  def character_ids(names):
+    if names == 'all':
+      return None
+    return {melee.Character[name.strip().upper()].value
+            for name in (names.split(',') if isinstance(names, str) else names)}
+
+  # The legacy global list applies to every non-focal port, including allies.
+  default = dataset.get('allowed_opponents', 'all')
+  default_opponents = character_ids(default)
+  singles_opponents = character_ids(dataset.get('singles', {}).get('allowed_opponents', default))
+  teammates = character_ids(dataset.get('doubles', {}).get('allowed_teammates', 'all'))
   filters = {mode: nametags.player_filters(dataset, mode) for mode in ('singles', 'doubles')}
   if config.character_shares.keys() - roster.values():
     raise ValueError('Character share overrides must refer to characters on the roster')
@@ -162,15 +175,23 @@ def index_pools(db, dataset, config, unroll, delay, test, frame_skip=1):
              for bucket, weight in fractions.items()]
       for name, fractions in config.percent_weights.items()
   }
+  # The first pass over a scenario pool starts at offset zero in every clip.
+  # Bound the lead-in so the anchor can be an action target at any skip phase.
+  lead_limits = {name: spec['max_lead_frames']
+                 for name, spec in config.hand_picked_scenarios.items() if 'max_lead_frames' in spec}
+  for name, lead in lead_limits.items():
+    if not delay + 2 * frame_skip - 1 <= lead < delay + frame_skip + unroll:
+      raise ValueError(f'{name}.max_lead_frames must place the anchor in the first target window')
   categories = [*config.shares, *config.hand_picked_scenarios, 'full_game']
   query = '''
     SELECT e.game_id,e.recording_id,e.event_id,e.category,e.mode,e.origin,e.start,e.stop,
-           e.players,e.ports,r.archive,e.defender_policy,e.start_percent,
+           e.anchor,e.players,e.ports,r.archive,e.defender_policy,e.start_percent,
            CASE WHEN e.category='synthetic_doubles' THEN json_extract(e.evidence,'$.matchup') END
     FROM examples e JOIN recordings r ON r.id=e.recording_id
     WHERE e.category IN (SELECT value FROM json_each(?))
   '''
-  for game, recording, event, category, mode, origin, start, stop, players, ports, archive, defender, percent, matchup in db.execute(query, (json.dumps(categories),)):
+  for (game, recording, event, category, mode, origin, start, stop, anchor, players, ports,
+       archive, defender, percent, matchup) in db.execute(query, (json.dumps(categories),)):
     if game_split(game, dataset['seed'], ratio) != test:
       continue
     if category == 'full_game':
@@ -180,6 +201,8 @@ def index_pools(db, dataset, config, unroll, delay, test, frame_skip=1):
     situation = category in config.hand_picked_scenarios
     if situation and origin != 'human':
       raise ValueError(f'{category} is not a hand-picked human scenario')
+    if category in lead_limits:
+      start = max(start, anchor - lead_limits[category])
     stop -= delay + frame_skip
     if stop <= start:
       continue
@@ -202,6 +225,7 @@ def index_pools(db, dataset, config, unroll, delay, test, frame_skip=1):
       bucket, weight = next(((bucket, w) for bucket, lower, upper, w in percent_buckets[category]
                              if percent is not None and lower <= int(percent) <= upper), (None, 1))
       stratum += (bucket,)
+    opponents = singles_opponents if mode == 'singles' else default_opponents
     for player in players:
       character_id = player['character']
       character = roster.get(character_id)
@@ -220,8 +244,13 @@ def index_pools(db, dataset, config, unroll, delay, test, frame_skip=1):
         elif mix:
           admitted = admitted and bool(mix[HAND_PICKED])
           group = (HAND_PICKED,)
-      if not admitted:
+      if not admitted or (excluded and (recording, player['port']) in excluded):
         continue
+      if mode == 'doubles' and teammates is not None:
+        team = player.get('team')
+        allies = [p for p in players if p['port'] != player['port'] and p.get('team') == team]
+        if team is None or len(allies) != 1 or allies[0]['character'] not in teammates:
+          continue
       if opponents is not None and any(
           p['character'] not in opponents for p in players if p['port'] != player['port']):
         continue
@@ -278,7 +307,8 @@ class Epoch:
       raise ValueError('unroll_length must be positive')
     delay = nonnegative_int(run['policy']['delay'], 'policy.delay')
     frame_skip = nonnegative_int(run['policy'].get('frame_skip', 1), 'policy.frame_skip')
-    if not frame_skip or delay % frame_skip or self.unroll % frame_skip:
+    four = (delay, frame_skip) == (19, 4) and run.get('network', {}).get('name') == 'looped'
+    if not frame_skip or (delay % frame_skip and not four) or self.unroll % frame_skip:
       raise ValueError('delay and unroll_length must be multiples of positive frame_skip')
     self.seed = dataset['seed']
     self.frame_skip = frame_skip

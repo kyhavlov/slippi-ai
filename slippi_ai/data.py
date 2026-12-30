@@ -133,6 +133,11 @@ class Frames(NamedTuple, Generic[S, ActionT]):
   value_targets: Any = ()  # Recorded returns where the result is known.
   value_valid: Any = ()
   offline_returns: Any = ()
+  movement_weight: Any = ()  # Optional auxiliary supervision only, outside StateAction.
+  movement_profile: Any = ()  # Focal strategy, never part of the recurrent input.
+  outcome_window: Any = ()  # Last real post-frame and terminal loser mask, for IL labels only.
+  attention_history: Any = ()  # Earlier filtered observations and availability, no scored targets.
+  generated_demo: Any = ()  # Optional recording origin, separate from every actor input.
 
 class Batch(NamedTuple, Generic[S]):
   frames: Frames

@@ -18,7 +18,7 @@ import numpy as np
 from scipy.signal import lfilter
 
 from slippi_ai import data, nametags, observations, offline_returns, reward, types, utils
-from slippi_db import arrow_frames, corpus_epoch, fighter_timing
+from slippi_db import arrow_frames, button_repairs, corpus_epoch, fighter_timing
 from slippi_db.corpus import read_only
 
 
@@ -104,6 +104,13 @@ def _synthetic_name_codes(run, name_map):
 
 class WindowReader:
   def __init__(self, catalog, run, name_map, observation_config, reward_config):
+    repairs = run['dataset'].get('button_repairs')
+    self.buttons = button_repairs.Reader(repairs) if repairs else None
+    self.decoder_source = run['policy'].get('decoder_source', False)
+    self.specialists = frozenset(run['dataset'].get('movement_specialists', ()))
+    self.movement_weights = run['dataset'].get('doubles_movement_weights', {})
+    self.outcomes = (run['policy'].get('future_objective') == 'outcomes'
+                     or run['policy'].get('outcome_loss_weight', 0.) > 0.)
     self.curated = set()
     if run['dataset'].get('randomize_demo_names', False):
       self.curated = {'edgeguard', *run['sampling']['hand_picked_scenarios']}
@@ -129,6 +136,7 @@ class WindowReader:
     self.skip = run['policy']['frame_skip']
     self.delay = run['policy']['delay']
     self.overlap = self.skip + self.delay
+    self.attention_prefix = run.get('network', {}).get('looped', {}).get('prefix_frames', 0)
     self.discount = 0.5 ** (1 / (60 * run['learner']['reward_halflife']))
     self.reward_config = dict(reward_config)
     self.win_reward = self.reward_config.pop('win_reward')
@@ -136,7 +144,8 @@ class WindowReader:
     offline = offline_returns.Config(**run['policy'].get('offline_rl', {}))
     self.offline_labels = (offline_returns.ReplayLabels(
         offline, offline_returns.RewardWeights.from_config(reward_config), self.discount,
-        run['dataset'].get('offline_return_index')) if offline.enabled else None)
+        run['dataset'].get('offline_return_index'),
+        multi_horizon=run['policy'].get('multi_horizon_awr', False)) if offline.enabled else None)
 
   def read(self, window, flip, drop_name=False, synthetic_name=None, keep_condition=None):
     _, category, _, recording, event, port, start, length = window
@@ -159,7 +168,7 @@ class WindowReader:
       raise ValueError(f'Catalog length differs from {shard} batch {batch}')
     stop = start + length + self.overlap
     size = self.unroll + self.overlap
-    prefix = max(0, start - observations.STARTUP_FRAMES)
+    prefix = max(0, start - self.attention_prefix - observations.STARTUP_FRAMES)
     window_rows = record.slice(prefix, stop - prefix)
     valid = arrow_frames.action_target_mask(
         window_rows, port, start=start - prefix, length=length, delay=self.delay, frame_skip=self.skip)
@@ -205,6 +214,8 @@ class WindowReader:
         return player._replace(timing=(), status=(), nana=player.nana._replace(timing=(), status=()))
       game = game._replace(items=types.Items(*(it._replace(motion=()) for it in game.items)))
       game = game._replace(**{k: strip(getattr(game, k)) for k in ('p0', 'p1', 'p2', 'p3')})
+    if self.buttons is not None:
+      game = self.buttons.attach(game, recording, key, prefix)
     raw = data.swap_players(game, info)
     if winner is not None and stockout:
       losers = [p for i, p in enumerate(ports)
@@ -249,6 +260,13 @@ class WindowReader:
 
     self.filter.reset()
     game = self.filter.filter_time(raw)
+    history = ()
+    if self.attention_prefix:
+      # Right align to the first supervised observation block. The same
+      # recording can provide real context before a curated clip's boundary.
+      previous = np.arange(start - self.attention_prefix, start) - prefix
+      sl = (slice(previous[0], start - prefix) if previous[0] >= 0 else np.maximum(previous, 0))
+      history = utils.map_nt(lambda x: x[sl], game), previous >= 0
     # Keep full windows as views until the worker stacks them. Only a partial
     # last window needs to materialize a repeated final frame for padding.
     if length == self.unroll:
@@ -277,12 +295,33 @@ class WindowReader:
       offline_labels = self.offline_labels.read(
           record, window_rows, prefix, prefixes, sides, trace,
           keep_condition, action_delay=self.delay, human=origin == 'human')
+    movement_weight = movement_profile = ()
+    if self.movement_weights or self.specialists:
+      focal = nametags.normalize_name(names[port]) if origin == 'human' and not singles else None
+      if self.specialists:
+        movement_profile = np.asarray([focal in self.specialists], np.int32)
+      if self.movement_weights:
+        movement_weight = np.asarray([self.movement_weights.get(focal, 1.)], np.float32)
+    outcome_window = ()
+    if self.outcomes:
+      # Missing controller inputs do not imply missing post-frames. A verified
+      # stockout can also have a missing final Post record for a losing port.
+      terminal = winner is not None and stockout and start <= finish < stop
+      bits = sum(1 << i for i, p in enumerate(order) if p in losers) if terminal else 0
+      outcome_window = np.array([min(stop - 1, finish) - start, bits], np.int32)
+    generated = ()
+    if self.decoder_source:
+      if origin not in ('generated', 'human'):
+        raise ValueError(f'Unknown recording origin {origin!r}')
+      generated = np.asarray([origin == 'generated'], bool)
     frames = data.Frames(
         data.StateAction(game, game.p0.controller, np.full(size, name_code, np.int32),
                          teammate_name=teammate_name_codes),
         np.arange(size) == 0, rewards, action_valid=action_valid,
         value_targets=value_targets, value_valid=np.arange(size - 1) < value_length,
-        offline_returns=offline_labels)
+        offline_returns=offline_labels, movement_profile=movement_profile,
+        movement_weight=movement_weight, outcome_window=outcome_window,
+        attention_history=history, generated_demo=generated)
     return data.Batch(frames, 0, data.ChunkMeta(start, stop, info))
 
 
@@ -342,9 +381,9 @@ _reader = None
 _buffers = None
 
 
-def _init_reader(buffers, *args):
+def _init_reader(buffers, reader_class, *args):
   global _reader, _buffers
-  _reader = WindowReader(*args)
+  _reader = reader_class(*args)
   _buffers = buffers
 
 
@@ -361,7 +400,7 @@ def _read_windows(slot, requests):
 
 
 class CorpusSource:
-  def __init__(self, run, name_map, observation_config, reward_config, *, test):
+  def __init__(self, run, name_map, observation_config, reward_config, *, test, reader_class=WindowReader):
     catalog = run['dataset']['catalog']
     name_dropout = run['dataset'].get('name_dropout', 0.)
     if not 0 <= name_dropout <= 1:
@@ -369,6 +408,18 @@ class CorpusSource:
     self.name_dropout = 0. if test else name_dropout
     offline = offline_returns.Config(**run['policy'].get('offline_rl', {}))
     self.return_dropout = offline.return_conditioning and not test
+    specialists = run['dataset'].get('movement_specialists', [])
+    if (bool(specialists) != run['policy'].get('movement_feedback', False)
+        or (specialists and (not isinstance(specialists, list) or name_map
+                             or run['dataset'].get('doubles_movement_weights')))):
+      raise ValueError('Movement feedback needs a specialist list, uniform targets and no names')
+    if weights := run['dataset'].get('doubles_movement_weights'):
+      if (max(run['policy'].get('movement_loss_weight', 0),
+              run['policy'].get('future_loss_weight', 0)) <= 0
+          or any(not 0 < value < float('inf') for value in weights.values())):
+        raise ValueError('Doubles movement weights require positive weights and movement head')
+      if test:
+        run = dict(run, dataset=dict(run['dataset'], doubles_movement_weights={}))
     self.synthetic_name_codes = _synthetic_name_codes(run, name_map)
     with closing(sqlite3.connect(read_only(catalog), uri=True)) as db:
       self.plan = corpus_epoch.Epoch(db, run, test=test)
@@ -385,6 +436,8 @@ class CorpusSource:
       identity.update(b'fighter timing and items v2')
     if self.synthetic_name_codes:
       identity.update(repr(self.synthetic_name_codes).encode())
+    if 'button_repairs' in run['dataset']:
+      identity.update(run['dataset']['button_repairs'].encode())
     if 'ranked_master_name' in run['dataset']:
       identity.update(repr(run['dataset']['ranked_master_name']).encode())
     for key, groups in self.plan.pools.items():
@@ -403,10 +456,11 @@ class CorpusSource:
     # While gathering one batch, keep two more in flight.
     slots = 3 * math.ceil(self.batch_size / self.chunk) + 2
     window = self.plan.unroll + self.plan.frame_skip + run['policy']['delay']
+    window += run.get('network', {}).get('looped', {}).get('prefix_frames', 0)
     self.buffers = _WindowBuffers(context, slots, self.chunk, window)
     self.executor = ProcessPoolExecutor(
         self.workers, mp_context=context, initializer=_init_reader,
-        initargs=(self.buffers, catalog, run, name_map, observation_config, reward_config))
+        initargs=(self.buffers, reader_class, catalog, run, name_map, observation_config, reward_config))
     self.pending = deque()
     self.requests = self._requests()
     self.batches = self._batches()

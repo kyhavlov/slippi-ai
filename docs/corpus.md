@@ -99,6 +99,35 @@ Live play requires the updated libmelee parser with raw action frame,
 hitstun flag, state flags, hurtbox state, ground ID and turnip face.
 Missing active-player timing or required status is an error.
 
+## Select characters and policy inputs
+
+`dataset.allowed_characters` selects supervised perspectives. For example,
+`[dataset.singles]` with `allowed_opponents = ["fox", "sheik"]` overrides
+`dataset.allowed_opponents` for singles games and singles clips. In
+`[dataset.doubles]`, `allowed_teammates = ["fox", "sheik"]` additionally requires
+a Fox or Sheik ally in 2v2 games and clips. The ally must independently qualify
+for supervision. The global filter still applies to all non-focal players.
+The teammate filter leaves singles and 2v1 practice unchanged.
+
+For an unconditioned policy, use top-level `max_names = 0` and
+`name_whitelist = {}`, omit synthetic and ranked name assignments, and leave
+demo name randomization and teammate conditioning off. Player eligibility
+filters still apply. In JAX imitation, `[value_function]` with `enabled = false`
+omits the independent critic. The detached AWR head and its warmup are
+controlled separately by `policy.offline_rl.awr`.
+
+### Restoring missing controller buttons
+
+For a catalog with missing physical button tracks, `dataset.button_repairs`
+can point to a versioned SQLite file from a button audit. Use a new path
+when replacing it. The reader restores only entirely blank tracks, before
+player reordering, including the input history. Processed Z also sets A,
+so the fallback interprets that pair as Z. This loses genuine simultaneous
+A+Z inputs on restored tracks. A null payload excludes that recording and
+port from supervision in full games and clips. The sampler checks recording
+keys and lengths against the catalog. Leave the field out to read the
+original Arrow data unchanged.
+
 ## Filter full human games
 
 Set shared lists in `[dataset.whitelist]` and `[dataset.blacklist]`. Add
@@ -171,6 +200,13 @@ mode first. Each hand-picked scenario has a separate pool. Its `repeats` counts
 passes over eligible windows and an optional `max_draws` caps the pool. Labels
 choose the supervised players. The holdout uses the same shares and repeat
 caps, with its draw budget scaled by the holdout-to-training split ratio.
+
+Hand-picked scenarios draw the first window of each clip before the next
+window of any clip. For short runs, set e.g. `max_lead_frames = 90` on
+`armada_shine` to trim the lead-in to at most 90 frames before the labeled
+hit. This keeps the hit in the first 84 action targets at delay 18 and skip 6.
+The cap never extends a short lead-in or the clip end. It can reduce the
+number of eligible windows. Omit the setting to retain the full clip.
 
 Coverage counts windows used at least once. The same replay footage can appear
 in multiple pools. The preview counts windows from clip bounds after policy

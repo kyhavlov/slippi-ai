@@ -250,7 +250,7 @@ class CorpusEpochTest(unittest.TestCase):
       INSERT INTO categories VALUES ('full_game');
       CREATE TABLE recordings(id, archive);
       CREATE TABLE examples(game_id, recording_id, event_id, category, mode, origin,
-                            start, stop, players, ports, defender_policy, start_percent, evidence);
+                            start, stop, players, ports, defender_policy, start_percent, evidence, anchor);
     ''')
     for game, mode, char, name, code, stop in (
         (1, 'singles', melee.Character.FOX, 'Selected', '', 20),
@@ -262,7 +262,7 @@ class CorpusEpochTest(unittest.TestCase):
       player = dict(port=0, character=char.value, netplay=dict(name=name, code=code))
       db.execute('INSERT INTO recordings VALUES (?,NULL)', (game,))
       db.execute("INSERT INTO examples VALUES (?, ?, NULL, 'full_game', ?, 'human', "
-                 "0, ?, ?, NULL, NULL, NULL, '{}')",
+                 "0, ?, ?, NULL, NULL, NULL, '{}', 0)",
                  (game, game, mode, stop, json.dumps([player])))
     run = dict(dataset=dict(allowed_characters=['fox', 'marth'], seed=0, test_ratio=0,
                             whitelist=['Selected']),
@@ -295,7 +295,7 @@ class CorpusEpochTest(unittest.TestCase):
     db.executescript('''
       CREATE TABLE recordings(id, archive);
       CREATE TABLE examples(game_id, recording_id, event_id, category, mode, origin,
-                            start, stop, players, ports, defender_policy, start_percent, evidence);
+                            start, stop, players, ports, defender_policy, start_percent, evidence, anchor);
     ''')
     fox = dict(port=0, character=melee.Character.FOX.value, model='fox-checkpoint',
                generator_conditioning_name='Cody')
@@ -309,7 +309,7 @@ class CorpusEpochTest(unittest.TestCase):
         (5, 'singles', '[0, 1]', dict(fox, generator_conditioning_name='Hax'), marth),
     ):
       db.execute('INSERT INTO recordings VALUES (?,NULL)', (game,))
-      db.execute("INSERT INTO examples VALUES (?,?,?,?,?,'generated',0,40,?,?,NULL,NULL,'{}')",
+      db.execute("INSERT INTO examples VALUES (?,?,?,?,?,'generated',0,40,?,?,NULL,NULL,'{}',0)",
                  (game, game, game, 'synthetic_' + mode, mode, json.dumps([player, opponent]), ports))
     dataset = dict(allowed_characters=['fox', 'marth'], seed=0, test_ratio=0,
                    synthetic_singles={'include_profiles': {'fox-checkpoint': {'marth-checkpoint': ['Hax']}}})
@@ -320,6 +320,97 @@ class CorpusEpochTest(unittest.TestCase):
     self.assertEqual(list(pools['marth', 'synthetic_singles'][()][::corpus_epoch.WIDTH]), [1, 3, 5])
     self.assertEqual(list(pools['fox', 'synthetic_doubles'][()][::corpus_epoch.WIDTH]), [4])
 
+    # Limit only singles. A Fox opponent is valid for Marth, but the Marth
+    # opponent is ineligible for Fox. Doubles still uses the global setting.
+    dataset['singles'] = {'allowed_opponents': ['fox']}
+    _, limited, _ = corpus_epoch.index_pools(db, dataset, config, 20, 0, False)
+    self.assertNotIn(('fox', 'synthetic_singles'), limited)
+    self.assertEqual(limited['marth', 'synthetic_singles'], pools['marth', 'synthetic_singles'])
+    self.assertEqual(limited['fox', 'synthetic_doubles'], pools['fox', 'synthetic_doubles'])
+
+  def test_doubles_teammate_filter_uses_the_supervised_ports_team(self):
+    db = self.enterContext(closing(sqlite3.connect(':memory:')))
+    db.executescript('''
+      CREATE TABLE recordings(id, archive);
+      CREATE TABLE examples(game_id, recording_id, event_id, category, mode, origin,
+                            start, stop, players, ports, defender_policy, start_percent, evidence, anchor);
+    ''')
+    # Fox 0 teams with Sheik 3. Fox 1 teams with Marth 2.
+    players = [dict(port=i, character=c.value, team=t, netplay=None, name_tag=name)
+               for i, (c, t, name) in enumerate((
+                   (melee.Character.FOX, 0, 'Selected'), (melee.Character.FOX, 1, 'Selected'),
+                   (melee.Character.MARTH, 1, 'Other'), (melee.Character.SHEIK, 0, 'Other')))]
+    for game, category, mode, origin, roster in (
+        (1, 'full_game', 'doubles', 'human', players),
+        (2, 'synthetic_doubles', 'doubles', 'generated', players),
+        (3, 'armada_shine', 'doubles', 'human', players),
+        (4, 'team_combo_ko', '2v1', 'generated', players[:3]),
+        (5, 'full_game', 'singles', 'human', players[:2]),
+    ):
+      db.execute('INSERT INTO recordings VALUES (?,NULL)', (game,))
+      db.execute("INSERT INTO examples VALUES (?,?,?,?,?,?,0,40,?,?,NULL,NULL,'{}',0)",
+                 (game, game, game, category, mode, origin, json.dumps(roster), '[0, 1]'))
+    dataset = dict(allowed_characters=['fox', 'sheik'], seed=0, test_ratio=0, whitelist=['Selected'])
+    config = corpus_epoch.SamplingConfig(
+        windows_per_character=10, hand_picked_scenarios={'armada_shine': {'repeats': 1}},
+        shares=dict(human_singles=25, human_doubles=25, synthetic_doubles=25, team_combo_ko=25))
+
+    def ports():
+      _, pools, _ = corpus_epoch.index_pools(db, dataset, config, 20, 0, False)
+      return {k: list(group[()][3::corpus_epoch.WIDTH]) for k, group in pools.items()}
+
+    original = ports()
+    dataset['doubles'] = {'allowed_teammates': ['fox', 'sheik']}
+    self.assertEqual(ports(), {
+        ('fox', 'human_singles'): [0, 1], ('fox', 'team_combo_ko'): [0, 1],
+        ('fox', 'human_doubles'): [0], ('fox', 'synthetic_doubles'): [0],
+        (None, 'armada_shine'): [0],
+    })
+    self.assertEqual(original['fox', 'human_doubles'], [0, 1])
+    dataset['doubles']['allowed_teammates'] = 'all'
+    self.assertEqual(ports(), original)
+
+  def test_anchor_lead_bounds_first_supervised_window_across_phases(self):
+    db = self.enterContext(closing(sqlite3.connect(':memory:')))
+    db.executescript('''
+      CREATE TABLE categories(name);
+      INSERT INTO categories VALUES ('full_game'), ('armada_shine');
+      CREATE TABLE recordings(id, archive);
+      CREATE TABLE examples(game_id, recording_id, event_id, category, mode, origin,
+                            start, stop, players, ports, defender_policy, start_percent, evidence, anchor);
+    ''')
+    players = json.dumps([dict(port=0, character=melee.Character.FOX.value)])
+    # Long charge, shorter lead-in already in range, and a short tail after contact.
+    for game, start, stop in [(1, 10, 220), (2, 75, 220), (3, 30, 155)]:
+      db.execute('INSERT INTO recordings VALUES (?,NULL)', (game,))
+      db.execute("INSERT INTO examples VALUES (?,?,?,'armada_shine','singles','human',"
+                 "?,?,?,'[0]',NULL,NULL,'{}',150)", (game, game, game, start, stop, players))
+    spec = dict(repeats=1, max_draws=3)
+    run = dict(dataset=dict(allowed_characters=['fox'], seed=1, test_ratio=0),
+               data=dict(unroll_length=84), policy=dict(delay=18, frame_skip=6),
+               sampling=dict(windows_per_character=10, shares=dict(human_singles=100),
+                             hand_picked_scenarios=dict(armada_shine=spec)))
+    original = {w[2]: w[6] for w in corpus_epoch.Epoch(db, run).windows()}
+    self.assertLess(original[1] + 24 + 84, 150)
+    spec['max_lead_frames'] = 90
+    plan = corpus_epoch.Epoch(db, run)
+    phases = set()
+    for epoch in range(32):
+      windows = list(plan.windows(epoch))
+      self.assertEqual({w[2] for w in windows}, {1, 2, 3})
+      self.assertEqual(windows[1:], list(plan.windows(epoch, offset=1)))
+      for _, _, game, _, _, _, start, length in windows:
+        phase = start - (75 if game == 2 else 60)
+        self.assertIn(phase, range(6))
+        phases.add(phase)
+        self.assertIn(150, range(start + 24, start + 24 + length))
+        self.assertLessEqual(start + 24 + length, 155 if game == 3 else 220)
+    self.assertEqual(phases, set(range(6)))
+    for bad in (28, 108):
+      spec['max_lead_frames'] = bad
+      with self.assertRaisesRegex(ValueError, 'max_lead_frames'):
+        corpus_epoch.Epoch(db, run)
+
   def test_situations_share_a_global_pool_outside_character_budgets(self):
     db = self.enterContext(closing(sqlite3.connect(':memory:')))
     db.executescript('''
@@ -327,7 +418,7 @@ class CorpusEpochTest(unittest.TestCase):
       INSERT INTO categories VALUES ('full_game'), ('grab_break_ko');
       CREATE TABLE recordings(id, archive);
       CREATE TABLE examples(game_id, recording_id, event_id, category, mode, origin,
-                            start, stop, players, ports, defender_policy, start_percent, evidence);
+                            start, stop, players, ports, defender_policy, start_percent, evidence, anchor);
     ''')
     train, test = ([i for i in range(1, 30) if corpus_epoch.game_split(i, 7, .25) == holdout]
                    for holdout in (False, True))
@@ -341,7 +432,7 @@ class CorpusEpochTest(unittest.TestCase):
         (train[0], 3, 'doubles', 'grab_break_ko', 3, 80, '[0, 1]'),
         (test[0], 4, 'doubles', 'grab_break_ko', 4, 80, '[0]'),
     ):
-      db.execute("INSERT INTO examples VALUES (?,?,?,?,?,'human',0,?,?,?,NULL,NULL,'{}')",
+      db.execute("INSERT INTO examples VALUES (?,?,?,?,?,'human',0,?,?,?,NULL,NULL,'{}',0)",
                  (game, rid, event, category, mode, stop, json.dumps([fox, luigi]), ports))
     run = dict(
         dataset=dict(allowed_characters=['fox', 'luigi'], seed=7, test_ratio=.25,

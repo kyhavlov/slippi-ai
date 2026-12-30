@@ -152,10 +152,48 @@ def near_returns(rewards, prefixes, terminal, discount):
   return np.where(available, values, np.nan).astype(np.float32)
 
 
+# Timed from the action being scored, including its entering transition.
+AWR_HORIZONS = (60, 180, 480, 1200)
+
+
+def timed_returns(returns, first, discount, *, terminal):
+  """Difference two discounted suffixes without allocating a time x horizon grid."""
+  horizons = np.asarray(AWR_HORIZONS)
+  start = first[:, None]
+  stop = start + horizons
+  end = len(returns)
+  a = np.where(start < end, returns[np.minimum(start, end - 1)], 0.)
+  b = np.where(stop < end, returns[np.minimum(stop, end - 1)], 0.)
+  labels = a - (discount ** horizons) * b
+  # A known stockout ends the return. An unknown tail is censored independently
+  # at each horizon. A horizon ending on the last recorded POST is complete.
+  return np.where(terminal | (stop <= end), labels, np.nan).astype(np.float32)
+
+
+def frame_labels(record, prefixes, action_delay, sides, trace, weights, discount, human):
+  first = prefixes[0] + action_delay + 1 + np.arange(6 * len(prefixes))
+  if trace is not None:
+    return timed_returns(trace[1], first, discount, terminal=True)
+  # Without a verified ending, use any fully observed horizons, including
+  # continuation beyond a clip. Avoid decoding the record for empty horizons.
+  available = [h for h in AWR_HORIZONS if first[0] + h <= record.num_rows]
+  if not available:
+    return np.full((len(first), len(AWR_HORIZONS)), np.nan, np.float32)
+  start = int(first[0] - 1)
+  stop = min(record.num_rows, int(first[-1]) + available[-1])
+  events = _events(record.slice(start, stop - start).column('game'), sides, human)
+  if human and start > 0 and _unseen_share(events[1], events[2]):
+    start = 0
+    events = _events(record.slice(0, stop).column('game'), sides, human)
+  rewards = weights.apply(reward_events(*events))
+  return timed_returns(full_returns(rewards, discount), first - start, discount, terminal=False)
+
+
 class ReplayLabels:
   """Extract labels from the source recording, including continuation past a clip."""
 
-  def __init__(self, config, weights, discount, index_path=None):
+  def __init__(self, config, weights, discount, index_path=None, *, multi_horizon=False):
+    self.multi_horizon = multi_horizon
     self.config = config
     self.weights = weights
     self.discount = discount
@@ -198,7 +236,10 @@ class ReplayLabels:
     human=False,
   ):
     full = near = present = ()
-    if self.config.awr:
+    if self.multi_horizon:
+      full = frame_labels(record, prefixes, action_delay, sides, trace, self.weights,
+                          self.discount, human)
+    elif self.config.awr:
       if trace is None:
         full = np.full(len(prefixes), np.nan, dtype=np.float32)
       else:

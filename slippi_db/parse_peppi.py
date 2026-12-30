@@ -68,21 +68,20 @@ def _libmelee_stick(position) -> types.Stick:
   )
 
 
-def _controller_from_pre(pre) -> types.Controller:
-  button_bits = np.nan_to_num(
-      pre.buttons_physical.to_numpy(zero_copy_only=False),
-      nan=0.0,
-  ).astype(np.uint32, copy=False)
-  buttons = types.Buttons(**{
+def buttons_from_bits(button_bits) -> types.Buttons:
+  return types.Buttons(**{
       name: np.asarray(np.bitwise_and(button_bits, BUTTON_MASKS[button]), dtype=bool)
       for name, button in types.LIBMELEE_BUTTONS.items()
   })
 
+
+def _controller_from_pre(pre) -> types.Controller:
+  button_bits = _to_uint(pre.buttons_physical, np.uint32)
   return types.Controller(
       main_stick=_libmelee_stick(pre.joystick),
       c_stick=_libmelee_stick(pre.cstick),
       shoulder=_libmelee_trigger(pre.triggers),
-      buttons=buttons,
+      buttons=buttons_from_bits(button_bits),
   )
 
 
