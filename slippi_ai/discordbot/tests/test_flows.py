@@ -78,7 +78,9 @@ class Flows:
                                        character_defaults={name: defaults for name, defaults in base.models.character_defaults.items()
                                                            if name in (args.first_model, args.second_model)}),
             runtime=dataclasses.replace(base.runtime, status_poll_s=.1,
-                                        stall_timeout_s=10,
+                                        stall_timeout_s=120 if args.case == 'postgame' else 10,
+                                        menu_timeout_s=(35 if args.case == 'postgame'
+                                                        else base.runtime.menu_timeout_s),
                                         runtime_dir=self.artifacts / 'runtime',
                                         ray_temp_dir=ray_temp_dir,
                                         log_dir=self.artifacts / 'logs',
@@ -140,6 +142,14 @@ class Flows:
                 pass
 
     async def production_idle(self):
+        if self.args.production_host == 'localhost':
+            url = f'http://127.0.0.1:{self.config.runtime.activity_port}/activity'
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as client:
+                async with client.get(url) as response:
+                    response.raise_for_status()
+                    require((await response.json())['active_sessions'] == 0,
+                            'Production session started. Releasing shared test accounts.')
+            return
         if time.monotonic() - self.production_checked < 2:
             return
         result = await asyncio.to_thread(subprocess.run, [
@@ -380,6 +390,41 @@ class Flows:
         replays = self.check_replays(before, session, method=7, count=2)
         return dict(games=observations, replays=replays, model_stats=stats)
 
+    async def postgame(self):
+        """Let the client leave the lobby after LRAS. Check requeue and idle expiry."""
+        from slippi_ai.discordbot.discord_ui.rendering import session_embed
+
+        session = await self.service.launch(next(self.ids), self.user, lobby(True),
+                                            specs(('FOX', 0), ('SHEIK', 0)))
+        await self.start_client(session, 'lras')
+        game = await self.wait(lambda: self.playing(1), 'first game')
+        self.check_mapping(game)
+        self.request.with_suffix('.end-1').touch()
+        await self.wait(lambda: (s := self.service.session(game.session_id))
+                        and s.match_phase.value == 'menu' and all(w.menu for w in s.workers),
+                        'both bots back in menus')
+        # Leave during the rematch countdown and let the live bots return to search.
+        await self.wait(lambda: self.service.session(game.session_id).menu_seconds >= 2.5,
+                        'postgame lobby')
+        await self.stop_client()
+        await self.wait(lambda: not self.service.user_session(self.user.discord_id),
+                        'idle expiration', timeout=45)
+        ended = self.service.session(game.session_id)
+        log = Path(game.runtime_log_path).read_text()
+        require('Lost player' in log, 'Missing peer disconnect')
+        for slot in (1, 2):
+            require(len([line for line in log.splitlines()
+                         if f'netplay slot={slot} ' in line and 'Search started' in line]) >= 2,
+                    f'Bot {slot} did not return to matchmaking')
+        require(ended.phase.value == 'stopped' and ended.terminal_error.code == ErrorCode.MENU_TIMEOUT,
+                f'Unexpected session ending: {ended.phase}, {ended.terminal_error}')
+        require(not any(f.name == 'Error' for f in session_embed(ended).fields),
+                'Idle expiration displayed as an error')
+        require(not list(self.config.runtime.incident_dir.iterdir()), 'Idle expiry raised an incident')
+        await self.clean()
+        return dict(game_epoch=ended.game_epoch, menu_seconds=ended.menu_seconds,
+                    phase=ended.phase.value, reason=ended.terminal_error.code.value)
+
     async def rematches(self):
         before = set(self.config.dolphin.replay_dir.rglob('*.slp'))
         await self.service.select_model(self.user, self.args.first_model)
@@ -487,7 +532,7 @@ def main():
                         default=Path.home() / '.config/SlippiOnline/Slippi/user.json')
     parser.add_argument('--force-lan-ip', default=os.environ.get('SLIPPI_LAN_IP'))
     parser.add_argument('--production-host', default='training-host')
-    parser.add_argument('--case', choices=('all', 'admission', 'teams', 'rematches'), default='all')
+    parser.add_argument('--case', choices=('all', 'postgame', 'admission', 'teams', 'rematches'), default='all')
     parser.add_argument('--timeout', type=float, default=360)
     parser.add_argument('--artifacts', type=Path, required=True)
     args = parser.parse_args()

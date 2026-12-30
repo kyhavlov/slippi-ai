@@ -212,7 +212,9 @@ class ModelHost:
             ),
             actual_batch_size=actual_batch_size,
             observation_filter=observations.ObservationFilter(
-                observations.config_from_checkpoint(model.state['config'])),
+                observations.config_from_checkpoint(model.state['config']),
+                require_timing=model.state['config'].get('embed', {}).get('player', {}).get('with_timing', False),
+                require_status=model.state['config'].get('embed', {}).get('player', {}).get('with_status', False)),
         )
         model.registered_sessions += 1
         return PolicyRegistration(

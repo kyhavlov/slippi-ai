@@ -131,6 +131,7 @@ class DolphinWorker:
         batch_row: int,
         save_replays: bool,
         observation_delay_frames: int,
+        ray_log_dir: Optional[Path] = None,
     ):
         os.environ['CUDA_VISIBLE_DEVICES'] = ''
         self.bot_slot = int(bot_spec.bot_slot)
@@ -205,6 +206,9 @@ class DolphinWorker:
             'Logs',
             'dolphin.log',
         )
+        # Headless Dolphin writes to this Ray actor's redirected stderr.
+        if ray_log_dir is not None and not os.path.isfile(log_path):
+            log_path = str(next(ray_log_dir.glob(f'worker-*-{os.getpid()}.err'), log_path))
         self._ready = WorkerReady(
             bot_slot=self.bot_slot,
             temp_dir=str(self._dolphin.console.temp_dir),
@@ -259,6 +263,14 @@ class DolphinWorker:
                             frame=int(gamestate.frame),
                             needs_reset=False,
                             raw_frame=int(gamestate.frame),
+                            # Rematches briefly report NAME_ENTRY, including during
+                            # stage transitions. Real code entry advances the keyboard
+                            # before Start can submit even the shortest lobby code.
+                            entering_code=(
+                                gamestate.menu_state == melee.Menu.SLIPPI_ONLINE_CSS
+                                and gamestate.submenu == melee.SubMenu.NAME_ENTRY_SUBMENU
+                                and self._dolphin.menu_helper.name_tag_index > 0
+                            ),
                         )
                     self._pending_states.extend(
                         self._processor.process(gamestate))

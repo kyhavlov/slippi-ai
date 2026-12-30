@@ -17,6 +17,7 @@ class DolphinFrame:
     player_order: tuple[int, ...] = ()
     disconnected: bool = False
     raw_frame: Optional[int] = None
+    entering_code: bool = False
 
 
 @dataclasses.dataclass(frozen=True)

@@ -11,6 +11,11 @@ invariants, recovery, and [remaining work](../../docs/discordbot_rewrite_design.
 Stop the old Discordbot first so the two services do not share the Discord
 token, bot accounts, matchmaking identities, or GPU allocation.
 
+On a fresh checkout, copy [service.example.toml](service.example.toml) to
+`slippi_ai/discordbot/service.toml` and set machine-specific options there.
+The service reads the same local path on subsequent launches. Keep this
+file out of Git. Set `SLIPPI_LAN_IP` for integration tests on a LAN.
+
 From the local repository root, use the normal training-host sync workflow. It
 includes the complete rewrite package while excluding its local token and
 runtime artifacts:
@@ -41,10 +46,12 @@ available for later sessions and game-boundary switches. Selecting a model with
 run on CPU.
 
 The host serves native JAX policy checkpoints. Each session owns its recurrent
-state, previous controller, and RNG key. Inference uses FP16 computation and
-recurrent state with FP32 master weights, and JIT when `models.compile` is enabled.
+state, previous controller, and RNG key. Inference uses FP16 weights and
+recurrent state, and JIT packs observations when `models.compile` is enabled.
 `models.gpu_memory_limit_mb` caps the JAX allocator; preallocation is disabled.
 TensorFlow is not required by the service.
+The shared JAX cache is `.cache/slippi-ai-jax` in the project root.
+Set `JAX_COMPILATION_CACHE_DIR` to override the location.
 
 Export training checkpoints before placing them in `discordbot/models`:
 
@@ -75,7 +82,7 @@ inference. Once a checkpoint is resident, any session can use or switch to it.
 Alternatively, put `DISCORD_BOT_TOKEN=...` in the untracked file
 `slippi_ai/discordbot/.env`. The launcher reads that file automatically.
 
-The default configuration is [service.toml](service.toml). It matches the
+The default configuration is `service.toml`. It matches the
 training-host setup: the doublesbot AppImage, online delay 15, three bot accounts,
 one shared GPU model process with a prewarmed default model, JIT compilation,
 headless custom mode and rendering/audio disabled. Set `force_lan_ip` locally when required.

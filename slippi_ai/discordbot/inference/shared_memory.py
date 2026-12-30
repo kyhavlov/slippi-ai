@@ -54,8 +54,6 @@ def _dummy_game(batch_size: int) -> Game:
         stage=np.full(
             [batch_size], melee.Stage.FINAL_DESTINATION.value, dtype=np.uint8),
         is_teams=np.full([batch_size], True, dtype=np.bool_),
-        # Current live conversion does not emit optional FoD platform leaves.
-        fod_platforms=(),
     )
     for player_name in ('p0', 'p1', 'p2', 'p3'):
         player = getattr(game, player_name)._replace(

@@ -23,7 +23,8 @@ class PolicyRunner:
         from slippi_ai import data
         from slippi_ai.jax import jax_utils, saving
 
-        self.policy = saving.load_policy_from_state(state)
+        self.policy = jax_utils.cast_params_to_dtype(
+            saving.load_policy_from_state(state), jnp.float16)
         self.batch_size = batch_size
         self.embedding = self.policy.controller_head.controller_embedding
 
@@ -35,10 +36,11 @@ class PolicyRunner:
                 state.hidden_state, needs_reset, temperature=temperature)
             return RunnerState(outputs.controller_state, hidden, key)
 
-        sample = jax_utils.with_compute_dtype(sample, jnp.float16)
-        # Cache the model graph once instead of rebuilding Python graph state each frame.
-        self.sample = (nnx.cached_partial(nnx.jit(sample), self.policy) if compile
-                       else functools.partial(sample, self.policy))
+        # Cache the policy graph and pack observations before transferring them to JAX.
+        self.sample = (
+            nnx.cached_partial(jax_utils.packed_nnx_jit(sample, (1,)), self.policy)
+            if compile else functools.partial(sample, self.policy)
+        )
 
     def warmup(self):
         state = self.initial_state(0)

@@ -451,6 +451,7 @@ class ServiceCoordinator:
                 runtime_log_path=record.snapshot.runtime_log_path,
                 stall_timeout_s=self.config.runtime.stall_timeout_s,
                 worker_start_timeout_s=self.config.runtime.launch_timeout_s,
+                ray_log_dir=self.config.runtime.ray_temp_dir / 'session_latest' / 'logs',
             )
             record.actor = actor
             status = await asyncio.wait_for(
@@ -579,10 +580,7 @@ class ServiceCoordinator:
                 )
                 await self._fail_record(record, error, 'runtime_ended')
                 return
-            timeout_error = self._timeout_error(record.snapshot)
-            if timeout_error is not None:
-                await self._fail_record(
-                    record, timeout_error, timeout_error.code.value)
+            if await self._expire_menu(record) is not None:
                 return
             self._publish_snapshot()
 
@@ -814,12 +812,9 @@ class ServiceCoordinator:
     async def gc(self) -> list[SessionSnapshot]:
         stopped = []
         for record in list(self._sessions_by_id.values()):
-            error = self._timeout_error(record.snapshot)
-            if error is not None:
-                result = await self._fail_record(
-                    record, error, error.code.value)
-                if result is not None:
-                    stopped.append(result)
+            result = await self._expire_menu(record)
+            if result is not None:
+                stopped.append(result)
         return stopped
 
     def session(self, session_id: str) -> Optional[SessionSnapshot]:
@@ -933,24 +928,30 @@ class ServiceCoordinator:
         while len(self._interaction_sessions) > limit:
             self._interaction_sessions.popitem(last=False)
 
-    def _timeout_error(
-        self,
-        snapshot: SessionSnapshot,
-    ) -> Optional[SessionError]:
-        if snapshot.menu_seconds > self.config.runtime.menu_timeout_s:
-            return SessionError(
-                ErrorCode.MENU_TIMEOUT,
-                'The session timed out while waiting in menus.',
-                f'menu_seconds={snapshot.menu_seconds:.1f}, '
-                f'menu_frames={snapshot.menu_frames}',
-                retryable=True,
-            )
-        return None
+    async def _expire_menu(self, record: _SessionRecord) -> Optional[SessionSnapshot]:
+        snapshot = record.snapshot
+        if record.stopping or snapshot.menu_seconds <= self.config.runtime.menu_timeout_s:
+            return None
+        # A completed game followed by live menus is normal inactivity. Keep
+        # startup failures, stalled workers and incomplete transitions actionable.
+        if (snapshot.game_epoch > 0 and snapshot.match_phase == MatchPhase.MENU
+                and snapshot.last_error is None and snapshot.workers
+                and all(w.alive and w.menu and w.raw_frame is not None
+                        and w.wait_seconds < self.config.runtime.stall_timeout_s
+                        for w in snapshot.workers)):
+            return await self.stop_session_id(snapshot.session_id, ErrorCode.MENU_TIMEOUT)
+        error = SessionError(
+            ErrorCode.MENU_TIMEOUT,
+            'The session timed out while waiting in menus.',
+            f'menu_seconds={snapshot.menu_seconds:.1f}, menu_frames={snapshot.menu_frames}',
+            retryable=True,
+        )
+        return await self._fail_record(record, error, error.code.value)
 
     @staticmethod
     def _stop_message(code: ErrorCode) -> str:
         if code == ErrorCode.MENU_TIMEOUT:
-            return 'The session timed out while waiting in menus.'
+            return 'No rematch started before the session expired.'
         if code == ErrorCode.STALL_TIMEOUT:
             return 'The session stopped because gameplay stopped advancing.'
         if code == ErrorCode.SHUTDOWN:

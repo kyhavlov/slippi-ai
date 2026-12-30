@@ -800,7 +800,7 @@ class _SharedGameSlot:
 
     @staticmethod
     def _template(batch_size: int):
-        return _make_dummy_raw_game(batch_size)._replace(fod_platforms=())
+        return _make_dummy_raw_game(batch_size)
 
     def write(self, game: Game, needs_reset: np.ndarray):
         source_arrays = tree.flatten(game)
@@ -1101,6 +1101,9 @@ class DiscordGpuInferenceWorker:
 
     def _warm_agent(self, agent: Any, batch_size: int):
         game = _make_dummy_raw_game(batch_size)
+        for port, player in enumerate(game[:4], 1):
+            player.timing.available.fill(True)
+            player.status.port.fill(port)
         needs_reset = np.zeros([batch_size], dtype=np.bool_)
         for _ in range(3):
             sample_outputs = agent.step_undelayed(game, needs_reset)
@@ -1365,6 +1368,7 @@ class DiscordDolphinIoWorker:
             _SharedGameSlot.attach(slot_spec, batch_size)
             for slot_spec in shared_slot_specs
         ]
+        self._legacy_observations = not eval_lib.requires_item_motion(state_config)
         self._controller_sender = ControllerSender.from_checkpoint(state_config, seed_offset=spec.logical_port)
 
         config = dataclasses.replace(dolphin_config)
@@ -1454,7 +1458,8 @@ class DiscordDolphinIoWorker:
                 self._refresh_player_ports(gamestate, new_game)
                 if new_game:
                     self._frame_action_cache.clear()
-                game = get_game(gamestate, ports=self._player_order)
+                game = get_game(gamestate, ports=self._player_order,
+                                legacy_observation_compat=self._legacy_observations)
                 self._shared_slots[slot_index].write_row(
                     self._batch_row, game)
                 self._last_gamestate = gamestate
@@ -2191,6 +2196,7 @@ class DoublesSession:
                     canonical_port = ordered_ports[0]
                     canonical_game = get_game(
                         current[canonical_port],
+                        legacy_observation_compat=not eval_lib.requires_item_motion(self._state['config']),
                         ports=_PHYSICAL_PORTS,
                     )
                     games = [
@@ -2211,6 +2217,7 @@ class DoublesSession:
                         for logical_port in ordered_ports[1:]:
                             other_game = get_game(
                                 current[logical_port],
+                                legacy_observation_compat=not eval_lib.requires_item_motion(self._state['config']),
                                 ports=_PHYSICAL_PORTS,
                             )
                             observations_diverged |= log_game_view_mismatch(
@@ -2251,6 +2258,7 @@ class DoublesSession:
                     games = [
                         get_game(
                             current[logical_port],
+                            legacy_observation_compat=not eval_lib.requires_item_motion(self._state['config']),
                             ports=self._player_orders[logical_port],
                         )
                         for logical_port in ordered_ports
@@ -2980,7 +2988,7 @@ class DiscordBot(commands.Bot):
         logging.info('------')
         
         # Set up status
-        await self.change_presence(activity=discord.Game(name=f"Use /help to learn commands"))
+        await self.change_presence(activity=discord.Game(name="Use /help to learn commands"))
         
 
     async def setup_slash_commands(self):
@@ -4174,7 +4182,7 @@ class DiscordBot(commands.Bot):
         
         # Check if the connect code starts with EC or WC
         if connect_code.startswith(('EC', 'WC')):
-            return False, f"Connect codes starting with EC or WC are not allowed. Please use a different connect code."
+            return False, "Connect codes starting with EC or WC are not allowed. Please use a different connect code."
             
         return True, ""
 

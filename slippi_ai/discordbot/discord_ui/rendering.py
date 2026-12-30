@@ -7,11 +7,10 @@ import re
 from typing import Iterable
 
 import discord
-import melee
 
 from slippi_ai import nametags
 from slippi_ai.discordbot.domain import (
-    BotSpec,
+    ErrorCode,
     ModelDescriptor,
     ServiceSnapshot,
     SessionPhase,
@@ -241,7 +240,9 @@ def session_embed(snapshot: SessionSnapshot) -> discord.Embed:
     error = snapshot.terminal_error or snapshot.last_error
     if error is not None:
         embed.add_field(
-            name='Error', value=error.user_message[:1024], inline=False)
+            name=('Reason' if snapshot.phase == SessionPhase.STOPPED
+                  and error.code == ErrorCode.MENU_TIMEOUT else 'Error'),
+            value=error.user_message[:1024], inline=False)
     return embed
 
 

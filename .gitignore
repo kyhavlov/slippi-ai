@@ -180,6 +180,7 @@ data/
 !tests/data/replays/test_singles_game.slp
 !tests/data/replays/test_doubles_game.slp
 /discordbot/
+/slippi_ai/discordbot/service.toml
 dashboard/melee_data
 archived_models/
 .cursor/

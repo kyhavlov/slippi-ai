@@ -6,6 +6,7 @@ import dataclasses
 import logging
 import os
 from pathlib import Path
+import re
 import signal
 import threading
 import time
@@ -67,6 +68,10 @@ class _WorkerFailure(RuntimeError):
     pass
 
 
+class _SplitRematch(_WorkerFailure):
+    """Only part of a connected group started another game or a new search."""
+
+
 class _InferenceFailure(RuntimeError):
     pass
 
@@ -79,6 +84,7 @@ class SessionRuntime:
     """Owns one session's workers, match state, policy lease, and teardown."""
 
     _TIMING_REPORT_FRAMES = 300
+    _REMATCH_GRACE_S = 8.0
 
     def __init__(
         self,
@@ -92,6 +98,7 @@ class SessionRuntime:
         worker_actor_class: Any = None,
         stall_timeout_s: float = 120,
         worker_start_timeout_s: float = 180,
+        ray_log_dir: Optional[Path] = None,
     ):
         self.session_id = session_id
         self.connect_code = connect_code
@@ -102,6 +109,7 @@ class SessionRuntime:
         self._worker_actor_class = worker_actor_class or RemoteDolphinWorker
         self._stall_timeout_s = stall_timeout_s
         self._worker_start_timeout_s = worker_start_timeout_s
+        self._ray_log_dir = ray_log_dir
         self._runtime_log_path = runtime_log_path
         self._logger = logging.getLogger(f'discordbot.session.{session_id}')
         if runtime_log_path:
@@ -121,6 +129,8 @@ class SessionRuntime:
         self._workers: dict[int, Any] = {}
         self._worker_ready: dict[int, Any] = {}
         self._dolphin_processes: dict[int, psutil.Process] = {}
+        self._log_offsets: dict[int, int] = {}
+        self._log_lock = threading.Lock()
         self._exchange: Optional[SharedExchange] = None
         self._current_policy: Optional[_PolicyLease] = None
         self._pending_policy: Optional[_PolicyLease] = None
@@ -171,7 +181,37 @@ class SessionRuntime:
                 self._cleanup()
                 raise
 
+    def _log_netplay_events(self) -> None:
+        # The AppImage inherits the Ray worker's stderr. Keep only connection
+        # markers, even if the worker is later replaced. Never drive play from logs.
+        with self._log_lock:
+            for slot, ready in self._worker_ready.copy().items():
+                pid = ready.dolphin_pid
+                if not pid:
+                    continue
+                try:
+                    with Path(ready.dolphin_log_path).open('rb') as stream:
+                        size = os.fstat(stream.fileno()).st_size
+                        offset = self._log_offsets.get(pid, 0)
+                        if size < offset:
+                            offset = 0
+                        stream.seek(max(offset, size - 65536))
+                        data = stream.read(65536)
+                        end = data.rfind(b'\n') + 1
+                        self._log_offsets[pid] = stream.tell() - len(data) + end
+                except OSError:
+                    continue
+                for line in data[:end].splitlines():
+                    match = re.search(
+                        rb'\[Netplay\] Lost player [0-9]+, last input frame: -?[0-9]+'
+                        rb'|\[Matchmaking\] (?:Search started|Connection success)|Connection cleanup started', line)
+                    if match:
+                        self._logger.info(
+                            'discordbot.netplay slot=%s pid=%s dolphin_time=%s %s',
+                            slot, pid, line[:9].decode(errors='replace'), match[0].decode())
+
     def status(self) -> dict[str, Any]:
+        self._log_netplay_events()
         now = time.monotonic()
         with self._state_lock:
             workers = []
@@ -365,6 +405,7 @@ class SessionRuntime:
                 exchange_spec=self._exchange.spec,
                 batch_row=row,
                 save_replays=row == 0,
+                ray_log_dir=self._ray_log_dir,
                 observation_delay_frames=delay_plan.observation_delay_frames,
             )
         try:
@@ -414,18 +455,24 @@ class SessionRuntime:
                 except (ConnectionError, _WorkerFailure, _InvariantFailure) as exc:
                     if self._stop_requested.is_set():
                         return
-                    self._logger.exception(
-                        'discordbot.dolphin_recovery session=%s', self.session_id)
-                    with self._state_lock:
-                        self._last_error = SessionError(
+                    if isinstance(exc, _SplitRematch):
+                        self._logger.warning('discordbot.rematch_requeue %s', exc)
+                        error = None
+                    else:
+                        self._logger.exception(
+                            'discordbot.dolphin_recovery session=%s', self.session_id)
+                        error = SessionError(
                             ErrorCode.DOLPHIN_DISCONNECTED,
                             'A Dolphin error required reconnecting the lobby.',
                             str(exc.__cause__ or exc),
                             retryable=True,
                         )
+                    with self._state_lock:
+                        self._last_error = error
                         self._match_phase = MatchPhase.MENU
                         self._gameplay_frame = None
                         self._reset_waiting_slots = ()
+                        self._menu_frames = 0
                         self._worker_frames.clear()
                         self._pending_waits.clear()
                         self._last_activity_s = time.monotonic()
@@ -478,6 +525,11 @@ class SessionRuntime:
         last_warning_s = 0.0
         last_cycle_s: Optional[float] = None
         phase_started_s = time.monotonic()
+        # A fresh launch or a replacement group can take longer to connect.
+        # Only shorten a split transition out of a game this group played.
+        postgame = False
+        reentering: set[int] = set()
+        split_since: Optional[float] = None
 
         try:
             while not self._stop_requested.is_set():
@@ -487,6 +539,12 @@ class SessionRuntime:
                 ready_refs = self._wait_for_ready(
                     list(pending_refs.values()), coordinator.wait_for_all)
                 now = time.monotonic()
+                if split_since is not None and now - split_since >= self._REMATCH_GRACE_S:
+                    held = coordinator.reset_waiting_slots
+                    raise _SplitRematch(
+                        f'epoch={coordinator.game_epoch} split_s={now - split_since:.2f} '
+                        f'held={held} reentered_code={sorted(reentering)} '
+                        f'waiting_for={sorted(set(slots) - (set(held) or reentering))}')
                 if any(now - started > self._stall_timeout_s
                        for started in pending_since.values()):
                     raise _WorkerFailure('Timed out waiting for a Dolphin frame.')
@@ -540,8 +598,9 @@ class SessionRuntime:
                 for slot in frames:
                     pending_refs.pop(slot)
                     pending_since.pop(slot)
-                if any(frame.disconnected for frame in frames.values()):
-                    raise ConnectionError('A Dolphin worker disconnected.')
+                disconnected = [slot for slot, frame in frames.items() if frame.disconnected]
+                if disconnected:
+                    raise ConnectionError(f'Dolphin workers disconnected: {disconnected}')
 
                 with self._state_lock:
                     self._last_activity_s = time.monotonic()
@@ -550,6 +609,29 @@ class SessionRuntime:
                 transition = coordinator.accept(frames)
                 if previous_phase != coordinator.phase:
                     phase_started_s = time.monotonic()
+                    if previous_phase == MatchPhase.GAMEPLAY:
+                        postgame = True
+                    elif coordinator.phase == MatchPhase.GAMEPLAY:
+                        postgame = False
+                        split_since = None
+                        reentering.clear()
+                if postgame:
+                    for slot, frame in frames.items():
+                        if frame.entering_code and slot not in reentering:
+                            reentering.add(slot)
+                            self._logger.info('discordbot.code_reentry slot=%s', slot)
+                        if frame.needs_reset:
+                            reentering.discard(slot)
+                            self._logger.info(
+                                'discordbot.rematch_ready slot=%s held=%s waiting_for=%s',
+                                slot, coordinator.reset_waiting_slots,
+                                sorted(set(slots) - set(coordinator.reset_waiting_slots)))
+                    split = (coordinator.phase == MatchPhase.RESET_BARRIER
+                             or 0 < len(reentering) < len(slots))
+                    if not split:
+                        split_since = None
+                    elif split_since is None:
+                        split_since = time.monotonic()
                 with self._state_lock:
                     self._match_phase = coordinator.phase
                     self._menu_frames = coordinator.menu_frames
@@ -615,6 +697,9 @@ class SessionRuntime:
                     self._match_phase = coordinator.phase
                     self._game_epoch = coordinator.game_epoch
                     self._gameplay_frame = frame
+                    if (frame == -123 and self._last_error is not None
+                            and self._last_error.code == ErrorCode.DOLPHIN_DISCONNECTED):
+                        self._last_error = None
                     self._has_entered_game = True
                     self._menu_frames = 0
                     self._reset_waiting_slots = ()
@@ -836,6 +921,7 @@ class SessionRuntime:
 
     def _stop_workers(self, clear: bool = True) -> None:
         with self._worker_stop_lock:
+            self._log_netplay_events()
             workers = list(self._workers.values())
             if workers:
                 try:
