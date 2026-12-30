@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from zipfile import ZipFile
 
+from slippi_ai.sim_env.experimental import needles
 from slippi_ai.sim_env.replay_bank import validate_library
 from slippi_db.corpus_epoch import game_split
 
@@ -25,6 +26,25 @@ def select(rows, human, neutral, count, imitation_seed, test_ratio, existing=())
     if not h['reference'] or not h['success'] or (name == 'armada_shine' and not h['shine_ko']):
       c['failed_reference'] += 1
       continue
+    if name == needles.EDGE:
+      if not h['needle_ko'] or h['jump'] != r['human_jump'] or h['needle_release'] != r['human_release']:
+        c['needle_mismatch'] += 1
+        continue
+      live = h['free']
+      if not live['needle_ko'] or live['needle_release'] != r['human_release']:
+        c['no_live_needle_ko'] += 1
+        continue
+      if not b['escaped'] or not b['free']['escaped'] or b['free']['ko']:
+        c['no_unaided_recovery'] += 1
+        continue
+    if name == needles.FLOAT:
+      if (b['joint'] or b['free']['joint'] or h['peach_float'] != r['human_float']
+          or not h['joint'] or not h['free']['joint']):
+        c['float_mismatch'] += 1
+        continue
+      # Preserve the slower of the recorded and free-running approaches,
+      # and any later contact already annotated by the source audit.
+      r['human_opening'] = max(h['joint'], h['free']['joint'], r.get('human_opening', 0))
     automatic = b['ko'] if len(r['chars']) == 2 else (b['contact'] or b['broke'] or b['body'])
     if automatic or (name == 'teammate_save_candidate' and b['recovered']):
       c['automatic'] += 1
