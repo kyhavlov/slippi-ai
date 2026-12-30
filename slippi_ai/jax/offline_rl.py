@@ -19,7 +19,10 @@ def rms_norm(x):
 
 
 class ValueHead(nnx.Module):
-  def __init__(self, width, rngs):
+  def __init__(self, width, rngs, trunk_gradient_scale=0.):
+    if not 0 <= trunk_gradient_scale <= 1:
+      raise ValueError('AWR trunk gradient scale must be between 0 and 1')
+    self.trunk_gradient_scale = trunk_gradient_scale
     self.up = nnx.Linear(
       width,
       1024,
@@ -32,9 +35,18 @@ class ValueHead(nnx.Module):
     )
 
   def __call__(self, hidden):
-    gate, linear = jnp.split(self.up(jax.lax.stop_gradient(rms_norm(hidden))), 2, axis=-1)
+    return self.predict(hidden)[..., 0]
+
+  def predict(self, hidden):
+    x = rms_norm(hidden)
+    value_input = jax.lax.stop_gradient(x)
+    if self.trunk_gradient_scale:
+      # Scale only the extra trunk gradient. The forward pass, head update
+      # and stop-gradient on action weights are identical at every scale.
+      value_input = value_input + self.trunk_gradient_scale * (x - value_input)
+    gate, linear = jnp.split(self.up(value_input), 2, axis=-1)
     # Keep HAL's head parameterization and express the output in stock units.
-    return self.down(jax.nn.silu(gate) * linear)[..., 0] / 120.0
+    return self.down(jax.nn.silu(gate) * linear) / 120.0
 
 
 def sum_batch(x, axis=None):
