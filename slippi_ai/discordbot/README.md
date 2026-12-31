@@ -197,7 +197,7 @@ custom doubles Dolphin, the Melee ISO, the selected checkpoint files, and four
 Slippi accounts (three configured bot accounts plus the client account):
 
 ```bash
-CUDA_VISIBLE_DEVICES=1 PYTHONPATH=. .linuxvenv/bin/python \
+CUDA_VISIBLE_DEVICES=1 PYTHONPATH=. .venv/bin/python \
   -m slippi_ai.discordbot.tests.test_flows \
   --artifacts=/tmp/discordbot-integration-$(date +%s) \
   --force-lan-ip="$SLIPPI_LAN_IP"

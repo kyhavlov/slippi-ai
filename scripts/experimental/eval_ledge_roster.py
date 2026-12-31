@@ -1,7 +1,7 @@
 """Matched free, denied and live variants of each ledge save.
 
 From slippi-ai, source scripts/msl_env.sh and run
-.linuxvenv/bin/python scripts/experimental/eval_ledge_roster.py OUTPUT MODEL.pkl
+.venv/bin/python scripts/experimental/eval_ledge_roster.py OUTPUT MODEL.pkl
 after running bash scripts/build_msl.sh.
 
 Marth starts 12 units higher by default. He uses scripted side-B and up-B

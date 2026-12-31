@@ -1,6 +1,6 @@
 # Slippi-AI (Doubles fork)
 
-This is a fork of [vladfi1's original slippi-ai code](https://github.com/vladfi1/slippi-ai), with the architecture and training pipeline changed extensively to support 2v2 in addition to 1v1.
+This is a fork of [vladfi1's original slippi-ai code](https://github.com/vladfi1/slippi-ai), with the architecture and training pipeline changed extensively and modified to support 2v2 in addition to 1v1.
 
 ## Run locally in Dolphin
 

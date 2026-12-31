@@ -7,7 +7,7 @@ Offline singles experiment. The encoder assigns a hindsight code to each focal-p
 From the checkout root with the previous two samples and this study’s timing records present, choose a GPU and a new scratch directory.
 
 ```sh
-source .linuxvenv/bin/activate
+source .venv/bin/activate
 CUDA_VISIBLE_DEVICES=0 bash scripts/intent_pilot/events/run.sh /tmp/new-intent-study
 ```
 

@@ -104,7 +104,7 @@ celerybeat.pid
 # Environments
 .env
 .venv
-.windowsvenv/
+.*venv/
 env/
 venv/
 ENV/
@@ -137,7 +137,6 @@ experiments/
 
 # don't track replays
 untracked/
-notebooks/data/
 Replays/
 
 # storage for b9 scripts
@@ -181,7 +180,6 @@ data/
 !tests/data/replays/test_doubles_game.slp
 /discordbot/
 /slippi_ai/discordbot/service.toml
-dashboard/melee_data
 archived_models/
 .cursor/
 models/
@@ -190,8 +188,6 @@ slippi_ai/nametags_banned.txt
 match_data/
 *.csv
 *.png
-.linuxvenv/
-.oldvenv/
 testmodels/
 melee_data/
 wandb_*

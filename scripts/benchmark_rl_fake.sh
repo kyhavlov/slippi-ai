@@ -3,10 +3,10 @@ set -euo pipefail
 
 ROOTDIR="$(pwd)"
 
-if [ -f "$ROOTDIR/.linuxvenv/bin/activate" ]; then
+if [ -f "$ROOTDIR/.venv/bin/activate" ]; then
   # Project-local venv (see AGENTS.md).
   # shellcheck disable=SC1091
-  source "$ROOTDIR/.linuxvenv/bin/activate"
+  source "$ROOTDIR/.venv/bin/activate"
 fi
 
 export PYTHONPATH="."

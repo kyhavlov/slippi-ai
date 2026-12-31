@@ -1,12 +1,10 @@
-# Research handoff: learning coordinated team punishes in Slippi-AI
+# Coordinated team punishes in V49, V55 and experiments A–F
 
-Prepared October 6, 2026, approximately 22:46 UTC / 15:46 PDT.
+The October 6–7, 2026 comparison uses a fixed Marth grab to test when Fox
+starts a punish. The [E](team_combo_e_2026_10_06.md) and
+[F](team_combo_f_2026_10_06.md) reports cover the completed runs.
 
-This is a catch-up brief for a separate exploratory research agent. The primary agent and user are continuing the direct implementation, experiments and monitoring. Your role is to look for useful explanations, relevant research, analogous problems and discriminating experiments—including ideas outside the obvious imitation/RL literature. You do not need to agree with our current hypotheses. Identify what the evidence actually supports and what would change our minds.
-
-This document is a dated snapshot. The E experiment is running and its eventual results are not known here. Historical reports sometimes retain their original “proposed” or “running” text; later dated findings and the status below supersede those labels.
-
-## 1. The problem and the user's intended outcome
+## The problem and the user's intended outcome
 
 We train agents for Super Smash Bros. Melee, primarily doubles (2v2). The project is a fork of Slippi-AI with native simulation, imitation initialization and recurrent PPO-style reinforcement learning. Several characters share a policy; character/name conditioning, delayed actions and controller execution constraints are part of the setup.
 
@@ -22,30 +20,7 @@ The user's broader gameplay observations include V55 favoring rapid, frame-tight
 
 Aggregate strength and this specific skill can move differently. A prior 1,024-game comparison found V55 74k beating V49 72k 790–234 (77.15%, with adjudication caveats in the October 5 journal), while V49 is much better in the toward-facing held-Peach diagnostic. Neither the win rate nor the diagnostic alone answers whether the agent has desirable general team play.
 
-## 2. Practical context and division of work
-
-Local repository:
-
-`${SLIPPI_ROOT}`
-
-Training repository on SSH host `training-host`:
-
-`/mnt/nvme-data/slippi-ai`
-
-Read the repository's [AGENTS.md](../../AGENTS.md) and [experiment journal](../experiment_journal.md) before interpreting or proposing changes to experiments. The modern experiment path is `slippi_ai/jax/rl/`, not just the older TensorFlow/Dolphin RL paths mentioned in some general documentation.
-
-The side research assignment is intentionally broad. Useful work includes reading existing artifacts, inspecting relevant code, researching primary sources, critiquing our assumptions, and writing a concrete research memo. This handoff does not request that you launch training, change the active run, rent hardware, edit reward/optimizer code, rerun evaluations, or duplicate its monitor. Coordinate any proposed intervention with the primary agent/user first. Keep your research output in a separate file so both agents can work without overwriting each other's reports.
-
-Operational context matters if you inspect the system:
-
-- E currently trains on training-host alongside Discordbot. Do not add compute workloads there while training is active.
-- The local workstation has been used for short, modest batched diagnostics. The existing checkpoint league has its own authorization and protocols; that is not blanket permission for new experiments.
-- Long jobs use named tmux sessions, visible output retained through `tee`, and Discord priority protection on training-host. JAX preallocation is disabled to reserve Discord memory.
-- Local Python is `.linuxvenv/bin/python`; server Python uses `.venv`. Do not use the system Python for model work or load gigabyte checkpoints merely to obtain metadata already present in JSON reports.
-- The working tree contains substantial pre-existing changes. Running experiments use pinned source snapshots. Current root code, historical source, checkpoint configuration and runtime overrides can differ; identify which one supports a claim.
-- Existing initial-actor and V49 fixed-probe controls were explicitly requested to be reused. Do not rerun them as a routine “fresh baseline.”
-
-## 3. What the fixed diagnostic actually measures
+## What the fixed diagnostic actually measures
 
 The core fixtures are two immutable Final Destination states:
 
@@ -63,7 +38,7 @@ The online tracker is slightly different: a closed opponent hold is eligible whe
 
 The user specifically pushed back on treating a larger global charge rate as inherently better. The optimum global frequency is unknown. Our desired outcome is successful, appropriate coordination and conversion.
 
-## 4. Historical behavior: V49 versus V55
+## Historical behavior: V49 versus V55
 
 Both lineages start from the same original v21 imitation actor. A “k” checkpoint label usually denotes thousands of policy updates, but consult metadata: historical V49 labels exclude eight zero-learning-rate optimizer burnin updates, and a retained V55 1.5k file actually has 1,508 updates.
 
@@ -108,7 +83,7 @@ Facing away changes strategies sharply. Charged up-smash during the hold is rare
 
 Sources: [V55 history](v55_hold_dynamics_2026_10_06.md), [V49 progression](v49_hold_dynamics_2026_10_06.md), and their corresponding artifact directories listed below.
 
-## 5. Important differences between the historical training regimes
+## Important differences between the historical training regimes
 
 These are confounds and candidate mechanisms, not an identified causal explanation.
 
@@ -120,7 +95,7 @@ The pinned early implementations weighted group mean losses by environment fract
 
 By approximately 35.6k, early-allocation V55 would accumulate the frozen-combo frame budget V49 had by 8k; nevertheless V55's 40k fixed probe has no charges. Equal cumulative raw exposure is not equal state coverage or equal interleaving with competing gradients.
 
-The current A–E screening runs use equal eligible-player-frame weighting, not that old group weighting. Their 50% combo environment allocation yields nominally 38.46% combo learning rows and 15.38% frozen-combo rows. Do not call the new curriculum an exact restoration of V49's objective weighting.
+The A–E screening runs used equal eligible-player-frame weighting, not that old group weighting. Their 50% combo environment allocation yields nominally 38.46% combo learning rows and 15.38% frozen-combo rows. Do not call the new curriculum an exact restoration of V49's objective weighting.
 
 ### Actual update size, not just nominal LR
 
@@ -150,7 +125,7 @@ Gamma one removes explicit reward timing preference; it does not remove finite-u
 
 The historical zero-continuation behavior is explanatory evidence, **not an endorsed fix to restore**.
 
-## 6. The A–D screening experiments
+## The A–D screening experiments
 
 All start from the original V55 imitation actor and its repaired gamma-one critic, not from a mature V49/V55 actor or from one another. Both optimizers start fresh. The critic seed records 11,000 prior value updates, including 2,736 repair updates; inspect provenance before treating all preparation as a clean homogeneous run.
 
@@ -204,7 +179,7 @@ These early runs still commonly initiate ordinary up-smash and generally retain 
 
 The user explicitly selected **C**, not D, as the basis for E. Do not quietly substitute the smaller actor LR because D looked promising in a small probe.
 
-## 7. Current experiment E
+## Experiment E
 
 E asks whether direct finishing credit in combo practice, on top of C's mild timing preference, helps learn useful conversion. It retains C's actor/critic LR 1e-5, 120-second half-life, curriculum, weighting, KL and original actor initialization.
 
@@ -263,37 +238,17 @@ The fixed first-rollout holdout contains 384 stratified perspectives and is excl
 
 The online completed-return logger provides separate empirical evidence, but artificial escapes are censored. Improved terminal calibration does not establish correct values or advantages at the crucial escape/hold/throw branch points. This is one of the biggest unresolved limitations.
 
-### Live state as of this handoff
-
-E started October 6 at 21:54 UTC. The seed contains only original actor and accepted calibrated critic weights, with fresh Adam moments/counters and joint step zero. The first 16 joint updates passed full-state verification. A read-only check around 22:44 UTC found **622 successful actor and critic updates**, retained **250/500 checkpoints**, and a latest full-state checkpoint verification at 500 with finite state, unchanged teacher and correct discount. This is a snapshot, not an assertion of the current counter whenever you read this.
-
-W&B: E joint run (W&B `x0su9kdq`). Corrected calibration: `vntxnsoi`. Rejected calibration: `tetvd516`.
-
-Server experiment:
-
-`/mnt/nvme-data/slippi-ai/experiments/jax/rl/rl_team_combo_E_2304x80_20261006`
-
-Task artifacts on each host are under `reports/triage/team_combo_e_20261006/`. The running source is the task directory's `source/`. Local `run_snapshot/` and `run_status.json` initially describe the first 16 updates and may lag; distinguish them from live server metrics. The 622-update observation above came from a fresh server read.
-
-Attach: `ssh -t training-host 'tmux attach -t team-combo-e'`.
-
-Log: `/mnt/nvme-data/slippi-ai/reports/triage/team_combo_e_20261006/production.log`.
-
-The run stops at **3,000 successful policy updates**, retaining 250/500 and 1k/2k/3k checkpoints. The existing “Monitor combo KO reward E” heartbeat checks every 90 minutes, compares metrics, evaluates only new E fixed-hold checkpoints and pauses after completion/final comparison. Its automation ID is `start-c-after-a-completes` despite the old name embedded in that ID. Do not create a second monitor.
-
-At this handoff, E's new fixed-hold probes have not been reported. The scheduled helper is `reports/triage/team_combo_e_20261006/probe.py`; its existence is not proof its future evaluations passed. The side research agent should leave those evaluations to the primary workflow.
-
-## 8. How we judge progress
+## How we judge progress
 
 The headline training metric is **`combo_practice.all.ko_rate`**, pooling KO counts and completed-attempt counts across self/frozen defenders. Added damage is a companion, interpreted with starting-percent bands and outcome slices. Self-play results can change because the defender changes; the frozen-defender split is especially useful.
 
 The fixed Marth-hold diagnostic checks a specific conditional skill that aggregate metrics can miss. Report actual KO outcomes alongside charge occurrence, first attack, hold duration and throw behavior. Do not replace the user's metric priority with global charge frequency.
 
-Full-game strength, positioning, mixed teammates and transfer into ordinary doubles remain important. The current short screening panel is not a complete strength/coordination evaluation. Neither 3k failures nor zero observed successes prove permanent inability to learn. Large within-run event counts do not substitute for independent training seeds.
+Full-game strength, positioning, mixed teammates and transfer into ordinary doubles remain important. The short screening panel is not a complete strength/coordination evaluation. Neither 3k failures nor zero observed successes prove permanent inability to learn. Large within-run event counts do not substitute for independent training seeds.
 
 When comparing logs, pool counts, align windows by actual successful updates, account for runtime overrides, and distinguish interval/cumulative metrics. Raw critic losses across different rewards/discounts are not directly comparable calibration scores.
 
-## 9. Open questions worth researching
+## Open questions worth researching
 
 These are leads, not established answers or a mandatory implementation agenda. Explore adjacent ideas if they offer a better explanation or a cheaper test.
 
@@ -309,38 +264,17 @@ These are leads, not established answers or a mandatory implementation agenda. E
 
 A useful research result need not be a new algorithm. A clear argument that our objective predicts the observed behavior, an overlooked confound, a better measurement, or a small falsifiable comparison could be more valuable.
 
-## 10. Previous proposals and what they do not authorize
+## Deferred specialist proposal
 
 The user asked about a team-combo specialist producing trajectories for distillation alongside normal PPO. Prior discussion distinguished teacher-generated demonstrations from student-state kickstarting/on-policy distillation and from a particular “OPSD” privileged-context self-distillation setup. A sequence replay or specialist auxiliary objective was proposed, but **not implemented**. The user then preferred investigating existing curriculum/update dynamics first.
 
-The earlier V55 report's recommendation to prioritize fixed-history option retention is therefore historical advice, not the current selected next action. Do not treat an old recommendation as user approval or as a conclusion that simpler methods failed conclusively.
-
-No common-trajectory critic/advantage comparison, mixed-role causal probe, broad distance/percent sweep, specialist training or teacher-sequence retention branch has been completed in this investigation. Those can be proposed, with costs and discriminating predictions.
-
-## 11. Suggested research deliverable
-
-Write a standalone memo with:
-
-- A small set of plausible mechanisms ranked by relevance to the actual observations, with contradictions and uncertainty included.
-- Primary sources supporting each mechanism or method. Distinguish theoretical results, empirical analogies and your own inference; verify what a cited paper actually claims.
-- A mapping from each idea to our rewards, histories, teammate interaction, teacher regularization and practical simulator setting.
-- Two or three low-cost discriminating tests: what is held fixed, what changes, what outcomes would support/refute the explanation, and what logs or artifacts are needed.
-- Any promising intervention, its failure modes and transfer risks, and why it is preferable to simpler controls.
-- Explicit limitations. In particular, do not claim critic causation from aggregate loss, option extinction from sampled logits, or reliable skill acquisition from charge frequency alone.
-
-A broad exploratory section is welcome, but keep actionable conclusions separate from interesting tangents. The desired result is useful new understanding, not an exhaustive generic RL reading list.
-
-## 12. Evidence and navigation map
-
-Paths below are relative to the local repository unless shown absolute. These reports and their raw artifacts are preferable to reconstructing results from conversational summaries.
-
-### Read first
+## Evidence
 
 1. [October 6 experiment record](../experiment_history/2026-10-06.md): chronological decisions, user corrections, proposed versus executed work, A–E sequence.
 2. [V55 fixed-hold history](v55_hold_dynamics_2026_10_06.md): progression, KL timeline and conditional-logit caveats.
 3. [V49 progression and early dynamics](v49_hold_dynamics_2026_10_06.md): age-matched comparison, exposure, actual update size and historical reward/continuation differences.
 4. [A–D fixed-hold results](team_combo_fixed_hold_2026_10_06.md): completed controlled checkpoint probe and interpretation.
-5. [E protocol and calibration](team_combo_e_2026_10_06.md): exact current implementation, calibration limits and launch evidence.
+5. [E protocol and calibration](team_combo_e_2026_10_06.md): calibration limits and launch evidence.
 6. [A protocol](team_combo_a_2026_10_06.md) and [B protocol/archive](team_combo_b_2026_10_06.md): configuration and execution provenance; their early running-status text is historical.
 
 ### Artifact directories
@@ -356,42 +290,18 @@ Paths below are relative to the local repository unless shown absolute. These re
 | `reports/triage/team_combo_b_vast_20261006/archive/` | B verified complete archive; neighboring cleanup records confirm rental deletion |
 | `reports/triage/team_combo_c_20261006/` | C config and handoff records |
 | `reports/triage/team_combo_d_20261006/` | D config and startup records; final stopped-state evidence is also in E's directory |
-| `reports/triage/team_combo_e_20261006/` | E source/config, accepted/rejected calibration evidence, seed provenance, startup snapshot, probe helper and current monitoring artifacts |
+| `reports/triage/team_combo_e_20261006/` | E source/config, accepted/rejected calibration evidence, seed provenance, startup snapshot, probe helper and monitoring artifacts |
 
 High-value E files: `prepared_context.json`, `prepared.json`, `calibration_acceptance.json`, `calibration_assessment_0000.json`, `calibration_assessment_0256.json`, `calibration_boundary_audit.json`, `calibration_snapshot/return_calibration.jsonl`, `local_validation.json`, `run_status.json`, `d_stopped.json`, `config.json`, `runtime_controls.json`, `probe.py`. The server additionally contains the active experiment and full calibration checkpoints. Retain distinctions between the accepted `calibration/` lineage and `calibration_combined_loss/`.
 
-### Code/docs entry points
+## Experiment F at 9k
 
-- `slippi_ai/jax/rl/learner.py`: PPO, KL direction, teacher unroll, reward preparation, independent actor/value LR and value updates.
-- `slippi_ai/jax/value_function.py`: recurrent value predictions, return construction, ordinary/bonus targets and masks.
-- `slippi_ai/jax/rl/run_lib.py`: scenario wiring, runtime controls, logging, checkpoint behavior.
-- `slippi_ai/jax/train_lib.py`: optional critic model configuration.
-- `slippi_ai/evaluators.py`: trajectory fields and batch dimensions.
-- `slippi_ai/sim_env/`: native environment/scenario layout and policy-row mappings; final reward arithmetic belongs in the native simulator kernel.
-- [Scenario configuration](../sim_scenarios.md) and [outcome/continuation semantics](../scenario_outcomes.md).
-- `tests/combo_value_context_test.py`: focused current-context/bonus behavior and gradient tests.
-- Historical V49/V55 pinned `source/` directories referenced by their research reports: use these for historical-code claims.
-
-The repository reports contain additional provenance and audit detail if a particular hypothesis needs it. Prefer narrow reads and existing summaries over dumping full metrics or loading large checkpoints. Do not expose credentials, user tokens or unrelated private data in research notes.
-
-## Update: F authorized after this brief was written
-
-The user has authorized [F, a full-state E3k→9k continuation](team_combo_f_2026_10_06.md),
-with KL .01 through6k and .005 starting6,001. It is queued on training-host behind
-E. While the user is away, no additional intensive workloads on either local
-or server machines during training: use metrics only. Deferred hold probes
-will run on freed training-host after F. Another agent is preparing a macro
-evaluator; E/F and historical checkpoints remain available for that later
-assessment. This update supersedes the original brief's E-only next-step scope.
-
-## Completion update — October 7 09:35 UTC
-
-F has completed9k, and every planned E/F hold checkpoint is now assessed.
-The final online window reaches25.01% combo KO and19.49 added damage.
-Toward fixed-hold charges/KOs rise to21/12 at6k and23/9 at7k, then end
-14/11 at9k (all /32). F9k charges anywhere in26/32 attempts;12 attempts
-charge only after the initial hold ends, so the lower hold-specific metric
-reflects timing as well as action frequency. No causal KL claim or general
-macro-strength conclusion follows. See [the final F report](team_combo_f_2026_10_06.md)
+F resumed E at 3k with teacher KL .01 through 6k and .005 from 6,001.
+The final online window reached 25.01% combo KO and 19.49 added damage.
+In 32 toward-facing trials per checkpoint, charges/KOs were 21/12 at 6k,
+23/9 at 7k and 14/11 at 9k. F9k charged at some point in 26/32 trials,
+including 12 where Fox only charged after the hold ended. Timing explains
+part of the difference. This comparison cannot isolate the KL change or
+establish a gain in full games. See [the F report](team_combo_f_2026_10_06.md)
 and `reports/triage/team_combo_f_20261006/checkpoint_inventory.json` for all
 retained checkpoints, exact replay proofs and the complete history.

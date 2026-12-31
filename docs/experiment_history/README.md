@@ -53,7 +53,6 @@ the linked research reports; ignored artifact paths may be machine-local.
 | [2026-10-18](2026-10-18.md) | October 18, 20:44 PDT — requested balanced98k strength batch launched; October 18 — exact80k KL boundary verified during evaluation preparation; October 18, 21:00 PDT — 98k strengt |
 | [2026-10-19](2026-10-19.md) | V58 continuation: 120k KL halving accepted; 117k progression assessment completed |
 | [2026-10-23](2026-10-23.md) | V58 continuation: immediate KL halving verified at 202,684 |
-| [2026-10-25](2026-10-25.md) | Discordbot restored after outage; user-stopped V58 training left stopped |
 | [2026-12-early](2026-12-early.md) | Early Arrow imitation runs and RL through V63, including the October V58 stop |
 | [2026-12-16](2026-12-16.md) | V38 decay, V40–V41, V64 and human target-switch openings |
 | [2026-12-17](2026-12-17.md) | V42 checkpoints and paired V64 trials |

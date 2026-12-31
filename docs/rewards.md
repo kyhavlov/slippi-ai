@@ -196,7 +196,7 @@ source tree whenever either side changes. Preserve the original library
 and Python sources for older game-state snapshots.
 
 ```bash
-source .linuxvenv/bin/activate
+source .venv/bin/activate
 bash scripts/build_msl.sh
 source scripts/msl_env.sh
 ```
@@ -239,7 +239,7 @@ gameplay-strength improvement is claimed from these correctness checks.
 Run focused local tests with the updated native package installed:
 
 ```bash
-source .linuxvenv/bin/activate
+source .venv/bin/activate
 source scripts/msl_env.sh
 CUDA_VISIBLE_DEVICES='' JAX_PLATFORMS=cpu TF_CPP_MIN_LOG_LEVEL=3 \
   python -m unittest tests.reward_test tests.reward_approach_test tests.test_reward_metadata

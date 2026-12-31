@@ -5,15 +5,14 @@ environments in one rollout and learner batch. Each is an explicit
 [scenario](sim_scenarios.md), including ordinary full games:
 
 ```bash
-source .linuxvenv/bin/activate
+source .venv/bin/activate
 MSL_ROOT=/mnt/nvme0/projects/melee-sim-light \
 NUM_ENVS=1280 INNER_BATCH_SIZE=64 MICROBATCH_SIZE=1280 \
 SCENARIOS='[{"type":"1v1","weight":2},{"type":"2v1","source":"2v2"},{"type":"2v2","weight":2,"capture":{"capacity":32,"warmup":128}}]' ./scripts/rl_decomp_demo.sh
 ```
 
-On training-host, use the app's `.venv`. Run `bash scripts/build_msl.sh` from
-the Slippi-AI root with the matching simulator source and extracted game
-data in `.msl-rl`. Set `MSL_ROOT` to select another source checkout.
+Run `bash scripts/build_msl.sh` from the Slippi-AI root with the matching
+simulator source and extracted game data. Set `MSL_ROOT` to select the checkout.
 
 `--config.actor.scenarios` contains a JSON list or `@path` to a JSON file.
 Each entry has relative **environment** weight. Counts round to whole

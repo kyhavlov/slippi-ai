@@ -5,8 +5,7 @@ Historical record: settings and status below are dated observations. For current
 Source audit against freshly fetched upstream refs: main `577965a7`,
 imitation-dev `6835c891`, nash-merge `acb340ba`, ratings-embed `76116593`,
 frameskip `89b2a17f`. Recommendations approved September 9; implementation and validation are recorded
-in [the implementation report](small_pretraining_implementation.md). No baseline
-pretraining run has been configured or launched.
+in [the implementation report](small_pretraining_implementation.md).
 Preprocessing remains independent and requires no further observation fields.
 
 ## Readiness findings
@@ -29,10 +28,10 @@ Preprocessing remains independent and requires no further observation fields.
    and the real opponent in canonical singles. Keep the existing simple
    embedding with four player slots, team/absence information, and supported
    item embedding. Adapting enhanced embeddings can be a later comparison.
-4. **Animation configuration is not sufficient.** The earlier
-   [readiness audit](../pretraining_readiness.md) found missing IL/native wiring.
-   Newer upstream work improves that wiring, but still does not implement our
-   four-player tech-and-ledge requirement.
+4. **Animation masking.** The original filter only handled `p1`, the teammate
+   or empty slot. It cleared its mask table and omitted ledge getups. The
+   scalar and batched paths disagreed at the last masked frame. IL and native
+   rollouts did not consistently pass the observation settings through.
 5. **The actor win head exists but IL does not supervise it.** ReplayMeta
    currently drops winner information, and policy imitation loss trains only
    actions. Carry team-relative outcome and validity through the loader, then
@@ -50,7 +49,7 @@ Preprocessing remains independent and requires no further observation fields.
 | [Flattened batches](https://github.com/vladfi1/slippi-ai/commit/379db9e6), [preallocated batches](https://github.com/vladfi1/slippi-ai/commit/ce36e72a), [MP map](https://github.com/vladfi1/slippi-ai/commit/f627c20d) | Useful selective follow-up if bounded end-to-end profiling shows data stalls. Preserve lane order and ownership across asynchronous prefetch/device copies. Avoid replacing the entire loader first. |
 | LR decay, AdamW, prefetch, separate policy/value entrypoints | Already present in JAX source; integrate/test rather than claim a new port. |
 | [Ratings and optional names](https://github.com/vladfi1/slippi-ai/commit/0f912b09) | Defer ratings: incomplete doubles/source coverage and an additional conditioning experiment. Retain existing name conditioning initially. |
-| [Frameskip](https://github.com/vladfi1/slippi-ai/commit/89b2a17f) | Disabled. Nonzero-delay and batched native integration remain unresolved; see earlier audit. |
+| [Frameskip](https://github.com/vladfi1/slippi-ai/commit/89b2a17f) | Deferred for this run. Upstream PPO required zero delay and its JAX agent lacked batched frameskip inference. |
 | WebDataset, custom controller representation, Nash/Q/epinet branches | Defer. They add storage, action-space, or objective changes unnecessary for this experiment. |
 
 The newer masking implementation still does not update `prev_action` at the
@@ -64,27 +63,7 @@ to teammate/opponent slots and their Nana, preserving self-state and controller
 targets. A ledge jump's second animation state continues the same startup
 window. Old checkpoints keep their unfiltered observation behavior.
 
-## Baseline setup
-
-**September 9 follow-up:** the subsequent user discussion approved the
-[v22 configuration](imitation_v22.md), including cosine LR decay. It is now
-configured and validated, but not launched. The deferral below records the
-earlier code-integration boundary; it no longer blocks launcher setup.
-
-### Earlier decision
-
-The user explicitly requested finishing the code first, then discussing the
-baseline composition/settings. When that work begins, copy
-`scripts/imitation_doubles_v21.sh` and modify the copy. Use its defaults except
-for explicitly agreed changes, including the smaller three-layer, 512-unit
-network. Fox/Falco/Sheik/Marth is the tentative controlled-character pool;
-teammates and opponents remain observable regardless of character.
-
-The earlier batch-size, LR, character-balance-ratio, and Peach-roster proposals
-are superseded by that instruction. They are not a configured experiment.
-The code exposes masking, BF16 policy compute, and actor win supervision, but
-this implementation task does not create the baseline launcher or pin its
-remaining choices. Freeze its replay manifest/split when setting up that run.
+The [V22 configuration](imitation_v22.md) records the baseline the user chose.
 
 ## Experiments after IL
 

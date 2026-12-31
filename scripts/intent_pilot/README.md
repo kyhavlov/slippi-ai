@@ -5,7 +5,7 @@ A standalone offline experiment. The encoder reads all 42 frames. Its output is 
 Run from the repository root with the project environment. Set `MSL_ROOT` to an existing local simulator checkout with the viewer bundle and character archives. The example uses GPU 1. All generated files stay in the working directory.
 
 ```sh
-source .linuxvenv/bin/activate
+source .venv/bin/activate
 export PYTHONPATH="$PWD" CUDA_VISIBLE_DEVICES=1 XLA_PYTHON_CLIENT_PREALLOCATE=false
 pilot="$PWD/scripts/intent_pilot"
 mkdir -p reports/triage/intent-pilot

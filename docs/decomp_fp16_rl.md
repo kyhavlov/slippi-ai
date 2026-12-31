@@ -60,10 +60,8 @@ game endings and is not evidence for complete doubles performance.
 
 ## Reproduce on training-host
 
-All workloads must use the Discord priority wrapper, which waits or suspends
-the whole process group on activity or endpoint failure. The launchers below
-include it. .venv is the installed training-host environment; .linuxvenv is
-the local development environment.
+The commands below use the Discord priority wrapper. It pauses the process
+group during active sessions and logs a warning if the endpoint is unavailable.
 
 ```bash
 ssh training-host

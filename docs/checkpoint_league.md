@@ -81,10 +81,10 @@ games out of checkpoint ratings.
 
 ## Run a comparison
 
-Use `.linuxvenv`, the canonical simulator checkout, and a current native build:
+Use `.venv`, the canonical simulator checkout, and a current native build:
 
 ```bash
-source .linuxvenv/bin/activate
+source .venv/bin/activate
 source scripts/msl_env.sh
 ```
 

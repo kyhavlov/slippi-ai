@@ -9,14 +9,14 @@ Exploratory, offline follow-up to the [first pilot](../README.md). No policy wei
 From the repository root, with the pilot sample, viewer and additional local sample already present, use a **new** scratch directory on a native Linux filesystem. Intermediate files include colons and occupy several GB. Choose the GPU explicitly. The full sweep takes several minutes. Work from saved samples only.
 
 ```sh
-source .linuxvenv/bin/activate
+source .venv/bin/activate
 CUDA_VISIBLE_DEVICES=1 bash scripts/intent_pilot/sweep/reproduce.sh /tmp/new-intent-comparison
 ```
 
 For a short test, set up the work directory with the first pilot’s sample and train just the finalist. Use a fresh directory each time you change a definition. Runs skip cached artifacts by name.
 
 ```sh
-source .linuxvenv/bin/activate
+source .venv/bin/activate
 export PYTHONPATH="$PWD:$PWD/scripts/intent_pilot" CUDA_VISIBLE_DEVICES=1 XLA_PYTHON_CLIENT_PREALLOCATE=false
 pilot="$PWD/scripts/intent_pilot"
 sample="$PWD/reports/triage/intent-pilot/sample.tar"

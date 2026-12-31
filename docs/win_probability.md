@@ -145,7 +145,7 @@ policy-training contribution is an extension beyond Five's auxiliary predictor.
 ## Verification
 
 ```bash
-source .linuxvenv/bin/activate
+source .venv/bin/activate
 CUDA_VISIBLE_DEVICES='' JAX_PLATFORMS=cpu PYTHONPATH=. \
   python -m unittest tests.win_probability_test tests.test_jax_rl_learner
 ```

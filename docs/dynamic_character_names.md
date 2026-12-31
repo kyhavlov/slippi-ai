@@ -151,7 +151,7 @@ does not imply uniform exposure to every full four-player roster.
 
 ## Validation
 
-With `.linuxvenv` active locally, native library/data paths configured, and
+With `.venv` active locally, native library/data paths configured, and
 `PYTHONPATH=.`:
 
 ```bash

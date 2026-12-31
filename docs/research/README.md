@@ -28,7 +28,6 @@ The shared critic in V73 is separate from the retired K experiment.
 | Edgeguard sampler breadth: evidence and proposed settings | [edgeguard_sampler_proposal_2026_09_28](edgeguard_sampler_proposal_2026_09_28.md) |
 | Uniform edgeguard sampler: implementation and 128-case review | [edgeguard_uniform_review_2026_09_29](edgeguard_uniform_review_2026_09_29.md) |
 | Native edgeguard validation — September 28, 2026 | [edgeguard_validation_2026_09_28](edgeguard_validation_2026_09_28.md) |
-| Native curriculum environment review — September 28, 2026 | [env_framework_review_2026_09_28](env_framework_review_2026_09_28.md) |
 | HAL status and training-speed comparison — 2026-09-17 | [hal_status_2026_09_17](hal_status_2026_09_17.md) |
 | Review of newly supplied SGU evidence — September 18, 2026 | [keith_sgu_review_2026_09_18](keith_sgu_review_2026_09_18.md) |
 | Model architecture options for Slippi-AI | [model_architecture_research](model_architecture_research.md) |
@@ -43,7 +42,7 @@ The shared critic in V73 is separate from the retired K experiment.
 | E: combo KO credit with critic-only context | [team_combo_e_2026_10_06](team_combo_e_2026_10_06.md) |
 | F: continue E from 3k to 9k, halve teacher KL after 6k | [team_combo_f_2026_10_06](team_combo_f_2026_10_06.md) |
 | A–D fixed Marth-hold probe — October 6, 2026 | [team_combo_fixed_hold_2026_10_06](team_combo_fixed_hold_2026_10_06.md) |
-| Research handoff: learning coordinated team punishes in Slippi-AI | [team_coordination_research_handoff_2026_10_06](team_coordination_research_handoff_2026_10_06.md) |
+| Coordinated team punishes in V49, V55 and experiments A–F | [team_coordination_research_handoff_2026_10_06](team_coordination_research_handoff_2026_10_06.md) |
 | G/H: mixed team practice and stronger teacher KL | [team_practice_gh_2026_10_07](team_practice_gh_2026_10_07.md) |
 | I/J: more mixed-practice experience and practice-only damage | [team_practice_ij_2026_10_08](team_practice_ij_2026_10_08.md) |
 | Mature V49 critic control — October 8, 2026 | [v49_critic_comparison_2026_10_08](v49_critic_comparison_2026_10_08.md) |

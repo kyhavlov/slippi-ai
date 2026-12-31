@@ -1,6 +1,6 @@
 # Experiment journal
 
-Last recorded state: **December 30, 2026**. This is a navigation page, not a live
+Last recorded state: **December 31, 2026**. This is a navigation page, not a live
 monitor. Run status and settings below describe the last saved observation.
 
 ## Current experiment
@@ -9,6 +9,16 @@ monitor. Run status and settings below describe the last saved observation.
 The [December 29 handoff](experiment_history/2026-12-29.md) covers the
 imitation comparison, critic selection, practice banks and first 10k updates.
 Run configs, checkpoints and raw results are local to the experiment workspace.
+
+**Dec 31 · 01:49 Pacific · [V73 at 30k, saves and switching](../reports/triage/v73-drills-30k-20261231/report.md).** Repeated 2,048 team saves and 2,000 Puff wakes locally with the 20k starts, FP16 at 0.75, 19/4 and V92b support. Saves rose 44.43% → 48.54% (+4.10 points, paired 95% interval +2.00 to +6.20), with 84 net extra timely hits. Safe wakes held at 44.3% → 44.4%. Across the same 1,498 training openings, joining within 60 frames rose 35.6% → 37.6% from 15–20k to 25–30k. Coverage barely changed. Whether the model is choosing better in full games remains open. Teacher KL 0.04031, active learner throughput 213k frames/s, four rejected actor updates through 30k. No training changes or new full games.
+
+**Dec 31 · 00:23 Pacific · [V73 25k and 30k vs V72b 45k](../reports/checkpoint_league/runs/v73-25k30k-v72b-45k-fox-sheik-20261231/report.md).** Changed only the opponent in the paired Fox/Sheik mirrors to check performance against the later branch. V73 untagged at 0.75 went 57–43 (+0.36 stocks) and 61–39 (+0.43) against V72b Mixed at 1.0. Both win rates were nine points lower than against V72 40k. The 30k minus 25k change was +4 points with a paired 95% interval of −9 to +17. The extra 5k remains inconclusive. One local 200-game batch took 92 seconds of evaluation, with one adjudicated V73 win in each panel. Training continued unchanged.
+
+**Dec 31 · 00:19 Pacific · [V73 25k and 30k vs V72 40k](../reports/checkpoint_league/runs/v73-25k30k-v72-40k-fox-sheik-20261231/report.md).** Retested growth against the same V72 Mixed at 1.0 on 50 Fox/Sheik starts with both sides. V73 untagged at 0.75 went 66–34 (+0.94 stocks) and 70–30 (+1.31), up from 60–40 (+0.59) at 20k. One local 200-game batch took 92 seconds of evaluation with one 1–1 percent adjudication per panel, both V73 losses. The 30k vs 20k change was +10 points with paired 95% interval −4 to +23. Gains remain uncertain outside this mirror. Teacher KL reached 0.04031 at 30k. Through 30,778 the FP16 guard skipped four actor updates at the higher loss scale and zero critic updates. Training continued unchanged at about 3.6 s/update.
+
+**Dec 30 · 14:09 Pacific · [V73 rescue drills at 20k](../reports/triage/v73-drills-20k-20261230/report.md).** Local FP16 at 0.75 with 19/4 timing and V92b 600k EMA in the remaining seats. Matched 10k → 13,189 → 20k. Safe Puff wakes rose from 23.8% to 37.75% to 44.3% over 2,000 helper-only starts. Team saves rose from 36.43% to 37.55% to 44.43% over 2,048 starts with both teammates changing. More frequent friendly hits accounted for most of both gains. The separate training switch drill stayed near 48% joined. These prompted situations leave open how often the model recognizes similar opportunities in matches.
+
+**Dec 30 · 13:57 Pacific · [V73 at 20k vs V72](../reports/checkpoint_league/runs/v73-v72-20k-fox-sheik-20261230/report.md).** Reused the 10k Fox/Sheik mirror protocol for 100 games each. V73 20k at 0.75 beat V72 Mixed at 1.0 by 78–22 at equal steps (+1.91 stocks) and 60–40 against V72 40k (+0.59). Paired 95% intervals were 70–86% and 51–69%. Each panel adjudicated one loss at 1–2 stocks. V73’s equal-step change from 85–15 at 10k is inconclusive. Teacher KL averaged 0.03495 in the last thousand to 20k. No skipped actor or critic steps after the 10k resume through 20,421. Local evaluation only. Training continued unchanged.
 
 **Dec 30 · 06:46 Pacific · [V73 at 13,189](../reports/triage/v73-check-20261230-0640/report.md).** Compared the [copied checkpoint](../models/rl_d19_v73_13189.pkl) against 10k after enabling full-game wake credit and the respawn penalty. Local paired FP16 tests at 0.75 with V92b support and 19/4 timing. Safe wakes improved from 23.8% to 37.75% on 2,000 starts. Ledge saves 36.43% → 37.55% overall and team combo KOs 31.10% → 30.81% on 2,048 starts each. Handoffs increased alongside friendly fire. Doubles idle frames charged per update fell 679 → 452 between first and latest 1k since the restart. Replay continuation remains sticky. No pre-change idle count or causal control. Recent training averaged 214k active learner frames/s with no logged Discord pauses. Continued uninterrupted. Check whether added handoffs translate into more KOs later.
 
