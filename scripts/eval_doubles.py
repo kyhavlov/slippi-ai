@@ -1,25 +1,7 @@
-"""Run a game between two trained agents, or vs a human player.
+"""Run local doubles in Slippi Dolphin.
 
-To run two agents against each other:
-
-```shell
-python scripts/eval_two.py \
-  --dolphin.path=/path/to/slippi-dolphin \
-  --dolphin.iso=/path/to/SSBM.iso \
-  --p1.ai.path=/path/to/agent1 \
-  --p2.ai.path=/path/to/agent2
-```
-
-To run an agent against a human player in port 1:
-
-```shell
-python scripts/eval_two.py \
-  --dolphin.path=/path/to/slippi-dolphin \
-  --dolphin.iso=/path/to/SSBM.iso \
-  --p1.type=human \
-  --p2.ai.path=/path/to/agent
-```
-
+For a four-bot V73 match, see scripts/watch_v73.sh and the README.
+Ports 1 and 4 play against 2 and 3. Use --helpfull for per-port options.
 """
 
 from collections import deque

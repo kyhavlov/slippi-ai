@@ -23,7 +23,7 @@ import pyarrow.parquet as pq
 
 import melee
 
-from slippi_ai import reward, utils, nametags, paths, observations
+from slippi_ai import utils, nametags, paths, observations
 from slippi_db import arrow_frames, file_layout, metadata_db
 from slippi_ai.types import Game, game_array_to_nt, Controller, NAME_DTYPE as NAME_DTYPE, Rank2
 
@@ -802,7 +802,8 @@ class DataSource:
       self, game: Game, name_code: int, needs_reset: bool, action_valid=()) -> Frames:
     game_length = game_len(game)
     assert game_length == self.chunk_size
-    # Rewards could be deferred to the learner.
+    # Live Dolphin agents also import the data types, without the training simulator.
+    from slippi_ai import reward
     rewards = reward.compute_rewards(game, damage_ratio=self.damage_ratio)
     name_codes = np.full([game_length], name_code, np.int32)
     state_action = StateAction(game, game.p0.controller, name_codes)

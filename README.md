@@ -2,11 +2,41 @@
 
 This project is the successor to [Phillip](https://github.com/vladfi1/phillip). While the original Phillip used pure deep RL, this one starts with behavioral cloning on slippi replays, which makes it play a lot more like a human. There is a [discord channel](https://discord.gg/hfVTXGu) for discussion/feedback/support.
 
-## Playing the Bot
+## Run V73 locally in Dolphin
 
-The bot is available to play via netplay on my [twitch channel](https://twitch.tv/x_pilot).
+This fork supports offline doubles with four bots. You need a trusted V73 policy
+checkpoint (shared separately), your own Melee NTSC 1.02 ISO and an executable
+Slippi Dolphin build. We tested Slippi Online 3.7.0 with Slippi 3.20 game events
+on Linux with an NVIDIA GPU. Older builds can omit fighter state used by V73.
 
-I am hesitant to release any trained agents as I don't want people using them on ranked/unranked, so at the moment the bot isn't available to play against locally.
+Install Git, a C compiler, the Python 3.11 development headers, `netstat`
+(from `net-tools`) and [uv](https://docs.astral.sh/uv/). Use a CUDA 12
+compatible NVIDIA driver. From the repository root, create a dedicated
+environment and build the controller extension once.
+
+```bash
+uv venv --python 3.11 .venv
+source .venv/bin/activate
+uv pip install -r requirements-dolphin.txt
+python setup.py build_ext --inplace
+```
+
+The requirements pin the [libmelee fork](https://github.com/kyhavlov/libmelee)
+that reads the live observations. This setup runs without the training
+simulator, dataset or TensorFlow.
+
+```bash
+bash scripts/watch_v73.sh /path/to/policy_030000.pkl /path/to/Slippi_Online-x86_64.AppImage /path/to/SSBM.iso
+```
+
+If the AppImage cannot mount, run it once with `--appimage-extract` and pass
+the resulting `squashfs-root/AppRun` as the Dolphin executable.
+
+Ports 1 and 4 face ports 2 and 3 in a Fox/Sheik mirror. All four use the same
+untagged policy at temperature 0.75 with FP16 inference. The first match can
+pause briefly while JAX compiles. Press Ctrl+C in the terminal to stop.
+Append flags such as `--p4.character=MARTH` or `--dolphin.stage=BATTLEFIELD`
+to change the matchup or stage. Use `CUDA_VISIBLE_DEVICES` to select a GPU.
 
 ## Recordings
 
