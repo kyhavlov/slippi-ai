@@ -139,9 +139,6 @@ experiments/
 untracked/
 Replays/
 
-# storage for b9 scripts
-run_scripts/
-
 wandb/
 
 # shhhhhhh

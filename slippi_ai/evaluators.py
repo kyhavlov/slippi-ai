@@ -154,7 +154,6 @@ def _build_env_instance(
   return env_class(
       num_envs,
       dolphin_kwargs,
-      agent_names=agent_names,
       scheduler=scheduler,
       **env_kwargs,
   )

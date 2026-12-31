@@ -80,7 +80,6 @@ def main(_):
       num_steps=num_steps,
       inner_batch_size=inner_batch_size,
       swap_ports=False,
-      agent_names=[('MP', 'MP', 'MP', 'MP')] * num_envs,
       env_ids=list(range(num_envs)),
       scheduler=None,
       enable_singles=False,

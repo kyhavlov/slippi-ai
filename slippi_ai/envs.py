@@ -22,7 +22,6 @@ from slippi_ai.controller_lib import ControllerSender
 from slippi_ai.types import Controller, Game
 from slippi_ai import data
 from slippi_db.parse_libmelee import get_game
-from slippi_ai import match_reporting
 from slippi_ai.rl.character_scheduler import AssignmentStatus, Assignment
 from slippi_ai.shm_numpy import ShmArraySpec, ShmNumpyBuffer
 import signal
@@ -52,6 +51,17 @@ SINGLES_VIEWPOINTS: Mapping[int, tuple[int, int]] = {
 def is_initial_frame(gamestate: GameState) -> bool:
   return gamestate.frame == -123
 
+
+def _match_is_over(gamestate: GameState) -> bool:
+  stocks = [0, 0]
+  for port, player in gamestate.players.items():
+    if port in (1, 4):
+      stocks[0] += player.stock
+    elif port in (2, 3):
+      stocks[1] += player.stock
+  return 0 in stocks
+
+
 class EnvOutput(tp.NamedTuple):
   gamestates: Mapping[int, Game]
   needs_reset: bool
@@ -78,7 +88,6 @@ class Environment:
   def __init__(
       self,
       dolphin_kwargs: dict,
-      agent_names: tuple[str, ...] = (),
       swap_ports: bool = False,
       check_controller_outputs: bool = False,
       enable_singles: bool = False,
@@ -93,8 +102,6 @@ class Environment:
       raise ValueError('Environment requires 2 (singles), 3 (2v1), or 4 (doubles) players.')
 
     print("Creating environment on", socket.gethostname(), "with slippi_port:", dolphin_kwargs.get('slippi_port'))
-    self._agent_names = agent_names
-    print("agent_names in base env: ", self._agent_names)
     self._enable_singles = enable_singles
     self._is_singles = len(players) == 2
     self._include_controller_state = include_controller_state
@@ -124,7 +131,6 @@ class Environment:
     actual_ports = list(reversed(ports)) if swap_ports else ports
     self.port_to_actual = dict(zip(ports, actual_ports))
     self.port_from_actual = dict(zip(actual_ports, ports))
-    self._current_characters = []
 
     actual_players = {
         actual_port: players[port]
@@ -231,19 +237,10 @@ class Environment:
           self._dolphin.controllers[actual_port], controller,
           -123 if self._prev_state is None else self._prev_state.frame)
 
-    game_was_over = False if self._prev_state is None else match_reporting.match_is_over(self._prev_state)
-
-    # TODO: compute reward?
+    game_was_over = self._prev_state is not None and _match_is_over(self._prev_state)
     self._prev_state = self._dolphin.step()
-
-    if self._prev_state.frame == 1:
-      self._current_characters = [player.character for player in self._prev_state.players.values()]
-      
-    if not game_was_over and match_reporting.match_is_over(self._prev_state):
+    if not game_was_over and _match_is_over(self._prev_state):
       self._finalize_assignment(AssignmentStatus.COMPLETE)
-      if not self._is_singles:
-        if len(self._agent_names) == 4 and len(self._current_characters) == 4:
-          match_reporting.submit_match(self._prev_state, self._agent_names, self._current_characters)
 
     # stock stealing hack
     if not self._is_singles:
@@ -371,11 +368,10 @@ T = tp.TypeVar('T')
 class SafeEnvironment:
   """Wraps an environment with retries on disconnect."""
 
-  def __init__(self, dolphin_kwargs: dict, num_retries: int = 4, agent_names: tuple[str, str] = [], env_id: Optional[int] = None, scheduler = None, **env_kwargs):
+  def __init__(self, dolphin_kwargs: dict, num_retries: int = 4, env_id: Optional[int] = None, scheduler = None, **env_kwargs):
     self._dolphin_kwargs = dolphin_kwargs.copy()
     self._num_retries = num_retries
     self._env_kwargs = env_kwargs
-    self._agent_names = agent_names
     self._env_id = env_id
     self._scheduler = scheduler
     self._build_environment()
@@ -390,7 +386,6 @@ class SafeEnvironment:
     self._env = utils.retry(
         lambda: Environment(
             self._dolphin_kwargs,
-            agent_names=self._agent_names,
             env_id=self._env_id,
             scheduler=self._scheduler,
             **self._env_kwargs,
@@ -449,7 +444,6 @@ class BatchedEnvironment:
       dolphin_kwargs: dict,
       slippi_ports: Optional[list[int]] = None,
       num_retries: int = 4,
-      agent_names: list[tuple[str, str]] = [],
       swap_ports: bool = True,  # Swap ports on half of the environments.
       enable_singles: bool = False,  # Enable singles mode for half the envs
       include_controller_state: bool = True,
@@ -477,7 +471,6 @@ class BatchedEnvironment:
       env = SafeEnvironment(
           dolphin_kwargs_i,
           num_retries=num_retries,
-          agent_names=agent_names[i],
           env_id=env_ids[i],
           scheduler=scheduler,
           swap_ports=swap_ports and i >= num_envs // 2,
@@ -550,7 +543,6 @@ def build_environment(
     dolphin_kwargs: dict,
     slippi_ports: Optional[list[int]] = None,
     num_retries: int = 4,
-    agent_names: list[tuple[str, str]] = [],
     env_ids: Optional[list[int]] = None,
     scheduler = None,
     **env_kwargs,
@@ -564,11 +556,9 @@ def build_environment(
     if base_players:
       dolphin_kwargs['players'] = _clone_players(base_players)
     env_id = env_ids[0] if env_ids else 0
-    names = agent_names[0] if agent_names else tuple()
     return SafeEnvironment(
         dolphin_kwargs,
         num_retries=num_retries,
-        agent_names=names,
         env_id=env_id,
         scheduler=scheduler,
         **env_kwargs,
@@ -580,7 +570,6 @@ def build_environment(
       dolphin_kwargs,
       slippi_ports,
       num_retries,
-      agent_names,
       env_ids=env_ids,
       scheduler=scheduler,
       **env_kwargs,
@@ -791,7 +780,6 @@ class AsyncEnvMP:
       slippi_ports: Optional[list[int]] = None,
       num_retries: int = 4,
       batch_time: bool = False,
-      agent_names: list[tuple[str, str]] = [],
       env_ids: Optional[list[int]] = None,
       scheduler = None,
       **env_kwargs,
@@ -805,7 +793,6 @@ class AsyncEnvMP:
         dolphin_kwargs=dolphin_kwargs,
         slippi_ports=slippi_ports,
         num_retries=num_retries,
-        agent_names=agent_names,
         env_ids=env_ids,
         scheduler=scheduler,
         **env_kwargs,
@@ -960,7 +947,6 @@ class AsyncEnvShmMP:
       slippi_ports: Optional[list[int]] = None,
       num_retries: int = 4,
       batch_time: bool = False,
-      agent_names: list[tuple[str, str]] = [],
       env_ids: Optional[list[int]] = None,
       scheduler=None,
       shm_depth: int = 0,
@@ -978,7 +964,6 @@ class AsyncEnvShmMP:
         dolphin_kwargs=dolphin_kwargs,
         slippi_ports=slippi_ports,
         num_retries=num_retries,
-        agent_names=agent_names,
         env_ids=env_ids,
         scheduler=scheduler,
         **env_kwargs,
@@ -1196,7 +1181,6 @@ class AsyncBatchedEnvironmentMP:
       legacy_observation_compat: bool = True,
       use_shared_memory: bool = False,
       shm_depth: int = 0,
-      agent_names: list[tuple[str, str]] = [],
       env_ids: Optional[list[int]] = None,
       scheduler = None,
       controller_nerfs=None,
@@ -1227,13 +1211,10 @@ class AsyncBatchedEnvironmentMP:
     if len(slippi_ports) != num_envs:
       raise ValueError(f"slippi_ports must have length num_envs={num_envs}, got {len(slippi_ports)}")
     print("slippi ports: ", slippi_ports)
-    print("agent names: ", agent_names)
 
     for i in range(self._outer_batch_size):
       env_ports = slippi_ports[i * inner_batch_size:(i + 1) * inner_batch_size]
 
-      # take the slice of names for the envs in this AsyncEnvMP
-      env_agent_names = agent_names[i * inner_batch_size:(i + 1) * inner_batch_size]
       env_chunk_ids = env_ids[i * inner_batch_size:(i + 1) * inner_batch_size]
 
       env = env_cls(
@@ -1247,7 +1228,6 @@ class AsyncBatchedEnvironmentMP:
           include_controller_state=include_controller_state,
           legacy_observation_compat=legacy_observation_compat,
           controller_nerfs=controller_nerfs,
-          agent_names=env_agent_names,
           env_ids=env_chunk_ids,
           scheduler=scheduler,
           **({"shm_depth": shm_depth} if use_shared_memory else {}),
