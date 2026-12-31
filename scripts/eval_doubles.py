@@ -1,6 +1,6 @@
 """Run local doubles in Slippi Dolphin.
 
-For a four-bot V73 match, see scripts/watch_v73.sh and the README.
+For a human and three bots, see scripts/play_doubles.sh.
 Ports 1 and 4 play against 2 and 3. Use --helpfull for per-port options.
 """
 
