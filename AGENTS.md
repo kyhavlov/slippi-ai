@@ -15,6 +15,8 @@ and ask before adding assumptions about what constitutes good play.
 - Keep credentials, ISOs, Dolphin binaries, generated data, models and local
   run configs out of Git. Leave launched configs intact unless explicitly
   authorized to change one for a resume.
+- Mute Dolphin during tests. Set `SLIPPI_DOUBLES_NO_AUDIO=1` for the portable
+  launcher or `disable_audio=True` for direct console tests.
 - For local play use `scripts/play_doubles.sh` (P1 human, P4 teammate).
   For Discordbot flows use the [real integration tests](slippi_ai/discordbot/README.md)
   with checkpoints and Dolphin. Verify gameplay and cleanup. Do not substitute
