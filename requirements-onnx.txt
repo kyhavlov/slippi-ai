@@ -1,0 +1,11 @@
+# Local player, Python 3.11. Each runtime also includes the CPU provider.
+melee @ git+https://github.com/kyhavlov/libmelee.git@d46a72243f7445b63f810316fd944ee4d4aa3809
+onnxruntime-directml==1.24.4 ; sys_platform == "win32"
+onnxruntime-gpu==1.24.4 ; sys_platform == "linux"
+numpy==2.3.3
+pyarrow==21.0.0
+dm-tree==0.1.9
+fancyflags==1.2
+zstandard==0.25.0
+setuptools<81
+certifi>=2025.8.3
