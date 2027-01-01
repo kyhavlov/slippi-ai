@@ -3,6 +3,10 @@ __pycache__/
 *.py[cod]
 *$py.class
 
+# Vim swap files
+*.swp
+*.swo
+
 # C extensions
 *.so
 
@@ -180,11 +184,15 @@ data/
 archived_models/
 .cursor/
 models/
+*.onnx
+/settings.json
 eval/
 slippi_ai/nametags_banned.txt
 match_data/
 *.csv
 *.png
+!/scripts/stock_icons.png
+!/docs/phillip-doubles.png
 testmodels/
 melee_data/
 wandb_*

@@ -2,7 +2,22 @@
 
 This is a fork of [vladfi1's original slippi-ai code](https://github.com/vladfi1/slippi-ai), with the architecture and training pipeline changed extensively and modified to support 2v2 in addition to 1v1.
 
-## Run locally in Dolphin
+## Play offline with Phillip Doubles
+
+Plug your GameCube controller into port 1 of your adapter. By default,
+you and your bot teammate on P4 face two bots on P2 and P3. Switch on
+another port to let a friend join, or switch off P1 to watch four bots play.
+
+1. Extract the whole launcher ZIP and open `SlippiDoubles.exe` on Windows or
+   `SlippiDoubles` on Linux. No Python setup needed.
+2. The launcher looks for [Slippi Dolphin](https://slippi.gg/) (3.7.0 or newer)
+   and your Melee NTSC 1.02 ISO. Click **Browse** if it misses either one.
+3. Under **Bot model**, choose a model and click **Download**. Pick the bots'
+   characters, then click **Play doubles** when all three checks are green.
+
+![Phillip Doubles ready to play with a human on P1 and Sheik on P4 against Fox and Peach](docs/phillip-doubles.png)
+
+## Run from source
 
 This project supports offline doubles with four bots. You need a policy
 `checkpoint.pkl` file, your own Melee NTSC 1.02 ISO and an executable
@@ -36,15 +51,3 @@ untagged policy at temperature 0.75 with FP16 inference. The first match can
 pause briefly while JAX compiles. Press Ctrl+C in the terminal to stop.
 Append flags such as `--p4.character=MARTH` or `--dolphin.stage=BATTLEFIELD`
 to change the matchup or stage. Use `CUDA_VISIBLE_DEVICES` to select a GPU.
-
-## Acknowledgements
-
-* Huge thanks to Fizzi for writing the fast-forward gecko code that significantly speeds up RL training, for providing most of the imitation training data in the form of anonymized ranked collections (link in the Slippi discord), and of course for giving us Slippi in the first place. Even prior to rollback netcode, slippi replays were what rekindled my interest in melee AI, and are what gave name to this repo.
-* Big thanks also to [altf4](https://github.com/altf4) for creating the [libmelee](https://github.com/altf4/libmelee) interface to slippi dolphin, making melee AI development accessible to everyone.
-* Thank you to the many players who have generously shared their replays.
-* Finally, a big thank you to my dad for proving the computing hardware used to train phillip.
-
-# Code Overview
-
-Phillip is trained in two stages. In the first stage, it learns to imitate human play from a large dataset of slippi replays. The resulting imitation policy is ok, but makes a lot of mistakes. In the second stage, the imitation policy is refined by playing against itself with Reinforcement Learning. This results in much stronger agents that have their own style of play.
-
