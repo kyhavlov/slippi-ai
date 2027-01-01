@@ -1,5 +1,5 @@
 # Linux / Python 3.11 / NVIDIA. Only the dependencies for local JAX play.
-melee @ git+https://github.com/kyhavlov/libmelee.git@544909116c36b1097bd69cf4245cf2406c96138f
+melee @ git+https://github.com/kyhavlov/libmelee.git@d46a72243f7445b63f810316fd944ee4d4aa3809
 jax[cuda12]==0.10.0
 flax==0.12.7
 numpy==2.3.3

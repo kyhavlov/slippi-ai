@@ -8,6 +8,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
+import statistics
 import time
 
 from absl import app
@@ -19,6 +20,7 @@ import numpy as np
 from slippi_ai import eval_lib, flag_utils, jax_cache, utils
 from slippi_ai import dolphin as dolphin_lib
 from slippi_ai.controller_lib import ControllerSender
+from slippi_ai.input_delivery import InputDelivery
 from slippi_db.parse_libmelee import get_game
 
 PORTS = (1, 2, 3, 4)
@@ -138,6 +140,7 @@ class _QueuedInference:
     self.agent = agent
     self.pending = deque()
     self.waits = 0
+    self.wait_seconds = 0.
 
   def pop(self, new_game):
     if new_game:
@@ -148,14 +151,47 @@ class _QueuedInference:
     if len(self.pending) < self.agent.delay:
       return self.agent.dummy_sample_outputs
     due = self.pending.popleft()
-    if not due.done():
-      self.waits += 1
-    return due.result()
+    if due.done():
+      return due.result()
+    start = time.perf_counter()
+    result = due.result()
+    self.waits += 1
+    self.wait_seconds += time.perf_counter() - start
+    return result
 
   def submit(self, worker, game, reset):
     # This FIFO owns the delay. Only the worker touches observation history,
     # model state and device outputs. Even logits are on the host when due.
     self.pending.append(worker.submit(self.agent.step_undelayed, game, reset))
+
+
+def _p95(samples):
+  # This runs before the next controller flush. NumPy's first percentile
+  # call can take more than a frame on Windows. Keep its linear interpolation.
+  return statistics.quantiles(samples, n=20, method='inclusive')[-1]
+
+
+def _report_timing(gaps, responses, queues, slow_windows):
+  elapsed = sum(gaps)
+  fps = len(gaps) / elapsed
+  waits = sum(q.waits for q in queues)
+  blocked = sum(q.wait_seconds for q in queues)
+  blocked_ms = 1000 * blocked / len(gaps)
+  logging.info(
+      'Dolphin %.1f fps, frame gap p95 %.1f ms, controller response '
+      'mean %.1f ms p95 %.1f ms, inference waits %d (%.2f ms/frame)',
+      fps, 1000 * _p95(gaps), 1000 * statistics.fmean(responses),
+      1000 * _p95(responses), waits, blocked_ms)
+  # Require repeated misses and enough time actually blocked on due inputs
+  # to explain at least half the slowdown. Ignore pauses and isolated hitches.
+  if fps >= 59 or waits < 5 or blocked < (elapsed - len(gaps) / 60) / 2:
+    return 0
+  if slow_windows == 1:
+    logging.warning(
+        'Bot inference is too slow for 60 FPS. Dolphin averaged %.1f FPS '
+        'and waited %.2f ms/frame for inputs. Try a different inference device '
+        'or close other demanding applications.', fps, blocked_ms)
+  return slow_windows + 1
 
 
 def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
@@ -226,10 +262,21 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
                              queue=_QueuedInference(agent) if overlap else None,
                              legacy_observation_compat=legacy_observation_compat))
 
+  run_fused(players, agent_groups, dolphin_lib.DolphinConfig.kwargs_from_flags(DOLPHIN.value))
+
+
+def run_fused(players, agent_groups, dolphin_options, *, on_ready=None, team_colors=(0, 1),
+              monitor_delivery=False):
+  """Shared local Dolphin loop for checkpoint-backed and standalone actors."""
+  ai_ports = [p for group in agent_groups for p in group['ports']]
+  teammate_ports = dict(zip(PORTS, reversed(PORTS)))
+  left, right = team_colors
+  if left == right or not {left, right} <= {0, 1, 2}:
+    raise ValueError('Pick two distinct team colors')
   dolphin = dolphin_lib.Dolphin(
       players=players,
-      desired_teams={1: 0, 2: 1, 3: 1, 4: 0},
-      **dolphin_lib.DolphinConfig.kwargs_from_flags(DOLPHIN.value),
+      desired_teams={1: left, 2: right, 3: right, 4: left},
+      **dolphin_options,
   )
 
   player_orders = {
@@ -241,23 +288,42 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
   # One ordered worker for both teams. Only the main thread touches Dolphin.
   worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='DoublesInference')
   queues = [g['queue'] for g in agent_groups if g['queue'] is not None]
+  delivery = InputDelivery() if monitor_delivery and ai_ports else None
   previous = None
   gaps = []
+  slow_windows = 0
   responses = []
 
   import traceback
 
   try:
+    if on_ready is not None:
+      if any(dolphin.controllers[p].pipe is None for p in ai_ports):
+        raise ConnectionError('Cannot open the controller pipes. Close other Slippi windows and retry.')
+      on_ready()
     for group in agent_groups:
       group['agent'].start()
     while True:
       gamestate = dolphin.step()
       received = time.perf_counter()
       new_game = gamestate.frame == -123
+      if delivery is not None:
+        delivery.observe(gamestate)
+      # A stall on the shared delivery thread also delays later groups.
+      waited = False
+      if gamestate.frame == 0 and ai_ports and dolphin_options.get('local_config'):
+        missing = [p for p in PORTS if getattr(gamestate.players.get(p), 'stored', None) is None]
+        if missing:
+          logging.warning('Missing fighter-specific data for ports %s. Check your Slippi Dolphin '
+                          'version and game codes.', missing)
+        else:
+          logging.info('Received fighter-specific data on all four ports.')
       # Exclude menu and pregame frames, including first-use compilation.
       if new_game or gamestate.frame == 0:
         for queue in queues:
           queue.waits = 0
+          queue.wait_seconds = 0.
+        slow_windows = 0
         gaps.clear()
         responses.clear()
       if gamestate.frame > 0 and previous is not None:
@@ -278,12 +344,19 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
           games.append(
               _reorder_game_players(canonical_game, player_orders[port]))
 
+        # Fixed-width ONNX groups may have unused lanes. Only physical
+        # group_ports are decoded into controller writes below.
+        width = group.get('batch_size', len(group_ports))
+        if width > len(games):
+          games.extend([games[-1]] * (width - len(games)))
         batched_game = utils.batch_nest_nt(games)
-        needs_reset = np.full([len(group_ports)], new_game, dtype=np.bool_)
+        needs_reset = np.full([len(games)], new_game, dtype=np.bool_)
 
         queue = group['queue']
         if queue is not None:
+          before = queue.waits
           sample_outputs = queue.pop(new_game)
+          waited |= queue.waits != before
           observations.append((queue, batched_game, needs_reset))
         else:
           sample_outputs = agent.step(batched_game, needs_reset)
@@ -304,7 +377,9 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
             continue
 
           action = utils.map_single_structure(lambda x: x[index], decoded)
-          group['senders'][port].send(controller, action, gamestate.frame)
+          executed = group['senders'][port].send(controller, action, gamestate.frame)
+          if delivery is not None:
+            delivery.sent(gamestate, port, executed, waited)
 
           teammate_port = teammate_ports[port]
           if _as_bool(game.p0.is_dead):
@@ -332,22 +407,24 @@ def _run_fused_loop(players: dict[int, dolphin_lib.Player]):
       if gamestate.frame > 0:
         responses.append(time.perf_counter() - received)
       if len(gaps) == 300:
-        logging.info(
-            'Dolphin %.1f fps, frame gap p95 %.1f ms, controller response '
-            'mean %.1f ms p95 %.1f ms, inference waits %d',
-            1 / np.mean(gaps), 1000 * np.percentile(gaps, 95),
-            1000 * np.mean(responses), 1000 * np.percentile(responses, 95),
-            sum(queue.waits for queue in queues))
+        slow_windows = _report_timing(gaps, responses, queues, slow_windows)
+        if delivery is not None:
+          delivery.report()
         for queue in queues:
           queue.waits = 0
+          queue.wait_seconds = 0.
         gaps.clear()
         responses.clear()
   except FloatingPointError:
     raise
   except BaseException as e:
+    if on_ready is not None:
+      raise
     print(f"exception: {repr(e)}\n{traceback.format_exc()}")
   finally:
     worker.shutdown(wait=True)
+    if delivery is not None:
+      delivery.report()
     for group in agent_groups:
       group['agent'].stop()
     dolphin.stop()

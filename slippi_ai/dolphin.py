@@ -148,8 +148,11 @@ class Dolphin:
       instant_match: bool = False,
       instant_match_character_pool: Optional[list[str]] = None,
       instant_match_stage_pool: Optional[list[str]] = None,
+      local_session=None,
+      local_config=None,
       **console_kwargs,
   ) -> None:
+    self._local_session = local_session
     self._players = players
     from slippi_ai.match_rules import MatchRulesTracker, MATCH_FRAMES
     self._match_rules = MatchRulesTracker(
@@ -159,6 +162,10 @@ class Dolphin:
 
     platform = None
     version = get_dolphin_version(path)
+    if local_config is not None:
+      from pathlib import Path
+      from slippi_ai import local_setup
+      logging.info('Slippi Dolphin %s', local_setup.require_slippi(version.version))
 
     if render is None:
       render = not headless
@@ -244,13 +251,22 @@ class Dolphin:
       elif not isinstance(player, RemoteAI):
         self._menuing_controllers.append((controller, player))
     _unplug_unused_controller_ports(console, local_controller_ports)
+    if local_config is not None:
+      local_setup.apply_preferences(
+          local_config, Path(console._get_dolphin_home_path()) / 'Config',
+          mute=console_kwargs.get('disable_audio', False),
+          force_graphics=bool(console_kwargs.get('gfx_backend')))
 
     if not existing_dolphin:
+      if local_session is not None and local_session.stopped.is_set():
+        raise InterruptedError('Session cancelled before launch')
       console.run(
           iso_path=iso,
           environment_vars=env_vars,
           platform=platform,
       )
+      if local_session is not None:
+        local_session.attach(console._process, console._slippstream._shutdown)
 
     logging.info('Connecting to console...')
 
@@ -269,6 +285,9 @@ class Dolphin:
         raise ConnectFailed("Failed to connect the controller.")
 
   def next_gamestate(self) -> melee.GameState:
+    # Local play can spend the entire session inside the menu loop.
+    if self._local_session is not None and self._local_session.stopped.is_set():
+      raise InterruptedError('Session ended by the launcher')
     gamestate = self.console.step()
     if gamestate is None:
       raise TimeoutError('Console timed out.')
@@ -277,6 +296,17 @@ class Dolphin:
     else:
       self._match_rules.update(gamestate)
     return gamestate
+
+  def _wait_for_nametag(self, gamestate: melee.GameState) -> bool:
+    # libmelee treats the shared name keyboard as a direct-connect prompt.
+    # In local play the human owns it, even if a bot is on port 1.
+    if (gamestate.menu_state != melee.Menu.CHARACTER_SELECT
+        or gamestate.submenu != melee.SubMenu.NAME_ENTRY_SUBMENU
+        or self._connect_code or self._teams_connect_code):
+      return False
+    for controller, _ in self._menuing_controllers:
+      controller.release_all()
+    return True
 
   def step(self) -> melee.GameState:
     gamestate = self.next_gamestate()
@@ -316,11 +346,35 @@ class Dolphin:
 
     menu_frames = 0
     while is_menu_state(gamestate):
+      if self._wait_for_nametag(gamestate):
+        gamestate = self.next_gamestate()
+        continue
+      if self._local_session is not None and gamestate.menu_state == melee.Menu.CHARACTER_SELECT:
+        for port, name in self._local_session.pending_picks().items():
+          player = self._players[port]
+          character = melee.Character[name.upper()]
+          if isinstance(player, AI) and player.character != character:
+            player.character = character
+            self.controllers[port].release_all()
+            # libmelee will reclaim an already-placed coin and select the new fighter.
+            self.menu_helper.done_selecting_character[port] = False
+            logging.info('Character select P%d -> %s', port, name)
       for i, (controller, player) in enumerate(self._menuing_controllers):
         autostart_enabled = False
         if self._autostart and menu_frames > 60:
           if i == 0 or getattr(self.menu_helper, 'stage_selected', False):
             autostart_enabled = True
+
+        # In offline doubles, libmelee sends Start for a ready P1 even
+        # with autostart disabled. On Windows that write can take effect
+        # before a subsequent release. Leave Start to the human instead.
+        manual = (not self._autostart and self._desired_teams and not self._teams_connect_code
+                  and len(self._players) == 4 and isinstance(self._players.get(1), AI))
+        if (manual and controller.port == 1 and gamestate.menu_state == melee.Menu.CHARACTER_SELECT
+            and self.menu_helper.done_selecting_character[1] and self.menu_helper.enabled_teams
+            and self.menu_helper.done_configuring_teams(self._desired_teams)):
+          controller.release_all()
+          continue
 
         self.menu_helper.menu_helper_simple(
             gamestate, controller,
@@ -333,6 +387,10 @@ class Dolphin:
             swag=False,
             costume=i,
             **player.menuing_kwargs())
+
+        if (manual and gamestate.menu_state == melee.Menu.STAGE_SELECT
+            and player.character == melee.Character.SHEIK):
+          controller.press_button(melee.Button.BUTTON_A)
 
       gamestate = self.next_gamestate()
       menu_frames += 1
@@ -347,6 +405,9 @@ class Dolphin:
       while is_menu_state(gamestate):
         if not skip_menu_frames:
           yield gamestate
+        if self._wait_for_nametag(gamestate):
+          gamestate = self.next_gamestate()
+          continue
 
         for i, (controller, player) in enumerate(self._menuing_controllers):
           autostart_enabled = False

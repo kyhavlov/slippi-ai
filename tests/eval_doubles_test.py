@@ -39,6 +39,54 @@ class LocalWeightsTest(unittest.TestCase):
 
 
 class QueuedInferenceTest(unittest.TestCase):
+  def test_first_timing_report_avoids_numpy_percentile_and_preserves_p95(self):
+    # Shuffled 300-frame windows put p95 between the 285th and 286th values.
+    gaps = [(.010 + (i * 17 % 300) / 10000) for i in range(300)]
+    responses = [(.001 + (i * 31 % 300) / 100000) for i in range(300)]
+    with (mock.patch.object(np, 'percentile', side_effect=AssertionError('cold percentile')),
+          mock.patch.object(eval_doubles.logging, 'info') as info):
+      self.assertEqual(eval_doubles._report_timing(gaps, responses, [], 0), 0)
+    _, fps, gap_p95, mean, response_p95, waits, blocked = info.call_args.args
+    self.assertAlmostEqual(fps, 1 / .02495)
+    self.assertAlmostEqual(gap_p95, 38.405)
+    self.assertAlmostEqual(mean, 2.495)
+    self.assertAlmostEqual(response_p95, 3.8405)
+    self.assertEqual((waits, blocked), (0, 0.))
+
+  def test_warn_only_for_sustained_inference_delays(self):
+    def interval(previous, fps=50, waits=70, seconds=1.2):
+      queue = types.SimpleNamespace(waits=waits, wait_seconds=seconds)
+      return eval_doubles._report_timing([1/fps]*300, [.004]*300, [queue], previous)
+
+    with mock.patch.object(eval_doubles.logging, 'warning') as warning:
+      self.assertEqual(interval(1, fps=59.94), 0)
+      self.assertEqual(interval(1, waits=1), 0)  # one hitch
+      self.assertEqual(interval(1, seconds=.02), 0)  # slow emulator
+      self.assertEqual(interval(1, waits=0, seconds=0), 0)
+      slow = interval(0)
+      warning.assert_not_called()
+      slow = interval(slow)
+      slow = interval(slow)
+      warning.assert_called_once()
+      message, *args = warning.call_args.args
+      self.assertIn('50.0 FPS', message % tuple(args))
+      self.assertIn('4.00 ms/frame', message % tuple(args))
+      healthy = interval(slow, fps=60)
+      interval(interval(healthy))
+      self.assertEqual(warning.call_count, 2)
+
+  def test_only_blocking_waits_count_towards_inference_time(self):
+    queue = eval_doubles._QueuedInference(types.SimpleNamespace(delay=1))
+    due = mock.Mock()
+    due.done.side_effect = [True, False]
+    queue.pending.extend([due, due])
+    with mock.patch.object(eval_doubles.time, 'perf_counter', side_effect=[1., 1.012]):
+      queue.pop(False)
+      self.assertEqual(queue.wait_seconds, 0.)
+      queue.pop(False)
+    self.assertEqual(queue.waits, 1)
+    self.assertAlmostEqual(queue.wait_seconds, .012)
+
   def test_only_the_due_input_can_block_and_rematches_clear_the_queue(self):
     release = threading.Event()
 
